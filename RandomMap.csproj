@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>RandomMap</AssemblyName>
+    <RootNamespace>RandomMap</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- Game assemblies come straight from the install (the official toolchain is Windows-only).
+         Override with: dotnet build -p:GameDir="/path/to/Cities Skylines II" -->
+    <GameDir Condition="'$(GameDir)' == ''">/NEW-DRIVE/SteamLibrary/steamapps/common/Cities Skylines II</GameDir>
+    <HarmonyDll Condition="'$(HarmonyDll)' == ''">$(GameDir)/BepInEx/core/0Harmony.dll</HarmonyDll>
+    <GameManagedDir>$(GameDir)/Cities2_Data/Managed</GameManagedDir>
+  </PropertyGroup>
+
+  <!-- Dev builds (-p:DevBuild=true) add the local in-game self-test; release builds leave it out. -->
+  <PropertyGroup Condition="'$(DevBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);DEV_BUILD</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DevBuild)' != 'true'">
+    <Compile Remove="Systems/RandomMapAutoTestSystem.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The offline preview tool is its own project. -->
+    <Compile Remove="Preview/**" />
+    <!-- The map generator panel is a UI module, data rather than code: it is copied to the mod folder as is. -->
+    <None Include="UI/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Harmony comes from BepInEx (or a Harmony mod) at runtime; referenced, never copied.
+         Override with -p:HarmonyDll=/path/to/0Harmony.dll -->
+    <Reference Include="0Harmony"><HintPath>$(HarmonyDll)</HintPath><Private>false</Private></Reference>
+    <Reference Include="Game"><HintPath>$(GameManagedDir)/Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.Core"><HintPath>$(GameManagedDir)/Colossal.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.Logging"><HintPath>$(GameManagedDir)/Colossal.Logging.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.Localization"><HintPath>$(GameManagedDir)/Colossal.Localization.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.Collections"><HintPath>$(GameManagedDir)/Colossal.Collections.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.Mathematics"><HintPath>$(GameManagedDir)/Colossal.Mathematics.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.IO.AssetDatabase"><HintPath>$(GameManagedDir)/Colossal.IO.AssetDatabase.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.AssetPipeline"><HintPath>$(GameManagedDir)/Colossal.AssetPipeline.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Colossal.UI.Binding"><HintPath>$(GameManagedDir)/Colossal.UI.Binding.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Collections"><HintPath>$(GameManagedDir)/Unity.Collections.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Entities"><HintPath>$(GameManagedDir)/Unity.Entities.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Mathematics"><HintPath>$(GameManagedDir)/Unity.Mathematics.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Burst"><HintPath>$(GameManagedDir)/Unity.Burst.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(GameManagedDir)/UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)/UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+</Project>

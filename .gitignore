@@ -1,0 +1,13 @@
+# Build output
+bin/
+obj/
+Preview/bin/
+Preview/obj/
+# Large or generated, kept on disk only
+autotest-runs/
+issues screenshiot/
+Preview/probe-none/
+Preview/sweep.tsv
+# Sweep results and A/B checkouts
+Preview/runs/
+Preview/.ab/

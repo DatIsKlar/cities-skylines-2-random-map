@@ -1,0 +1,1229 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using RandomMap.Generation;
+
+/// Bug hunt over many maps: generates seeds for every style (several at once, no world map) and runs a detector
+/// for every problem pattern found in game so far. Usage:
+///   Preview sweep <maps per style> [--from N] [--styles A,B] [--only Style:seed,...] [--regress findings.tsv]
+///                 [--constraints file.tsv] [--out file.tsv]
+///   (--styles Custom with MIX="sea=None land=Hilly river=FromALake lakes=Random" sweeps a custom mix)
+///   --regress: the maps with findings in an earlier sweep, plus the Style:seed lines of regress.txt if present.
+///   <out>.maps.tsv gets one row per map: time, height and water-plan hashes, land, sources, river points,
+///   findings, to compare two sweeps map by map.
+/// Prints a summary per detector and style with example seeds, and writes every finding to a TSV. Replay a finding
+/// with: Preview <outDir> <style> <seed> --own [MIX="..."], or `Preview nets synthetic <style> <seed>`.
+internal static class Sweep
+{
+    private const float kHalf = 7168f;
+
+    private sealed class Finding
+    {
+        public MapStyle Style;
+        public int Seed;
+        public string Recipe;
+        public string Kind;
+        public string Detail;
+    }
+
+    public static int Run(string[] args)
+    {
+        var ci = CultureInfo.InvariantCulture;
+        int perStyle = int.Parse(args[1], ci);
+        int from = 1;
+        string constraints = null, outFile = "sweep.tsv";
+        List<(MapStyle, int)> only = null;
+        // A custom mix per map (Custom:seed:sea=...,land=...,river=...,lakes=... in --only), over MIX.
+        var jobMix = new Dictionary<(MapStyle, int), string>();
+        (MapStyle, int)? ParseMap(string spec)
+        {
+            string[] f = spec.Split('#')[0].Trim().Split(':');
+            if (f.Length < 2 || !Enum.TryParse(f[0], true, out MapStyle st) || !int.TryParse(f[1], NumberStyles.Integer, ci, out int sd))
+            {
+                return null;
+            }
+            if (f.Length > 2)
+            {
+                jobMix[(st, sd)] = f[2].Replace(',', ' ');
+            }
+            return (st, sd);
+        }
+        var styles = new List<MapStyle>
+        {
+            MapStyle.Island, MapStyle.Archipelago, MapStyle.Coast, MapStyle.RiverValley, MapStyle.Mountains, MapStyle.Lakes, MapStyle.Surprise,
+        };
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--from": from = int.Parse(args[++i], ci); break;
+                case "--constraints": constraints = args[++i]; break;
+                case "--out": outFile = args[++i]; break;
+                case "--only":
+                    // --only Coast:681584028,Surprise:242769517 (a custom mix's parts after a second colon, joined by
+                    // '+': Custom:1:sea=None+land=Hilly+river=FromALake+lakes=Random)
+                    only = args[++i].Split(',').Select(x => ParseMap(x.Replace('+', ','))).Where(x => x.HasValue).Select(x => x.Value).ToList();
+                    break;
+                case "--styles":
+                    styles = args[++i].Split(',').Select(x => Enum.Parse<MapStyle>(x, true)).ToList();
+                    break;
+                case "--regress":
+                    // Maps an earlier sweep flagged, plus the seeds in regress.txt if present: the quick
+                    // "did I break or fix it" check.
+                    only = only ?? new List<(MapStyle, int)>();
+                    foreach (string line in File.ReadLines(args[++i]).Skip(1))
+                    {
+                        string[] f = line.Split('\t');
+                        if (f.Length > 1 && Enum.TryParse(f[0], true, out MapStyle rs) && int.TryParse(f[1], NumberStyles.Integer, ci, out int seed))
+                        {
+                            only.Add((rs, seed));
+                        }
+                    }
+                    string kept = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "regress.txt");
+                    if (File.Exists(kept))
+                    {
+                        foreach (string line in File.ReadLines(kept))
+                        {
+                            if (ParseMap(line) is (MapStyle, int) map)
+                            {
+                                only.Add(map);
+                            }
+                        }
+                    }
+                    only = only.Distinct().ToList();
+                    break;
+            }
+        }
+
+        // Seeds like the game's (1..1e9), spread out, the same every run for the same --from.
+        var jobs = new List<(MapStyle style, int seed)>();
+        if (only != null)
+        {
+            jobs.AddRange(only);
+            styles = only.Select(o => o.Item1).Distinct().ToList();
+        }
+        else foreach (MapStyle style in styles)
+        {
+            var rng = new Rng(from * 7919 + (int)style * 104729);
+            for (int k = 0; k < perStyle; k++)
+            {
+                jobs.Add((style, 1 + rng.Next(999999999)));
+            }
+        }
+
+        var findings = new ConcurrentBag<Finding>();
+        var stats = new ConcurrentBag<(MapStyle style, NetStat stat)>();
+        // Findings are written as they come, so an interrupted sweep keeps what it found.
+        var log = new StreamWriter(outFile + ".partial") { AutoFlush = true };
+        log.WriteLine("style\tseed\trecipe\tkind\tdetail");
+        // One row per map, so two sweeps can be compared map by map: same output or not, what changed, how fast.
+        var mapsLog = new StreamWriter(Path.ChangeExtension(outFile, null) + ".maps.tsv") { AutoFlush = true };
+        mapsLog.WriteLine("style\tseed\trecipe\tgen_ms\theights_hash\twater_hash\tland\tlake_sources\triver_points\tfindings");
+        var genTimes = new ConcurrentBag<(MapStyle style, int seed, string recipe, long ms)>();
+        object logLock = new object();
+        var mapsDone = new ConcurrentDictionary<MapStyle, int>();
+        var recipes = new ConcurrentDictionary<int, string>();
+        var sw = Stopwatch.StartNew();
+        int done = 0;
+        // Memory watchdog: a map whose generation runs away with memory is named and the sweep stops, instead of eating
+        // the machine. Run under a memory cap as well.
+        var active = new ConcurrentDictionary<int, string>();
+        long limitBytes = 4L << 30;
+        var watchdog = new System.Threading.Thread(() =>
+        {
+            var me = Process.GetCurrentProcess();
+            while (true)
+            {
+                System.Threading.Thread.Sleep(100);
+                me.Refresh();
+                if (me.WorkingSet64 > limitBytes)
+                {
+                    Console.Error.WriteLine($"RUNAWAY: {me.WorkingSet64 >> 20} MB while generating: {string.Join("; ", active.Values)}");
+                    Console.Error.Flush();
+                    Environment.Exit(3);
+                }
+            }
+        }) { IsBackground = true };
+        watchdog.Start();
+        // Two maps at a time: each already uses all cores. Run with nice and DOTNET_PROCESSOR_COUNT below the core
+        // count; three at once on all cores froze the desktop.
+        Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2 }, job =>
+        {
+            GenRequest req = constraints != null ? Program.LoadRequestPublic(constraints) : Program.SyntheticRequestPublic();
+            req.m_Style = job.style;
+            req.m_Seed = job.seed;
+            // The Custom style takes its mix from MIX="sea=... land=... river=... lakes=..." (--styles Custom), or the map's own.
+            string mixText = (Environment.GetEnvironmentVariable("MIX") ?? "") + " " + (jobMix.TryGetValue((job.style, job.seed), out string own) ? own : "");
+            foreach (string part in mixText.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] kv = part.Split('=');
+                if (kv.Length != 2) continue;
+                if (kv[0] == "sea") req.m_Sea = Enum.Parse<SeaChoice>(kv[1], true);
+                if (kv[0] == "land") req.m_Land = Enum.Parse<LandChoice>(kv[1], true);
+                if (kv[0] == "river") req.m_River = Enum.Parse<RiverChoice>(kv[1], true);
+                if (kv[0] == "lakes") req.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
+            }
+            req.m_WorldResolution = 0;
+            req.m_OwnConnections = true;
+            req.m_ChooseStart = true;
+            req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
+            req.m_Constraints.Clear();
+            req.m_TreeTarget = 0;
+            GenResult res;
+            long g0 = Stopwatch.GetTimestamp();
+            int slot = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            active[slot] = $"{job.style} {job.seed}";
+            try
+            {
+                res = TerrainGenerator.Generate(req);
+            }
+            catch (Exception e)
+            {
+                findings.Add(new Finding { Style = job.style, Seed = job.seed, Recipe = "?", Kind = "crash", Detail = e.GetType().Name + ": " + e.Message });
+                return;
+            }
+            long genMs = (Stopwatch.GetTimestamp() - g0) * 1000 / Stopwatch.Frequency;
+            genTimes.Add((job.style, job.seed, res.m_Recipe, genMs));
+            recipes[job.seed] = res.m_Recipe;
+            foreach (NetStat st in Stats(req, res))
+            {
+                stats.Add((job.style, st));
+            }
+            int found = 0;
+            foreach ((string kind, string detail) in Detect(req, res))
+            {
+                found++;
+                findings.Add(new Finding { Style = job.style, Seed = job.seed, Recipe = res.m_Recipe, Kind = kind, Detail = detail });
+                lock (logLock)
+                {
+                    log.WriteLine($"{job.style}\t{job.seed}\t{res.m_Recipe}\t{kind}\t{detail}");
+                }
+            }
+            lock (logLock)
+            {
+                mapsLog.WriteLine(string.Join("\t", job.style, job.seed, res.m_Recipe, genMs, Hash(res.m_Heights).ToString("x16"),
+                    Hash(res.m_WaterSurface).ToString("x16"), res.m_LandFraction.ToString("F4", ci), res.m_Lakes.Count,
+                    res.m_RiverLineX?.Length ?? 0, found));
+            }
+            active.TryRemove(slot, out _);
+            mapsDone.AddOrUpdate(job.style, 1, (_, v) => v + 1);
+            int d = System.Threading.Interlocked.Increment(ref done);
+            if (d % 25 == 0)
+            {
+                Console.Error.WriteLine($"  {d}/{jobs.Count} maps, {sw.Elapsed.TotalSeconds:F0} s, {Process.GetCurrentProcess().WorkingSet64 >> 20} MB");
+            }
+        });
+
+        // Slow maps: generation over 2.5x the median of their style (noisy below that, two maps run at a time).
+        foreach (var byStyle in genTimes.GroupBy(g => g.style))
+        {
+            long[] sorted = byStyle.Select(g => g.ms).OrderBy(v => v).ToArray();
+            long median = sorted[sorted.Length / 2];
+            if (sorted.Length < 5)
+            {
+                continue;
+            }
+            foreach (var g in byStyle.Where(g => g.ms > 2.5 * median))
+            {
+                string detail = $"generated in {g.ms} ms, {g.ms / (double)median:F1} x the style's median of {median} ms";
+                findings.Add(new Finding { Style = g.style, Seed = g.seed, Recipe = g.recipe, Kind = "slow-map", Detail = detail });
+                log.WriteLine($"{g.style}\t{g.seed}\t{g.recipe}\tslow-map\t{detail}");
+            }
+        }
+        log.Dispose();
+        mapsLog.Dispose();
+        File.Delete(outFile + ".partial");
+        using (var w = new StreamWriter(outFile))
+        {
+            w.WriteLine("style\tseed\trecipe\tkind\tdetail");
+            foreach (Finding f in findings.OrderBy(f => f.Kind).ThenBy(f => f.Style).ThenBy(f => f.Seed))
+            {
+                w.WriteLine($"{f.Style}\t{f.Seed}\t{f.Recipe}\t{f.Kind}\t{f.Detail}");
+            }
+        }
+
+        Console.WriteLine($"{jobs.Count} maps in {sw.Elapsed.TotalSeconds:F0} s ({string.Join(", ", styles.Select(s => $"{s} {(mapsDone.TryGetValue(s, out int v) ? v : 0)}"))})");
+        foreach (IGrouping<string, Finding> kind in findings.GroupBy(f => f.Kind).OrderByDescending(g => g.Select(f => f.Seed).Distinct().Count()))
+        {
+            int maps = kind.Select(f => (f.Style, f.Seed)).Distinct().Count();
+            string byStyle = string.Join(", ", kind.GroupBy(f => f.Style).Select(g => $"{g.Key} {g.Select(f => f.Seed).Distinct().Count()}"));
+            Console.WriteLine($"{kind.Key,-22} {maps,4} maps ({byStyle})");
+            foreach (Finding f in kind.GroupBy(f => (f.Style, f.Seed)).Select(g => g.First()).Take(3))
+            {
+                Console.WriteLine($"     {f.Style} {f.Seed} [{f.Recipe}]: {f.Detail}");
+            }
+        }
+        if (findings.IsEmpty)
+        {
+            Console.WriteLine("no findings");
+        }
+        // How the lines are built, per kind and style: to compare planners, not to judge single maps.
+        Console.WriteLine("nets (mean over maps): length, on bridges, in tunnels or cuttings, tallest bridge (median / worst)");
+        foreach (var g in stats.GroupBy(x => (x.stat.Kind, x.style)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.style))
+        {
+            var list = g.Select(x => x.stat).ToList();
+            var tall = list.Select(t => t.MaxBridge).OrderBy(v => v).ToList();
+            Console.WriteLine($"  {g.Key.Kind,-5} {g.Key.style,-12} {list.Average(t => t.Length) / 1000f,5:F1} km  bridge {list.Average(t => t.Bridge / Math.Max(1f, t.Length)),4:P0}  " +
+                              $"tunnel {list.Average(t => t.Tunnel / Math.Max(1f, t.Length)),4:P0}  tallest {tall[tall.Count / 2],4:F0} / {tall[tall.Count - 1],4:F0} m");
+        }
+        Console.WriteLine($"all findings: {Path.GetFullPath(outFile)}");
+        return 0;
+    }
+
+    /// <summary>FNV-1a over the raw bits (two floats at a time): equal hashes mean bit-identical output.</summary>
+    private static ulong Hash(float[] a)
+    {
+        if (a == null)
+        {
+            return 0;
+        }
+        ulong h = 14695981039346656037UL;
+        ReadOnlySpan<ulong> words = System.Runtime.InteropServices.MemoryMarshal.Cast<float, ulong>(a.AsSpan());
+        foreach (ulong v in words)
+        {
+            h ^= v;
+            h *= 1099511628211UL;
+        }
+        return h;
+    }
+
+    private sealed class NetStat
+    {
+        public string Kind;
+        public float Length, Bridge, Tunnel, MaxBridge;
+    }
+
+    /// <summary>
+    /// Length on bridges and in tunnels or cuttings (not undersea island tunnels), and the tallest bridge over the
+    /// final ground.
+    /// </summary>
+    private static List<NetStat> Stats(GenRequest req, GenResult res)
+    {
+        var list = new List<NetStat>();
+        foreach (PlannedNet net in res.m_Planned)
+        {
+            if (net.m_Kind != PlannedKind.Road && net.m_Kind != PlannedKind.Rail)
+            {
+                continue;
+            }
+            var st = new NetStat { Kind = net.m_Kind == PlannedKind.Rail ? "rail" : "road" };
+            for (int i = 0; i + 1 < net.Count; i++)
+            {
+                float len = D(net.m_X[i], net.m_Z[i], net.m_X[i + 1], net.m_Z[i + 1]);
+                st.Length += len;
+                if (net.m_Mode[i] == 1 && net.m_Mode[i + 1] == 1) st.Bridge += len;
+                else if (net.m_Mode[i] == -1 && net.m_Mode[i + 1] == -1 && !net.m_UnderSea[i] && !net.m_UnderSea[i + 1]) st.Tunnel += len;
+            }
+            for (int i = 0; i < net.Count; i++)
+            {
+                if (net.m_Mode[i] == 1 && !net.m_UnderSea[i])
+                {
+                    st.MaxBridge = Math.Max(st.MaxBridge, net.m_Y[i] - Program.SamplePublic(res, net.m_X[i], net.m_Z[i]));
+                }
+            }
+            list.Add(st);
+        }
+        return list;
+    }
+
+    // ------------------------------------------------------------------ detectors
+
+    private static IEnumerable<(string, string)> Detect(GenRequest req, GenResult res)
+    {
+        var list = new List<(string, string)>();
+        float sea = req.m_SeaLevel;
+        int n = res.m_HydroResolution;
+        float cell = 2f * kHalf / n;
+
+        bool Wet(float x, float z)
+        {
+            int cx = Math.Clamp((int)((x + kHalf) / cell), 0, n - 1), cz = Math.Clamp((int)((z + kHalf) / cell), 0, n - 1);
+            float g = Program.SamplePublic(res, x, z);
+            return res.m_WaterSurface[cz * n + cx] > g + 0.3f || g < sea - 0.3f;
+        }
+
+        // --- heights sane
+        foreach (float h in res.m_Heights)
+        {
+            if (float.IsNaN(h) || h < req.m_MinHeight || h > req.m_MaxHeight)
+            {
+                list.Add(("bad-height", $"{h}"));
+                break;
+            }
+        }
+
+        // Distance from each wet cell to the nearest dry one (chamfer), to tell a line hugging a shore from one
+        // crossing water.
+        var toLand = new float[n * n];
+        for (int c = 0; c < n * n; c++)
+        {
+            float g = Program.SamplePublic(res, -kHalf + (c % n + 0.5f) * cell, -kHalf + (c / n + 0.5f) * cell);
+            toLand[c] = res.m_WaterSurface[c] > g + 0.3f || g < sea - 0.3f ? float.MaxValue : 0f;
+        }
+        for (int pass = 0; pass < 2; pass++)
+        {
+            int s0 = pass == 0 ? 1 : -1;
+            for (int k = 0; k < n * n; k++)
+            {
+                int c = pass == 0 ? k : n * n - 1 - k;
+                int cx = c % n, cz = c / n;
+                for (int q = 0; q < 4; q++)
+                {
+                    // The four neighbours already visited in this pass's order.
+                    int dx = q == 0 ? -1 : q == 1 ? -1 : q == 2 ? 0 : 1, dz = q == 0 ? 0 : -1;
+                    int nx = cx + dx * s0, nz = cz + dz * s0;
+                    if (nx < 0 || nz < 0 || nx >= n || nz >= n)
+                    {
+                        continue;
+                    }
+                    float step = dx != 0 && dz != 0 ? 1.414f * cell : cell;
+                    toLand[c] = Math.Min(toLand[c], toLand[nz * n + nx] + step);
+                }
+            }
+        }
+
+        // --- nets
+        PlannedNet road = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
+        if (req.m_WantRail && !res.m_Recipe.StartsWith("island") && !res.m_Recipe.StartsWith("archipelago") && res.m_Planned.Find(p => p.m_Kind == PlannedKind.Rail) == null)
+        {
+            list.Add(("no-railway", "no railway planned"));
+        }
+        foreach (PlannedNet net in res.m_Planned)
+        {
+            if (net.m_Kind != PlannedKind.Road && net.m_Kind != PlannedKind.Rail)
+            {
+                continue;
+            }
+            string name = net.m_Kind == PlannedKind.Rail ? "rail" : "road";
+            int count = net.Count;
+            var along = new float[count];
+            for (int i = 1; i < count; i++)
+            {
+                along[i] = along[i - 1] + D(net.m_X[i - 1], net.m_Z[i - 1], net.m_X[i], net.m_Z[i]);
+            }
+
+            // Crosses itself.
+            for (int i = 0; i + 1 < count; i++)
+            {
+                for (int j = i + 2; j + 1 < count; j++)
+                {
+                    if (Cross(net.m_X[i], net.m_Z[i], net.m_X[i + 1], net.m_Z[i + 1], net.m_X[j], net.m_Z[j], net.m_X[j + 1], net.m_Z[j + 1]))
+                    {
+                        list.Add((name + "-crosses-itself", $"at ({net.m_X[i]:F0},{net.m_Z[i]:F0}): pieces {i} ({net.m_X[i]:F1},{net.m_Z[i]:F1})-({net.m_X[i + 1]:F1},{net.m_Z[i + 1]:F1}) and {j} ({net.m_X[j]:F1},{net.m_Z[j]:F1})-({net.m_X[j + 1]:F1},{net.m_Z[j + 1]:F1}) of {count}"));
+                        i = count;
+                        break;
+                    }
+                }
+            }
+
+            // Doubles back alongside itself.
+            float doubled = 0f;
+            float dx0 = 0f, dz0 = 0f;
+            for (int i = 1; i < count; i++)
+            {
+                for (int j = 0; j < count; j++)
+                {
+                    if (Math.Abs(along[j] - along[i]) >= 600f && D(net.m_X[i], net.m_Z[i], net.m_X[j], net.m_Z[j]) < 60f)
+                    {
+                        if (doubled == 0f) { dx0 = net.m_X[i]; dz0 = net.m_Z[i]; }
+                        doubled += along[i] - along[i - 1];
+                        break;
+                    }
+                }
+            }
+            if (doubled > 150f)
+            {
+                list.Add((name + "-doubles-back", $"{doubled:F0} m from ({dx0:F0},{dz0:F0})"));
+            }
+
+            // Over water: at grade or in a cut (in the water), or a long stretch along water on a bridge.
+            float atGradeWet = 0f, run = 0f, worstRun = 0f, rx = 0f, rz = 0f, wx = 0f, wz = 0f;
+            float runShore = 0f, worstShore = 0f;
+            for (int i = 0; i + 1 < count; i++)
+            {
+                float len = along[i + 1] - along[i];
+                for (int q = 0; q < 4; q++)
+                {
+                    float f = (q + 0.5f) / 4f;
+                    float x = net.m_X[i] + (net.m_X[i + 1] - net.m_X[i]) * f, z = net.m_Z[i] + (net.m_Z[i + 1] - net.m_Z[i]) * f;
+                    if (Math.Abs(x) > kHalf - 30f || Math.Abs(z) > kHalf - 30f)
+                    {
+                        continue;
+                    }
+                    int at = f < 0.5f ? i : i + 1;
+                    // A real tunnel (kept covered by AddConstraints: undersea, deeper than 15 m, or below sea level by
+                    // the shore) passes under water unharmed.
+                    bool tunnel = net.m_UnderSea[at] || (net.m_Covered != null && net.m_Covered[at]);
+                    if (Wet(x, z) && !tunnel)
+                    {
+                        // At grade the game lays the track on the ground; a shallow cut is built against the final
+                        // ground, so where that ended lower the track stands on pillars and only counts when below the
+                        // water's surface.
+                        int wc = Math.Clamp((int)((z + kHalf) / cell), 0, n - 1) * n + Math.Clamp((int)((x + kHalf) / cell), 0, n - 1);
+                        float trackY = net.m_Y[i] + (net.m_Y[i + 1] - net.m_Y[i]) * f;
+                        if (net.m_Mode[at] == 0 || (net.m_Mode[at] < 0 && trackY < res.m_WaterSurface[wc] + 0.5f))
+                        {
+                            if (atGradeWet == 0f) { wx = x; wz = z; }
+                            atGradeWet += len / 4f;
+                        }
+                        run += len / 4f;
+                        runShore += toLand[wc] * len / 4f;
+                        // Along the water: hugging the shore (on average within 80 m of land) for 450 m, or any bridge
+                        // over 1.5 km. Crossing a lake straight is fine.
+                        bool hugging = (run > 450f && runShore / run < 80f) || run > 1500f;
+                        if (hugging && run > worstRun) { worstRun = run; worstShore = runShore / run; rx = x; rz = z; }
+                    }
+                    else
+                    {
+                        run = 0f;
+                        runShore = 0f;
+                    }
+                }
+            }
+            if (atGradeWet > 40f)
+            {
+                list.Add((name + "-in-water", $"{atGradeWet:F0} m at grade/in a cut under water, from ({wx:F0},{wz:F0})"));
+            }
+            if (worstRun > 0f)
+            {
+                list.Add((name + "-along-water", $"{worstRun:F0} m in one stretch over water, on average {worstShore:F0} m from land, ending ({rx:F0},{rz:F0})"));
+            }
+
+            // Ends (outside connections) in water.
+            foreach (int e in new[] { 0, count - 1 })
+            {
+                float x = net.m_X[e], z = net.m_Z[e];
+                if (Math.Abs(x) < kHalf - 1f && Math.Abs(z) < kHalf - 1f)
+                {
+                    continue;
+                }
+                if (net.m_UnderSea[e])
+                {
+                    continue;
+                }
+                // Just inside the edge, where the game's water and ground are.
+                float ix = Math.Clamp(x, -kHalf + 40f, kHalf - 40f), iz = Math.Clamp(z, -kHalf + 40f, kHalf - 40f);
+                if (Wet(ix, iz))
+                {
+                    list.Add((name + "-edge-in-water", $"outside connection at ({x:F0},{z:F0})"));
+                }
+            }
+
+            // Tall bridges (over the final ground) and lines that are mostly bridge and tunnel.
+            foreach (NetStat st in Stats(req, res))
+            {
+                if (st.Kind == name && st.MaxBridge > 60f)
+                {
+                    list.Add((name + "-tall-bridge", $"{st.MaxBridge:F0} m above the ground"));
+                }
+                // Viaducts are what shows; long tunnels out of a mountain basin are what real railways build.
+                if (st.Kind == name && st.Length > 1000f && st.Bridge / st.Length > 0.4f)
+                {
+                    list.Add((name + "-mostly-bridge", $"{st.Bridge / st.Length:P0} on bridges, {st.Tunnel / st.Length:P0} in tunnels or cuttings"));
+                }
+            }
+
+            // Tight curves (circumradius of three points ~100 m apart).
+            float minR = float.MaxValue, cxm = 0f, czm = 0f;
+            int stepI = Math.Max(1, (int)Math.Round(100f / Math.Max(10f, along[count - 1] / Math.Max(1, count - 1))));
+            for (int i = stepI; i + stepI < count; i++)
+            {
+                float r = Circumradius(net.m_X[i - stepI], net.m_Z[i - stepI], net.m_X[i], net.m_Z[i], net.m_X[i + stepI], net.m_Z[i + stepI]);
+                if (r < minR) { minR = r; cxm = net.m_X[i]; czm = net.m_Z[i]; }
+            }
+            float limit = net.m_Kind == PlannedKind.Rail ? 200f : 50f;
+            if (minR < limit)
+            {
+                list.Add((name + "-tight-curve", $"radius {minR:F0} m at ({cxm:F0},{czm:F0})"));
+            }
+
+            // Steep at grade (final ground under ground-mode points).
+            float maxGrade = 0f, gx = 0f, gz = 0f;
+            for (int i = 0; i + 1 < count; i++)
+            {
+                if (net.m_Mode[i] != 0 || net.m_Mode[i + 1] != 0)
+                {
+                    continue;
+                }
+                float len = along[i + 1] - along[i];
+                if (len < 20f)
+                {
+                    continue;
+                }
+                float g = Math.Abs(Program.SamplePublic(res, net.m_X[i + 1], net.m_Z[i + 1]) - Program.SamplePublic(res, net.m_X[i], net.m_Z[i])) / len;
+                if (g > maxGrade) { maxGrade = g; gx = net.m_X[i]; gz = net.m_Z[i]; }
+            }
+            float gLimit = net.m_Kind == PlannedKind.Rail ? 0.045f : 0.10f;
+            if (maxGrade > gLimit)
+            {
+                list.Add((name + "-steep", $"{maxGrade:P1} at grade at ({gx:F0},{gz:F0})"));
+            }
+        }
+
+        // Rail and road crossing at the same level; rail pillars on the avenue.
+        PlannedNet rail = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Rail);
+        if (rail != null && road != null)
+        {
+            for (int i = 0; i + 1 < rail.Count; i++)
+            {
+                for (int j = 0; j + 1 < road.Count; j++)
+                {
+                    if (!Cross(rail.m_X[i], rail.m_Z[i], rail.m_X[i + 1], rail.m_Z[i + 1], road.m_X[j], road.m_Z[j], road.m_X[j + 1], road.m_Z[j + 1]))
+                    {
+                        continue;
+                    }
+                    // Heights where the two centre lines meet (segment averages misread a road climbing at 6 %).
+                    float ax = rail.m_X[i], az = rail.m_Z[i], bx = rail.m_X[i + 1] - ax, bz = rail.m_Z[i + 1] - az;
+                    float cx = road.m_X[j], cz = road.m_Z[j], dx = road.m_X[j + 1] - cx, dz = road.m_Z[j + 1] - cz;
+                    float den = bx * dz - bz * dx;
+                    float t = Math.Clamp(((cx - ax) * dz - (cz - az) * dx) / den, 0f, 1f);
+                    float u = Math.Clamp(((cx - ax) * bz - (cz - az) * bx) / den, 0f, 1f);
+                    float dy = rail.m_Y[i] + (rail.m_Y[i + 1] - rail.m_Y[i]) * t - (road.m_Y[j] + (road.m_Y[j + 1] - road.m_Y[j]) * u);
+                    if (Math.Abs(dy) < 6f)
+                    {
+                        list.Add(("rail-road-level-crossing", $"at ({rail.m_X[i]:F0},{rail.m_Z[i]:F0}), {dy:F1} m apart"));
+                    }
+                }
+            }
+            for (int i = 0; i < rail.Count; i++)
+            {
+                if (rail.m_Mode[i] != 1)
+                {
+                    continue;
+                }
+                for (int j = 0; j + 1 < road.Count; j++)
+                {
+                    if (SegDist(rail.m_X[i], rail.m_Z[i], road.m_X[j], road.m_Z[j], road.m_X[j + 1], road.m_Z[j + 1]) < 22f)
+                    {
+                        list.Add(("rail-pillar-on-road", $"at ({rail.m_X[i]:F0},{rail.m_Z[i]:F0})"));
+                        j = road.Count;
+                        i = rail.Count;
+                    }
+                }
+            }
+        }
+
+        // --- start area
+        if (res.m_StartAreaLandFraction < 0.95f)
+        {
+            list.Add(("start-wet", $"{1f - res.m_StartAreaLandFraction:P0} of the starting tiles under water"));
+        }
+        if (road != null && res.m_StartCentre != null)
+        {
+            float d = D(road.m_X[0], road.m_Z[0], res.m_StartCentre[0], res.m_StartCentre[1]);
+            if (d > 600f)
+            {
+                list.Add(("road-misses-start", $"avenue starts {d:F0} m from the start centre"));
+            }
+        }
+
+        // --- river
+        if (res.m_RiverLineX != null)
+        {
+            float gap = 0f, worstGap = 0f, gpx = 0f, gpz = 0f;
+            int m = res.m_RiverLineX.Length;
+            for (int i = 0; i < m; i++)
+            {
+                float x = res.m_RiverLineX[i], z = res.m_RiverLineZ[i];
+                if (Math.Abs(x) > kHalf - 250f || Math.Abs(z) > kHalf - 250f)
+                {
+                    gap = 0f;
+                    continue;
+                }
+                if (Wet(x, z))
+                {
+                    gap = 0f;
+                }
+                else
+                {
+                    gap += 50f;
+                    if (gap > worstGap) { worstGap = gap; gpx = x; gpz = z; }
+                }
+            }
+            // Natural rivers: a spring under high ground, a gentle first kilometre (steeper, the game's water runs off
+            // and shows as puddles), and no leaving the map to come back in.
+            {
+                float hx = res.m_RiverLineX[0], hz = res.m_RiverLineZ[0];
+                bool rises = Math.Abs(hx) < kHalf - 500f && Math.Abs(hz) < kHalf - 500f;
+                if (rises)
+                {
+                    float high = float.MinValue;
+                    for (float dz = -1500f; dz <= 1500f; dz += 100f)
+                    {
+                        for (float dx = -1500f; dx <= 1500f; dx += 100f)
+                        {
+                            float qx = hx + dx, qz = hz + dz;
+                            if (dx * dx + dz * dz <= 1500f * 1500f && Math.Abs(qx) < kHalf && Math.Abs(qz) < kHalf)
+                            {
+                                high = Math.Max(high, Program.SamplePublic(res, qx, qz));
+                            }
+                        }
+                    }
+                    float springY = sea + res.m_RiverLineSurface[0];
+                    // (Not for a river out of a lake: a lake needs no high ground.)
+                    if (high - springY < 30f && !res.m_RiverLakeHead)
+                    {
+                        list.Add(("river-spring-low", $"spring at ({hx:F0},{hz:F0}) with land only {high - springY:F0} m above it within 1.5 km"));
+                    }
+                    // River out of a lake with no lake: planned water 1 m+ over the ground within 400 m of its head,
+                    // off its channel.
+                    if (res.m_RiverLakeHead)
+                    {
+                        int hn = res.m_HydroResolution;
+                        float hcell = 2f * kHalf / hn;
+                        int lakeCells = 0;
+                        for (float dz = -400f; dz <= 400f; dz += hcell)
+                        {
+                            for (float dx = -400f; dx <= 400f; dx += hcell)
+                            {
+                                float qx = hx + dx, qz = hz + dz;
+                                if (dx * dx + dz * dz > 400f * 400f || Math.Abs(qx) >= kHalf || Math.Abs(qz) >= kHalf || OnRiverBank(res, qx, qz))
+                                {
+                                    continue;
+                                }
+                                int ci = Math.Clamp((int)((qz + kHalf) / hcell), 0, hn - 1) * hn + Math.Clamp((int)((qx + kHalf) / hcell), 0, hn - 1);
+                                if (res.m_WaterSurface[ci] > Program.SamplePublic(res, qx, qz) + 1f)
+                                {
+                                    lakeCells++;
+                                }
+                            }
+                        }
+                        if (lakeCells * hcell * hcell < 10000f)
+                        {
+                            list.Add(("river-lake-head-dry", $"the river is to come out of a lake at ({hx:F0},{hz:F0}), but only {lakeCells * hcell * hcell / 1e4f:F1} ha of lake lies within 400 m"));
+                        }
+                    }
+                    int k1 = 0;
+                    float run = 0f;
+                    while (k1 + 1 < m && run < 1000f)
+                    {
+                        run += D(res.m_RiverLineX[k1], res.m_RiverLineZ[k1], res.m_RiverLineX[k1 + 1], res.m_RiverLineZ[k1 + 1]);
+                        k1++;
+                    }
+                    float headSlope = (res.m_RiverLineSurface[0] - res.m_RiverLineSurface[k1]) / Math.Max(1f, run);
+                    if (headSlope > 0.085f)
+                    {
+                        list.Add(("river-head-steep", $"water falls {headSlope:P1} over the first {run:F0} m below the spring at ({hx:F0},{hz:F0})"));
+                    }
+                }
+                // River into a lake with no lake: under 10 ha of planned water 1 m+ over the ground within 600 m of its
+                // end, off its channel.
+                if (res.m_RiverIntoLake)
+                {
+                    float lx = res.m_RiverLineX[m - 1], lz = res.m_RiverLineZ[m - 1];
+                    int hn = res.m_HydroResolution;
+                    float hcell = 2f * kHalf / hn;
+                    int lakeCells = 0;
+                    for (float dz = -600f; dz <= 600f; dz += hcell)
+                    {
+                        for (float dx = -600f; dx <= 600f; dx += hcell)
+                        {
+                            float qx = lx + dx, qz = lz + dz;
+                            if (dx * dx + dz * dz > 600f * 600f || Math.Abs(qx) >= kHalf || Math.Abs(qz) >= kHalf || OnRiverBank(res, qx, qz))
+                            {
+                                continue;
+                            }
+                            int ci = Math.Clamp((int)((qz + kHalf) / hcell), 0, hn - 1) * hn + Math.Clamp((int)((qx + kHalf) / hcell), 0, hn - 1);
+                            if (res.m_WaterSurface[ci] > Program.SamplePublic(res, qx, qz) + 1f)
+                            {
+                                lakeCells++;
+                            }
+                        }
+                    }
+                    if (lakeCells * hcell * hcell < 100000f)
+                    {
+                        list.Add(("river-into-lake-dry", $"the river is to end in a lake at ({lx:F0},{lz:F0}), but only {lakeCells * hcell * hcell / 1e4f:F1} ha of lake lies within 600 m"));
+                    }
+                }
+                // The lake asked for and not made (not a bug: how often the generator falls back).
+                if (res.m_Recipe.Contains("river from a lake") && !res.m_RiverLakeHead)
+                {
+                    list.Add(("river-lake-head-unplanned", "a river from a lake was asked for, but it rises from a spring"));
+                }
+                if (res.m_Recipe.Contains("river into a lake") && !res.m_RiverIntoLake)
+                {
+                    list.Add(("river-into-lake-unplanned", "a river into a lake was asked for, but no place along it held one"));
+                }
+                // Sharp bends: a vertex of the final line (50 m apart) turning more than 60 degrees (LimitBends keeps
+                // them under ~29).
+                {
+                    int bends = 0;
+                    float worstTurn = 0f, bx = 0f, bz = 0f;
+                    for (int i = 1; i + 1 < m; i++)
+                    {
+                        float ax = res.m_RiverLineX[i] - res.m_RiverLineX[i - 1], az = res.m_RiverLineZ[i] - res.m_RiverLineZ[i - 1];
+                        float cx = res.m_RiverLineX[i + 1] - res.m_RiverLineX[i], cz = res.m_RiverLineZ[i + 1] - res.m_RiverLineZ[i];
+                        float la = MathF.Sqrt(ax * ax + az * az), lc = MathF.Sqrt(cx * cx + cz * cz);
+                        if (la < 1f || lc < 1f)
+                        {
+                            continue;
+                        }
+                        float turn = MathF.Acos(Math.Clamp((ax * cx + az * cz) / (la * lc), -1f, 1f)) * 180f / MathF.PI;
+                        if (turn > 60f)
+                        {
+                            bends++;
+                            if (turn > worstTurn)
+                            {
+                                worstTurn = turn;
+                                bx = res.m_RiverLineX[i];
+                                bz = res.m_RiverLineZ[i];
+                            }
+                        }
+                    }
+                    if (bends > 0)
+                    {
+                        list.Add(("river-bend", $"{bends} points of the river turn more than 60 degrees, the sharpest {worstTurn:F0} at ({bx:F0},{bz:F0})"));
+                    }
+                }
+                // Bank walls: one-pixel ground steps within half-width + 60 m of the line, over 1.5 m and more than
+                // three times the steps either side. They draw as a sawtooth along diagonal banks in game.
+                {
+                    int r = res.m_Resolution;
+                    float px = 2f * kHalf / r;
+                    float[] hm = res.m_Heights;
+                    var seen = new HashSet<int>();
+                    int walls = 0, cutWalls = 0;
+                    float tallest = 0f, wx = 0f, wz = 0f, cutTallest = 0f, cwx = 0f, cwz = 0f;
+                    // Within a road's or railway's reach the step is its cut or embankment edge, not the bank: counted
+                    // apart.
+                    bool NearNet(float qx, float qz)
+                    {
+                        foreach (Constraint c in req.m_Constraints)
+                        {
+                            if (SegDist(qx, qz, c.m_X0, c.m_Z0, c.m_X1, c.m_Z1) < c.m_HalfWidth + 40f)
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    for (int i = 0; i < m; i++)
+                    {
+                        float vx = res.m_RiverLineX[i], vz = res.m_RiverLineZ[i];
+                        if (Math.Abs(vx) > kHalf - 100f || Math.Abs(vz) > kHalf - 100f)
+                        {
+                            continue;
+                        }
+                        float reach = res.m_RiverLineHalfWidth[i] + 60f;
+                        // Only steps that stand out of the water (a narrow river's channel wall is pixel-steep
+                        // underwater).
+                        float waterTop = sea + res.m_RiverLineSurface[i] + 0.3f;
+                        int cx = (int)((vx + kHalf) / px), cz = (int)((vz + kHalf) / px), rr = (int)(reach / px) + 1;
+                        for (int z = Math.Max(2, cz - rr); z <= Math.Min(r - 3, cz + rr); z++)
+                        {
+                            for (int x = Math.Max(2, cx - rr); x <= Math.Min(r - 3, cx + rr); x++)
+                            {
+                                // Judged against the nearest line point's water (on a steep head it changes metres
+                                // within a window).
+                                float qx0 = -kHalf + (x + 0.5f) * px - vx, qz0 = -kHalf + (z + 0.5f) * px - vz;
+                                float di = qx0 * qx0 + qz0 * qz0;
+                                if (i > 0 && D(-kHalf + (x + 0.5f) * px, -kHalf + (z + 0.5f) * px, res.m_RiverLineX[i - 1], res.m_RiverLineZ[i - 1]) < MathF.Sqrt(di)
+                                    || i + 1 < m && D(-kHalf + (x + 0.5f) * px, -kHalf + (z + 0.5f) * px, res.m_RiverLineX[i + 1], res.m_RiverLineZ[i + 1]) < MathF.Sqrt(di))
+                                {
+                                    continue;
+                                }
+                                int k = z * r + x;
+                                if (!seen.Add(k))
+                                {
+                                    continue;
+                                }
+                                for (int axis = 0; axis < 2; axis++)
+                                {
+                                    int s1 = axis == 0 ? 1 : r;
+                                    float d0 = Math.Abs(hm[k] - hm[k - s1]), d1 = Math.Abs(hm[k + s1] - hm[k]), d2 = Math.Abs(hm[k + 2 * s1] - hm[k + s1]);
+                                    if (d1 > 1.5f && d1 > 3f * Math.Max(d0, d2) && Math.Max(hm[k], hm[k + s1]) > waterTop)
+                                    {
+                                        float qx = -kHalf + (x + 0.5f) * px, qz = -kHalf + (z + 0.5f) * px;
+                                        if (NearNet(qx, qz))
+                                        {
+                                            cutWalls++;
+                                            if (d1 > cutTallest)
+                                            {
+                                                cutTallest = d1;
+                                                cwx = qx;
+                                                cwz = qz;
+                                            }
+                                            continue;
+                                        }
+                                        walls++;
+                                        if (d1 > tallest)
+                                        {
+                                            tallest = d1;
+                                            wx = qx;
+                                            wz = qz;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (walls > 20)
+                    {
+                        list.Add(("river-bank-wall", $"{walls} one-pixel steps near the river, the tallest {tallest:F1} m at ({wx:F0},{wz:F0})"));
+                    }
+                    if (cutWalls > 20)
+                    {
+                        list.Add(("net-cut-wall", $"{cutWalls} one-pixel steps at a road's or railway's edge near the river, the tallest {cutTallest:F1} m at ({cwx:F0},{cwz:F0})"));
+                    }
+                }
+                int crossings = 0;
+                bool wasIn = Math.Abs(hx) < kHalf && Math.Abs(hz) < kHalf;
+                for (int i = 1; i < m; i++)
+                {
+                    bool isIn = Math.Abs(res.m_RiverLineX[i]) < kHalf && Math.Abs(res.m_RiverLineZ[i]) < kHalf;
+                    if (isIn != wasIn)
+                    {
+                        crossings++;
+                        wasIn = isIn;
+                    }
+                }
+                if (crossings > (rises ? 1 : 2))
+                {
+                    list.Add(("river-leaves-and-returns", $"the river crosses the map edge {crossings} times"));
+                }
+            }
+            // Canyon: a slot with steep walls right at the water, the lower bank more than 20 m over it within 60 m of
+            // the channel (both sides a third steep or more). A valley side rising 30 m in 150 m is just a mountain
+            // valley.
+            {
+                float deepest = 0f, cxk = 0f, czk = 0f;
+                // Not the first 300 m below a spring: a spring at a mountain's foot lies in a V-shaped valley head, as
+                // it should.
+                bool springHere = Math.Abs(res.m_RiverLineX[0]) < kHalf - 500f && Math.Abs(res.m_RiverLineZ[0]) < kHalf - 500f;
+                for (int i = 1; i + 1 < m; i++)
+                {
+                    float x = res.m_RiverLineX[i], z = res.m_RiverLineZ[i];
+                    if (Math.Abs(x) > kHalf - 300f || Math.Abs(z) > kHalf - 300f || res.m_RiverLineSurface[i] <= 0.3f
+                        || springHere && D(x, z, res.m_RiverLineX[0], res.m_RiverLineZ[0]) < 300f)
+                    {
+                        continue;
+                    }
+                    float tx = res.m_RiverLineX[i + 1] - res.m_RiverLineX[i - 1], tz = res.m_RiverLineZ[i + 1] - res.m_RiverLineZ[i - 1];
+                    float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
+                    float w = res.m_RiverLineHalfWidth[i];
+                    float lowSide = float.MaxValue;
+                    foreach (float side in new[] { -1f, 1f })
+                    {
+                        lowSide = Math.Min(lowSide, Program.SamplePublic(res, x - tz / tl * (w + 60f) * side, z + tx / tl * (w + 60f) * side));
+                    }
+                    float depth = lowSide - (sea + res.m_RiverLineSurface[i]);
+                    if (depth > deepest) { deepest = depth; cxk = x; czk = z; }
+                }
+                if (deepest > 20f)
+                {
+                    list.Add(("river-canyon", $"both banks stand over {deepest:F0} m above the water 60 m from the channel at ({cxk:F0},{czk:F0})"));
+                }
+            }
+            if (worstGap > 100f)
+            {
+                list.Add(("river-dry-stretch", $"{worstGap:F0} m of the river's line dry, at ({gpx:F0},{gpz:F0})"));
+            }
+            // Land beside a flowing river lower than its water and dry in the plan: in game the river spills there.
+            if (res.m_RiverLineHalfWidth != null)
+            {
+                // Nearest piece of the line (within 30 vertices): distance, half-width and water. Probing out from one
+                // vertex at a bend lands in the next piece's channel or beside lower water.
+                (float d, float w, float surf) Nearest(float px, float pz, int near)
+                {
+                    (float d, float w, float surf) best = (float.MaxValue, 0f, 0f);
+                    for (int k = Math.Max(0, near - 30); k + 1 < Math.Min(m, near + 30); k++)
+                    {
+                        float ax = res.m_RiverLineX[k], az = res.m_RiverLineZ[k];
+                        float bx = res.m_RiverLineX[k + 1] - ax, bz = res.m_RiverLineZ[k + 1] - az;
+                        float t = Math.Clamp(((px - ax) * bx + (pz - az) * bz) / Math.Max(1e-3f, bx * bx + bz * bz), 0f, 1f);
+                        float d = D(px, pz, ax + bx * t, az + bz * t);
+                        if (d < best.d)
+                        {
+                            best = (d,
+                                res.m_RiverLineHalfWidth[k] + (res.m_RiverLineHalfWidth[k + 1] - res.m_RiverLineHalfWidth[k]) * t,
+                                res.m_RiverLineSurface[k] + (res.m_RiverLineSurface[k + 1] - res.m_RiverLineSurface[k]) * t);
+                        }
+                    }
+                    return best;
+                }
+                int spill = 0;
+                float sx0 = 0f, sz0 = 0f, depth = 0f;
+                for (int i = 1; i + 1 < m; i++)
+                {
+                    float x = res.m_RiverLineX[i], z = res.m_RiverLineZ[i], surf = res.m_RiverLineSurface[i];
+                    if (surf <= 0.3f || Math.Abs(x) > kHalf - 300f || Math.Abs(z) > kHalf - 300f)
+                    {
+                        continue;
+                    }
+                    float tx = res.m_RiverLineX[i + 1] - res.m_RiverLineX[i - 1], tz = res.m_RiverLineZ[i + 1] - res.m_RiverLineZ[i - 1];
+                    float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
+                    float w = res.m_RiverLineHalfWidth[i];
+                    foreach (float side in new[] { -1f, 1f })
+                    {
+                        // Walk out from the bank: low dry land counts only while no bank crest above the water lies
+                        // between it and the river (land behind a bank cannot flood).
+                        float crest = float.MinValue;
+                        for (float off = 5f; off <= 160f; off += 10f)
+                        {
+                            float px = x - tz / tl * (w + off) * side, pz = z + tx / tl * (w + off) * side;
+                            float g = Program.SamplePublic(res, px, pz);
+                            crest = Math.Max(crest, g);
+                            if (crest >= sea + surf + 0.3f)
+                            {
+                                break;
+                            }
+                            if (g < sea + surf - 0.3f && !Wet(px, pz))
+                            {
+                                // The water's edge lies up the bank slope: not a spill. Nor the first 200 m below a
+                                // head lake, whose soft edge lowers the ground round the outlet.
+                                var near = Nearest(px, pz, i);
+                                if (near.d < near.w + 15f || g >= sea + near.surf - 0.3f
+                                    || res.m_RiverLakeHead && D(px, pz, res.m_RiverLineX[0], res.m_RiverLineZ[0]) < 200f)
+                                {
+                                    continue;
+                                }
+                                if (spill == 0) { sx0 = px; sz0 = pz; }
+                                spill++;
+                                depth = Math.Max(depth, sea + near.surf - g);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (spill > 3)
+                {
+                    list.Add(("river-spills", $"{spill} points beside the river below its water (up to {depth:F1} m), first at ({sx0:F0},{sz0:F0})"));
+                }
+            }
+            // The river must end in the sea or off the map, not on land inside it.
+            float ex = res.m_RiverLineX[m - 1], ez = res.m_RiverLineZ[m - 1];
+            if (Math.Abs(ex) < kHalf - 250f && Math.Abs(ez) < kHalf - 250f && !Wet(ex, ez))
+            {
+                list.Add(("river-ends-on-land", $"line ends dry at ({ex:F0},{ez:F0})"));
+            }
+            // Water only ever runs downhill: no point of the river's surface above the one before it.
+            float rise = 0f;
+            int riseAt = -1;
+            for (int i = 1; i < m; i++)
+            {
+                float r = res.m_RiverLineSurface[i] - res.m_RiverLineSurface[i - 1];
+                if (r > rise)
+                {
+                    rise = r;
+                    riseAt = i;
+                }
+            }
+            if (rise > 0.05f)
+            {
+                list.Add(("river-runs-uphill", $"water rises {rise:F2} m downstream at ({res.m_RiverLineX[riseAt]:F0},{res.m_RiverLineZ[riseAt]:F0})"));
+            }
+        }
+
+        // --- water bodies: ponds (small closed water not sea/river), stray flooding, dry pits below sea
+        {
+            var seen = new bool[n * n];
+            // Cells within 200 m of the river line, marked once (testing every lake cell against the line was slow).
+            var nearRiver = new bool[n * n];
+            if (res.m_RiverLineX != null)
+            {
+                float[] lx = res.m_RiverLineX, lz = res.m_RiverLineZ;
+                for (int k = 0; k + 1 < lx.Length; k++)
+                {
+                    int x0 = Math.Max(0, (int)((Math.Min(lx[k], lx[k + 1]) - 200f + kHalf) / cell));
+                    int x1 = Math.Min(n - 1, (int)((Math.Max(lx[k], lx[k + 1]) + 200f + kHalf) / cell));
+                    int z0 = Math.Max(0, (int)((Math.Min(lz[k], lz[k + 1]) - 200f + kHalf) / cell));
+                    int z1 = Math.Min(n - 1, (int)((Math.Max(lz[k], lz[k + 1]) + 200f + kHalf) / cell));
+                    for (int zz = z0; zz <= z1; zz++)
+                    {
+                        for (int xx = x0; xx <= x1; xx++)
+                        {
+                            if (!nearRiver[zz * n + xx]
+                                && SegDist(-kHalf + (xx + 0.5f) * cell, -kHalf + (zz + 0.5f) * cell, lx[k], lz[k], lx[k + 1], lz[k + 1]) < 200f)
+                            {
+                                nearRiver[zz * n + xx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            int ponds = 0;
+            float px0 = 0f, pz0 = 0f;
+            string pondInfo = "";
+            var queue = new Queue<int>();
+            for (int i = 0; i < n * n; i++)
+            {
+                if (seen[i])
+                {
+                    continue;
+                }
+                float x = -kHalf + (i % n + 0.5f) * cell, z = -kHalf + (i / n + 0.5f) * cell;
+                float g = Program.SamplePublic(res, x, z);
+                float sfc = res.m_WaterSurface[i];
+                // Planned water above sea level (a lake's or the river's cells, shallow rim included).
+                if (!(sfc > -1e6f) || Math.Abs(sfc - sea) < 0.05f)
+                {
+                    continue;
+                }
+                // A component of water above sea level: river or lake.
+                int size = 0;
+                bool river = false;
+                seen[i] = true;
+                queue.Enqueue(i);
+                while (queue.Count > 0)
+                {
+                    int c = queue.Dequeue();
+                    size++;
+                    river |= nearRiver[c];
+                    int qx = c % n, qz = c / n;
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int ax = qx + dx, az = qz + dz;
+                            if (ax < 0 || az < 0 || ax >= n || az >= n)
+                            {
+                                continue;
+                            }
+                            int nb = az * n + ax;
+                            if (!seen[nb] && res.m_WaterSurface[nb] > -1e6f && Math.Abs(res.m_WaterSurface[nb] - sea) >= 0.05f)
+                            {
+                                seen[nb] = true;
+                                queue.Enqueue(nb);
+                            }
+                        }
+                    }
+                }
+                if (!river && size * cell * cell < 40000f && size >= 3)
+                {
+                    if (ponds == 0) { px0 = x; pz0 = z; pondInfo = $"{size} cells, surface {sfc - sea:F1} m above sea, ground {g - sea:F1}"; }
+                    ponds++;
+                }
+            }
+            if (ponds > 0)
+            {
+                list.Add(("pond", $"{ponds} water bodies under 0.04 km2, first at ({px0:F0},{pz0:F0}): {pondInfo}"));
+            }
+
+            // (Not the river's own shore: its water's edge lies up the bank slope.)
+            int stray = Program.SpillCellsPublic(res, (x, z) => OnRiverBank(res, x, z));
+            if (stray > 300)
+            {
+                list.Add(("stray-water", $"{stray} cells a source would flood outside the plan"));
+            }
+
+            int pits = 0;
+            float pitX = 0f, pitZ = 0f, pitLow = float.MaxValue;
+            for (int i = 0; i < n * n; i++)
+            {
+                float x = -kHalf + (i % n + 0.5f) * cell, z = -kHalf + (i / n + 0.5f) * cell;
+                float g = Program.SamplePublic(res, x, z);
+                if (g < sea - 0.5f && res.m_WaterSurface[i] < g && !OnRiverBank(res, x, z))
+                {
+                    pits++;
+                    if (g < pitLow) { pitLow = g; pitX = x; pitZ = z; }
+                }
+            }
+            if (pits > 30)
+            {
+                list.Add(("dry-below-sea", $"{pits} dry cells below sea level (the sea may flood them), lowest {pitLow - sea:F1} m at ({pitX:F0},{pitZ:F0})"));
+            }
+        }
+
+        // --- terrain spikes: single 3.5 m cells far off their neighbours
+        {
+            int r = res.m_Resolution;
+            int spikes = 0;
+            float spX = 0f, spZ = 0f, spOff = 0f;
+            for (int z = 1; z < r - 1; z += 2)
+            {
+                for (int x = 1; x < r - 1; x += 2)
+                {
+                    int i = z * r + x;
+                    float avg = 0.25f * (res.m_Heights[i - 1] + res.m_Heights[i + 1] + res.m_Heights[i - r] + res.m_Heights[i + r]);
+                    float off = res.m_Heights[i] - avg;
+                    if (Math.Abs(off) > 12f)
+                    {
+                        spikes++;
+                        if (Math.Abs(off) > Math.Abs(spOff))
+                        {
+                            spOff = off;
+                            spX = -kHalf + (x + 0.5f) * 2f * kHalf / r;
+                            spZ = -kHalf + (z + 0.5f) * 2f * kHalf / r;
+                        }
+                    }
+                }
+            }
+            if (spikes > 0)
+            {
+                list.Add(("terrain-spike", $"{spikes} cells over 12 m off their neighbours, worst {spOff:F1} m at ({spX:F0},{spZ:F0})"));
+            }
+        }
+
+        // --- resources
+        foreach ((string name, float[] f) in new[] { ("fertile", res.m_Fertility), ("ore", res.m_Ore), ("oil", res.m_Oil), ("groundwater", res.m_GroundWater) })
+        {
+            if (f == null || f.Sum() < 50f)
+            {
+                list.Add(("resource-missing", name));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Within 15 m beyond the river's half-width: the bank slope, which rises from 2-3 m under the water at the
+    /// half-width, so the water's edge lies a few metres up it.
+    /// </summary>
+    private static bool OnRiverBank(GenResult res, float x, float z)
+    {
+        if (res.m_RiverLineX == null)
+        {
+            return false;
+        }
+        for (int k = 0; k + 1 < res.m_RiverLineX.Length; k++)
+        {
+            float ax = res.m_RiverLineX[k], az = res.m_RiverLineZ[k];
+            float bx = res.m_RiverLineX[k + 1] - ax, bz = res.m_RiverLineZ[k + 1] - az;
+            float t = Math.Clamp(((x - ax) * bx + (z - az) * bz) / Math.Max(1e-3f, bx * bx + bz * bz), 0f, 1f);
+            float w = res.m_RiverLineHalfWidth[k] + (res.m_RiverLineHalfWidth[k + 1] - res.m_RiverLineHalfWidth[k]) * t;
+            if (D(x, z, ax + bx * t, az + bz * t) < w + 15f)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static float D(float x0, float z0, float x1, float z1) => (float)Math.Sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0));
+
+    private static float SegDist(float px, float pz, float ax, float az, float bx, float bz)
+    {
+        float dx = bx - ax, dz = bz - az;
+        float l2 = dx * dx + dz * dz;
+        float t = l2 > 1e-4f ? Math.Clamp(((px - ax) * dx + (pz - az) * dz) / l2, 0f, 1f) : 0f;
+        return D(px, pz, ax + dx * t, az + dz * t);
+    }
+
+    private static bool Cross(float ax, float az, float bx, float bz, float cx, float cz, float dx, float dz)
+    {
+        // Proper crossings only: collinear pieces never count (the cross-product sign test misfired on long straights).
+        float rX = bx - ax, rZ = bz - az, sX = dx - cx, sZ = dz - cz;
+        float den = rX * sZ - rZ * sX;
+        float lens = (float)Math.Sqrt((rX * rX + rZ * rZ) * (sX * sX + sZ * sZ));
+        if (Math.Abs(den) < 1e-4f * lens)
+        {
+            return false;
+        }
+        float t = ((cx - ax) * sZ - (cz - az) * sX) / den;
+        float u = ((cx - ax) * rZ - (cz - az) * rX) / den;
+        return t > 0f && t < 1f && u > 0f && u < 1f;
+    }
+
+
+    private static float Circumradius(float ax, float az, float bx, float bz, float cx, float cz)
+    {
+        float a = D(bx, bz, cx, cz), b = D(ax, az, cx, cz), c = D(ax, az, bx, bz);
+        float area2 = Math.Abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax));
+        return area2 < 1e-3f ? float.MaxValue : a * b * c / (2f * area2);
+    }
+}
