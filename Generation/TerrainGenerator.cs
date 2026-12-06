@@ -61,7 +61,20 @@ namespace RandomMap.Generation
             m_NGround = new Noise(rng.NextSeed());
             m_NForest = new Noise(rng.NextSeed());
             m_NPlateau = new Noise(req.m_Seed ^ 0x51A7E);
-            m_P = StyleParams.Create(req, ref rng);
+            m_Out.m_Region = Biomes.Resolve(req.m_Region, req.m_Seed);
+            m_Out.m_Biome = Biomes.Get(m_Out.m_Region);
+            m_P = StyleParams.Create(req, ref rng, m_Out.m_Biome);
+            InitCoasts();
+            InitLandforms();
+            RegionChoice reg = m_Out.m_Region;
+            if (reg == RegionChoice.Boreal || reg == RegionChoice.Subarctic || reg == RegionChoice.Fjords)
+            {
+                var irng = new Rng(req.m_Seed ^ 0x1CE);
+                double flow = irng.Range(0f, (float)Math.PI);
+                m_BowlStretch = 1.9f;
+                m_BowlCos = (float)Math.Cos(flow);
+                m_BowlSin = (float)Math.Sin(flow);
+            }
             m_Out.m_Style = m_P.m_Style;
             m_Out.m_Recipe = m_P.m_Recipe;
         }
@@ -122,6 +135,7 @@ namespace RandomMap.Generation
                 $"{m_Req.m_StartAreas.Count} start tiles");
             Log(m_P.Describe());
 
+            BuildInlets();
             if (m_P.m_River)
             {
                 TraceRiver();
@@ -145,6 +159,13 @@ namespace RandomMap.Generation
                 BuildConstraintFields();
             }
             Log($"control fields {sw.ElapsedMilliseconds} ms");
+            BuildErosion();
+            Log($"erosion {sw.ElapsedMilliseconds} ms");
+            if (m_P.m_River)
+            {
+                BuildTributaries();
+                Log($"tributaries {sw.ElapsedMilliseconds} ms");
+            }
 
             // The smooth noise layers on a node grid (LayerCache.cs), interpolated by the playable pass.
             float lcell = 2f * kHalf / kLNodes;
@@ -209,6 +230,32 @@ namespace RandomMap.Generation
             }
             Log($"playable heights {sw.ElapsedMilliseconds} ms");
 
+            // Diagnostics: where the ground under a creek moved after the creek was fitted to it.
+            if (DebugRiver && m_Creeks != null)
+            {
+                for (int t = 0; t < m_Creeks.Count; t++)
+                {
+                    Creek ck = m_Creeks[t];
+                    float worst = 0f;
+                    int wk = 0;
+                    for (int k = 0; k < ck.N; k++)
+                    {
+                        float d = FinalHeight(ck.X[k], ck.Z[k], false) - ck.Bed[k];
+                        if (d < worst) { worst = d; wk = k; }
+                    }
+                    float ecx = (ck.X[wk] + kHalf) / kCtrlCell - 0.5f, ecz = (ck.Z[wk] + kHalf) / kCtrlCell - 0.5f;
+                    {
+                        float X = ck.X[wk], Z = ck.Z[wk];
+                        RiverSample rv = SampleRiver(X, Z);
+                        float a = ShapeWith(X, Z, false, rv, true, null), b = TrendBesideRiver(X, Z, a, rv);
+                        float c = b - (m_Erosion != null ? Bilinear(m_Erosion, ecx, ecz) : 0f);
+                        float d = RiverCarve(c, rv), e = RavineCarve(X, Z, d), f = CreekCarve(X, Z, e);
+                        Log($"DBG   stages: shape {a:F1}, trend {b:F1}, eroded {c:F1}, river carve {d:F1}, ravine {e:F1}, creek {f:F1}, final {FinalHeight(X, Z, false):F1}; river d {rv.m_D:F0}");
+                    }
+                    Log($"DBG creek {t + 1}: final ground lowest {-worst:F1} m under its bed at ({ck.X[wk]:F0},{ck.Z[wk]:F0}), fitted to {ck.G[wk]:F1}, bed {ck.Bed[wk]:F1}");
+                }
+            }
+
             // Diagnostics (Preview: DEBUG_RIVER=1 DBG_SEG="x0 z0 x1 z1"): the height pipeline's stages along a segment.
             if (DebugRiver && Environment.GetEnvironmentVariable("DBG_SEG") is string seg)
             {
@@ -233,6 +280,7 @@ namespace RandomMap.Generation
             m_Out.m_Resolution = res;
             m_Out.m_Heights = heights;
 
+            LogCoasts();
             BuildResources(heights, res);
             Log($"resources {sw.ElapsedMilliseconds} ms");
 
@@ -278,6 +326,10 @@ namespace RandomMap.Generation
             float h = TrendBesideRiver(x, z, ShapeWith(x, z, lod, river, true, L), river);
             float cx = (x + kHalf) / kCtrlCell - 0.5f;
             float cz = (z + kHalf) / kCtrlCell - 0.5f;
+            if (m_Erosion != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            {
+                h -= Bilinear(m_Erosion, cx, cz);
+            }
 
             float s = Bilinear(m_StartMask, cx, cz);
             if (s > 0f)
@@ -285,7 +337,7 @@ namespace RandomMap.Generation
                 h += (StartTarget(h) - h) * s;
             }
 
-            h = RavineCarve(x, z, RiverCarve(h, river));
+            h = CreekCarve(x, z, RavineCarve(x, z, RiverCarve(h, river)));
             float carved = h;
 
             float gw = Bilinear(m_GroundW, cx, cz);
@@ -386,7 +438,11 @@ namespace RandomMap.Generation
                 case kLPlateauLevel: return m_NPlateau.Fbm(qx * 2.5f + 3f, qz * 2.5f - 8f, 2);
                 case kLRidge0: return m_NRidge.RidgedRaw(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, 0, 2.0f);
                 case kLRidge1: return m_NRidge.RidgedRaw(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, 1, 2.0f);
-                case kLBowl: return m_NBowl.FbmSum(qx * 3.3f + 2.2f, qz * 3.3f + 5.5f, 0, BowlCached(lod));
+                case kLBowl:
+                {
+                    BowlCoords(qx, qz, out float bx, out float bz);
+                    return m_NBowl.FbmSum(bx, bz, 0, BowlCached(lod));
+                }
                 case kLSeaMicro: return m_NMicro.Fbm(px * 6f, pz * 6f, 3);
                 default: throw new ArgumentOutOfRangeException(nameof(k));
             }
@@ -406,9 +462,28 @@ namespace RandomMap.Generation
         /// <summary>
         /// Lake bowl noise (4 octaves); with L all of them (world map: the first two) from the cache.
         /// </summary>
+        /// <summary>
+        /// Where the bowl noise is read. Glacial regions (Boreal, Subarctic, Fjords): stretched 1.9x along the ice's
+        /// direction of flow, so the lakes lie long and parallel, as in Finland or Ontario; elsewhere as before.
+        /// </summary>
+        private void BowlCoords(float qx, float qz, out float bx, out float bz)
+        {
+            if (m_BowlStretch == 1f)
+            {
+                bx = qx * 3.3f + 2.2f;
+                bz = qz * 3.3f + 5.5f;
+                return;
+            }
+            float u = qx * m_BowlCos + qz * m_BowlSin, v = -qx * m_BowlSin + qz * m_BowlCos;
+            bx = u * 3.3f / m_BowlStretch + 2.2f;
+            bz = v * 3.3f * m_BowlStretch + 5.5f;
+        }
+
+        private float m_BowlStretch = 1f, m_BowlCos = 1f, m_BowlSin;
+
         private float BowlNoise(float qx, float qz, bool lod, float[] L)
         {
-            float bx = qx * 3.3f + 2.2f, bz = qz * 3.3f + 5.5f;
+            BowlCoords(qx, qz, out float bx, out float bz);
             if (L == null)
             {
                 return m_NBowl.Fbm(bx, bz, 4);
@@ -422,6 +497,16 @@ namespace RandomMap.Generation
         private float RidgeNoise(float qx, float qz, bool lod, float[] L) =>
             m_NRidge.RidgedFrom(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, lod ? 4 : 5, 2.0f, 0.38f,
                 L != null ? kRidgeCached : 0, L != null ? L[kLRidge0] : 0f, L != null ? L[kLRidge1] : 0f);
+
+        /// <summary>
+        /// Distance from the map centre (half-widths) on a rounded square (superellipse, power 3) through the
+        /// domain-warped point: what island shores fade by near the map edge, so they curve and wander there.
+        /// </summary>
+        private static float RoundedFar(float px, float pz, float qx, float qz)
+        {
+            float ex = Math.Abs(px + (qx - px) * 0.6f), ez = Math.Abs(pz + (qz - pz) * 0.6f);
+            return MathF.Cbrt(ex * ex * ex + ez * ez * ez);
+        }
 
         /// <summary>
         /// bowls: false leaves out the lake bowls (the land a river crossing one is levelled from). L: the smooth
@@ -458,7 +543,8 @@ namespace RandomMap.Generation
                     land += p.m_ContAmp * c;
                     float far = Math.Max(Math.Abs(px), Math.Abs(pz));
                     land -= SmoothStep(1.6f, 3f, far) * 1.5f;
-                    land -= SmoothStep(0.8f, 0.97f, far) * 1.5f;
+                    land -= SmoothStep(0.74f, 0.98f, RoundedFar(px, pz, qx, qz)) * 1.5f;
+                    land -= SmoothStep(0.9f, 0.99f, far) * 1.5f;
                     break;
                 }
                 case SeaMode.Island:
@@ -471,8 +557,10 @@ namespace RandomMap.Generation
                     land = 1f - d / p.m_IslandRadius + p.m_ContAmp * c;
                     float far = Math.Max(Math.Abs(px), Math.Abs(pz));
                     land -= SmoothStep(1.6f, 3f, far) * 1.5f;
-                    // A real island: open sea all round inside the map, never land running off the edge.
-                    land -= SmoothStep(0.8f, 0.97f, far) * 1.5f;
+                    // A real island: open sea all round inside the map, never land running off the edge. Faded by a
+                    // rounded, warped distance so a big island keeps an irregular shore instead of the map's square.
+                    land -= SmoothStep(0.74f, 0.98f, RoundedFar(px, pz, qx, qz)) * 1.5f;
+                    land -= SmoothStep(0.9f, 0.99f, far) * 1.5f;
                     break;
                 }
                 case SeaMode.Coast:
@@ -486,11 +574,36 @@ namespace RandomMap.Generation
                     break;
             }
 
+            if (m_Inlets != null)
+            {
+                land = InletLand(x, z, land);
+            }
+
+            // The kind of shore near here (Coast.cs): cliffs rise straight from deep water, marsh stays a metre over the
+            // sea for a few hundred metres behind wide shallows, beaches are the gentle ramp between.
+            float cliff = 0f, marsh = 0f;
+            // Beyond -0.65 and 0.6 every kind gives the same height, so the band ends without a step.
+            if (p.m_Sea != SeaMode.None && land > -0.65f && land < 0.6f)
+            {
+                CoastKind(px, pz, out cliff, out marsh);
+            }
+
             float h;
             if (land >= 0f)
             {
                 float e = SmoothStep(0f, 0.35f, land);
                 float rise = 1.5f * SmoothStep(0f, 0.02f, land);
+                if (cliff > 0f)
+                {
+                    e += (SmoothStep(0f, 0.15f, land) - e) * cliff;
+                    // The cliff's height sinks back over ~3 km inland (1 %), unseen behind the relief.
+                    rise += cliff * m_CliffH * SmoothStep(0f, 0.008f, land) * (1f - SmoothStep(0.15f, 0.6f, land));
+                }
+                if (marsh > 0f)
+                {
+                    e += (SmoothStep(0.06f, 0.4f, land) - e) * marsh;
+                    rise -= 0.5f * marsh * SmoothStep(0f, 0.02f, land);
+                }
                 float plains = (0.5f + 0.5f * (L != null ? L[kLPlains] : Layer(kLPlains, px, pz, qx, qz, lod))) * p.m_PlainsAmp;
                 float hn = 0.5f + 0.5f * HillsNoise(qx, qz, lod, L);
                 float hills = (float)Math.Pow(hn, 1.6) * p.m_HillAmp;
@@ -522,13 +635,21 @@ namespace RandomMap.Generation
                 if (!lod)
                 {
                     h += m_NMicro.Fbm(px * 45f, pz * 45f, 3) * 1.6f * SmoothStep(0f, 4f, h);
+                    if (m_Landform != 0)
+                    {
+                        // Dunes or drumlins on the open low land, fading out on hills and mountains and at the water.
+                        h += Landform(x, z) * e * (1f - mask) * (1f - SmoothStep(0.45f, 0.75f, hn)) * SmoothStep(0f, 4f, h);
+                    }
                 }
             }
             else
             {
                 float dl = -land;
-                h = -2.5f * SmoothStep(0f, 0.03f, dl) - 68f * SmoothStep(0.03f, 0.6f, dl);
-                h += 5f * (L != null ? L[kLSeaMicro] : Layer(kLSeaMicro, px, pz, qx, qz, lod)) * SmoothStep(0.03f, 0.2f, dl);
+                // Shallows 0.03 wide (200 m); 0.1 off a marsh (tidal flats), 0.01 under a cliff with deep water close in.
+                float shelf = 0.03f + 0.07f * marsh - 0.02f * cliff;
+                h = -2.5f * SmoothStep(0f, shelf, dl) - 68f * SmoothStep(shelf, 0.6f - 0.3f * cliff, dl);
+                // Sea-floor bumps only past the shallows, so a marsh's tidal flats hold no enclosed pockets.
+                h += 5f * (L != null ? L[kLSeaMicro] : Layer(kLSeaMicro, px, pz, qx, qz, lod)) * SmoothStep(shelf, shelf + 0.17f, dl);
             }
 
             if (m_ValleyF != null)

@@ -21,6 +21,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(DevBuild)' != 'true'">
     <Compile Remove="Systems/RandomMapAutoTestSystem.cs" />
+    <Compile Remove="Systems/RandomMapAutoTestMenu.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -47,6 +48,7 @@
     <Reference Include="Unity.Entities"><HintPath>$(GameManagedDir)/Unity.Entities.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Unity.Mathematics"><HintPath>$(GameManagedDir)/Unity.Mathematics.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Unity.Burst"><HintPath>$(GameManagedDir)/Unity.Burst.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.AudioModule"><HintPath>$(GameManagedDir)/UnityEngine.AudioModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.ScreenCaptureModule"><HintPath>$(GameManagedDir)/UnityEngine.ScreenCaptureModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)/UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>

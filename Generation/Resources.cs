@@ -73,9 +73,17 @@ namespace RandomMap.Generation
                 }
             }
             // Little gentle low land (mountains) means less farmland in total, not the full amount packed into valleys.
-            m_Out.m_FertilityScale = Clamp(gentle / (float)alt.Length / 0.25f, 0.35f, 1f);
+            // A region scales it too: thin cold soils, deserts farmed only where water reaches.
+            Biome biome = m_Out.m_Biome;
+            float riverFed = biome?.m_RiverFed ?? 0.25f;
+            m_Out.m_FertilityScale = Clamp(gentle / (float)alt.Length / 0.25f, 0.35f, 1f) * Clamp(biome?.m_Fertile ?? 1f, 0.2f, 1f);
+            m_Out.m_GroundWaterScale = Clamp(biome?.m_Aquifer ?? 1f, 0.3f, 1f);
 
-            // Fertility and groundwater suitability (0..1), smoothed over ~170 m (the slope term is speckled).
+            float[] hard = BuildGeology(alt, slopes, wets, low, out float[] cFresh, out float[] cSea);
+            m_Out.m_Geology = hard;
+
+            // Fertility and groundwater suitability (0..1), smoothed over ~170 m (the slope term is speckled). Deep soil
+            // and aquifers lie in sediment, most of all on river and lake plains (alluvium); dry regions keep them there.
             var fertSuit = new float[cr * cr];
             var groundSuit = new float[cr * cr];
             Parallel.For(0, cr, cz =>
@@ -84,8 +92,11 @@ namespace RandomMap.Generation
                 {
                     int idx = cz * cr + cx;
                     float a = alt[idx], slope = slopes[idx], wetFrac = wets[idx];
-                    fertSuit[idx] = (1f - SmoothStep(low + 20f, low + 160f, a)) * (1f - SmoothStep(0.06f, 0.2f, slope)) * (1f - wetFrac);
-                    groundSuit[idx] = (1f - SmoothStep(low + 10f, low + 220f, a)) * (1f - wetFrac);
+                    float plain = 1f - SmoothStep(150f, 1800f, cFresh[idx]);
+                    float soil = (1f - 0.45f * hard[idx]) * (1f - riverFed + riverFed * plain) * (0.85f + 0.15f * plain);
+                    fertSuit[idx] = (1f - SmoothStep(low + 20f, low + 160f, a)) * (1f - SmoothStep(0.06f, 0.2f, slope)) * (1f - wetFrac) * soil;
+                    float aquifer = (1f - 0.6f * hard[idx]) * (1f - 0.8f * riverFed + 0.8f * riverFed * (1f - SmoothStep(200f, 2500f, cFresh[idx])));
+                    groundSuit[idx] = (1f - SmoothStep(low + 10f, low + 220f, a)) * (1f - wetFrac) * aquifer;
                 }
             });
             fertSuit = BoxBlur(fertSuit, cr, 1);
@@ -97,21 +108,56 @@ namespace RandomMap.Generation
             var frng = new Rng(m_Req.m_Seed ^ 0x0FE271);
             float[] fert = Deposits(ref frng, 3, 5, m_Req.m_FertileCells * m_Out.m_FertilityScale, m_NFert,
                 i => fertSuit[i], i => SmoothStep(0.3f, 0.5f, fertSuit[i]) * (1f - SmoothStep(0.3f, 0.6f, wets[i])), out int fertCount);
-            float[] ground = Deposits(ref frng, 2, 4, m_Req.m_GroundWaterCells, m_NGround,
+            float[] ground = Deposits(ref frng, 2, 4, m_Req.m_GroundWaterCells * m_Out.m_GroundWaterScale, m_NGround,
                 i => groundSuit[i], i => SmoothStep(0.25f, 0.45f, groundSuit[i]) * (1f - SmoothStep(0.3f, 0.6f, wets[i])), out int groundCount);
 
+            // How much ore and oil: the base map's amount, more where the land is old hard rock (ore) or a sediment
+            // basin (oil), and by region (shield country rich in ore, desert and prairie basins in oil); 0.5-1.6x, so a
+            // map is never starved or flooded with them.
+            float hardShare = 0f;
+            int dryCells = 0;
+            for (int i = 0; i < hard.Length; i++)
+            {
+                if (wets[i] < 0.5f)
+                {
+                    hardShare += hard[i];
+                    dryCells++;
+                }
+            }
+            hardShare /= Math.Max(1, dryCells);
+            float oreScale = Clamp((0.65f + 1.5f * hardShare) * (biome?.m_OreBias ?? 1f), 0.5f, 1.6f);
+            float oilScale = Clamp((1.25f - 0.9f * hardShare) * (biome?.m_OilBias ?? 1f), 0.5f, 1.6f);
+            int oreMin = Math.Max(2, (int)Math.Round(4 * oreScale)), oreMax = Math.Max(oreMin, (int)Math.Round(6 * oreScale));
+            int oilMin = Math.Max(1, (int)Math.Round(2 * oilScale)), oilMax = Math.Max(oilMin, (int)Math.Round(4 * oilScale));
+
             var rng = new Rng(m_Req.m_Seed ^ 0x0DE905);
-            // Ore only on dry ground (hard edge). Oil fields are centred below the high mountains but may run under a
-            // peak.
-            float[] ore = Deposits(ref rng, 4, 6, m_Req.m_OreCells, m_NOre,
-                i => (1f - wets[i]) * (0.2f + 0.8f * SmoothStep(30f, 260f, alt[i]) * (0.4f + 0.6f * SmoothStep(0.05f, 0.3f, slopes[i]))),
+            // Ore in hard rock, on dry ground only (hard edge). Oil in sedimentary basins: plains, below the mountains,
+            // and the shallow sea shelf, rarely under hard uplands or deep water.
+            float[] ore = Deposits(ref rng, oreMin, oreMax, m_Req.m_OreCells * oreScale, m_NOre,
+                i => (1f - wets[i]) * (0.1f + 0.9f * hard[i]) * (0.3f + 0.7f * SmoothStep(30f, 260f, alt[i]) * (0.4f + 0.6f * SmoothStep(0.05f, 0.3f, slopes[i]))),
                 i => wets[i] < 0.5f ? 1f : 0f, out int oreCount);
-            float[] oil = Deposits(ref rng, 2, 4, m_Req.m_OilCells, m_NOil,
-                i => (1f - 0.7f * wets[i]) * (1f - SmoothStep(300f, 700f, alt[i])),
+            float[] oil = Deposits(ref rng, oilMin, oilMax, m_Req.m_OilCells * oilScale, m_NOil,
+                i => (0.08f + 0.92f * (1f - hard[i])) * (1f - SmoothStep(300f, 700f, alt[i]))
+                     * (wets[i] > 0.5f && alt[i] < 0f ? 0.7f * (1f - SmoothStep(40f, 120f, -alt[i])) : 1f - 0.5f * wets[i]),
                 i => 1f, out int oilCount);
-            Log($"resources: {oreCount} ore deposits, {oilCount} oil fields, {fertCount} fertile regions, {groundCount} groundwater regions; fertile land on {Coverage(fert):P0} of the map " +
+            Log($"resources: {oreCount} ore deposits (x{oreScale:F2}, hard rock {hardShare:P0}), {oilCount} oil fields (x{oilScale:F2}), {fertCount} fertile regions, {groundCount} groundwater regions; fertile land on {Coverage(fert):P0} of the map " +
                 $"(x{m_Out.m_FertilityScale:F2} of the base map's amount), " +
                 $"groundwater under {Coverage(ground):P0}");
+
+            if (biome != null)
+            {
+                BuildBiomeForest(biome, out float[] bForest, out float[] wetland, out float[] dFresh, out float[] dSea);
+                if (m_Req.m_TreeTarget > 0)
+                {
+                    PlantBiomeTrees(biome, bForest, wetland, dFresh, dSea, (int)(m_Req.m_TreeTarget * biome.m_TreeScale));
+                }
+                m_Out.m_Fertility = fert;
+                m_Out.m_Ore = ore;
+                m_Out.m_Oil = oil;
+                m_Out.m_GroundWater = ground;
+                m_Out.m_Forest = bForest;
+                return;
+            }
 
             var forest = new float[n * n];
             Parallel.For(0, n, z =>

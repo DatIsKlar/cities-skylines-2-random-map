@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace RandomMap.Generation
@@ -29,6 +30,9 @@ namespace RandomMap.Generation
         /// evaporation).
         /// </summary>
         private const float kTlFreeboard = 2.5f;
+        /// <summary>Smallest lake a try may make: 1 km2, or 0.35 km2 on the second pass (narrow mountain valleys).</summary>
+        private float m_TlMinArea = 1e6f;
+        private float m_TlMaxSmall;
 
         /// <summary>
         /// Finds a place where the inflowing river can end in a lake: E between 40 % and 75 % of its stretch on the
@@ -53,33 +57,58 @@ namespace RandomMap.Generation
             }
             if (last - first < 80)
             {
+                Log($"river: no lake to end in: only {(last - first) * 50} m of river on the map");
                 return false;
             }
             float len = m_RvS[last] - m_RvS[first];
-            var tries = new List<(int at, float dam, float contour)>();
-            for (int i = first; i <= last; i += 8)
+            List<(int at, float dam, float contour)> MakeTries(float f0, float f1, float above, float margin, float[] dams, float[] contours)
             {
-                float f = (m_RvS[i] - m_RvS[first]) / len;
-                if (f < 0.4f || f > 0.75f || m_RvS[i] - m_RvS[first] < 3000f || !InMap(m_RvX[i], m_RvZ[i], 2500f) || m_RvSurf[i] <= 0.5f)
+                var list = new List<(int at, float dam, float contour)>();
+                for (int i = first; i <= last; i += 8)
                 {
-                    continue;
-                }
-                foreach (float dam in new[] { 2500f, 2000f, 1500f })
-                {
-                    foreach (float contour in new[] { 5f, 7f, 9f })
+                    float f = (m_RvS[i] - m_RvS[first]) / len;
+                    if (f < f0 || f > f1 || m_RvS[i] - m_RvS[first] < above || !InMap(m_RvX[i], m_RvZ[i], margin) || m_RvSurf[i] <= 0.5f)
                     {
-                        tries.Add((i, dam, contour));
+                        continue;
+                    }
+                    foreach (float dam in dams)
+                    {
+                        foreach (float contour in contours)
+                        {
+                            list.Add((i, dam, contour));
+                        }
                     }
                 }
+                return list;
             }
-            if (tries.Count == 0)
+            var tries = MakeTries(0.4f, 0.75f, 3000f, 2500f, new[] { 2500f, 2000f, 1500f }, new[] { 5f, 7f, 9f });
+            // Second pass when nothing fits: a narrow mountain valley floods only a strip, so deeper water, a ridge
+            // further down, more of the river, and a smaller, long lake (an alpine lake) count.
+            var second = MakeTries(0.25f, 0.85f, 2000f, 1200f, new[] { 3500f, 2500f, 1500f }, new[] { 12f, 16f });
+            if (tries.Count == 0 && second.Count == 0)
             {
+                int inner = 0;
+                for (int i = first; i <= last; i++)
+                {
+                    float f = (m_RvS[i] - m_RvS[first]) / len;
+                    if (f >= 0.4f && f <= 0.75f && InMap(m_RvX[i], m_RvZ[i], 2500f))
+                    {
+                        inner++;
+                    }
+                }
+                Log($"river: no lake to end in: {len / 1000f:F1} km on the map, {inner} points of its middle stretch 2.5 km inside the map");
                 return false;
             }
             // One grid for all tries: the river from the first E to the last ridge, plus 2.5 km round it, inside the
             // map.
             float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
-            for (int i = tries[0].at; i <= Math.Min(last, tries[tries.Count - 1].at + 60); i++)
+            int gFrom = int.MaxValue, gTo = 0;
+            foreach (var t in tries.Concat(second))
+            {
+                gFrom = Math.Min(gFrom, t.at);
+                gTo = Math.Max(gTo, t.at);
+            }
+            for (int i = gFrom; i <= Math.Min(last, gTo + 80); i++)
             {
                 minX = Math.Min(minX, m_RvX[i]);
                 maxX = Math.Max(maxX, m_RvX[i]);
@@ -123,6 +152,14 @@ namespace RandomMap.Generation
             }
             int bestAt = -1;
             float bestDam = 0f, bestContour = 0f, bestArea = 0f;
+            m_TlMinArea = 1e6f;
+            for (int pass = 0; pass < 2 && bestAt < 0; pass++)
+            {
+            if (pass == 1)
+            {
+                m_TlMinArea = 0.35e6f;
+                tries = second;
+            }
             foreach (var (at, dam, contour) in tries)
             {
                 if (!TerminalFlood(at, dam, contour, land, nearRiver, gw, gh, minX, minZ, false, out float area))
@@ -140,10 +177,11 @@ namespace RandomMap.Generation
                     bestArea = area;
                 }
             }
+            }
             if (DebugRiver)
             {
                 Log($"river: terminal lake tries {tries.Count}, refused: no ridge place {m_TlWhy[0]}, grid edge {m_TlWhy[1]}, map edge {m_TlWhy[2]}, " +
-                    $"over 8 km2 {m_TlWhy[3]}, under 1 km2 {m_TlWhy[4]}, ridge too tall or long {m_TlWhy[5]}");
+                    $"over 8 km2 {m_TlWhy[3]}, under 1 km2 {m_TlWhy[4]} (biggest {m_TlMaxSmall / 1e6f:F2} km2), ridge too tall or long {m_TlWhy[5]}");
             }
             if (bestAt < 0)
             {
@@ -251,7 +289,8 @@ namespace RandomMap.Generation
                 }
             }
             area = count * kTlCell * kTlCell;
-            if (area < 1e6f)
+            m_TlMaxSmall = Math.Max(m_TlMaxSmall, area);
+            if (area < m_TlMinArea)
             {
                 m_TlWhy[4]++;
                 return false;

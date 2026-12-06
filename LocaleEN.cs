@@ -33,6 +33,8 @@ namespace RandomMap
                     "Custom mix: no river, a river flowing in from beyond the map, one rising in the hills on the map, one flowing out of a lake on the map, or one flowing in and ending in a big lake." },
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Lakes)), "Lakes" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Lakes)), "Custom mix: how many lakes." },
+                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Region)), "Region" },
+                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Region)), "The part of the world the map is modelled on: its climate (seasons, snow, rain), its trees and how they grow (tree line, riverside woods, dry sunny slopes), and the sea, land, river and lakes it tends to have when those are left on Random. \"Base map's own\" keeps the base map's climate and trees." },
             };
             foreach (MapStyle v in Enum.GetValues(typeof(MapStyle)))
             {
@@ -45,6 +47,8 @@ namespace RandomMap
                 entries[m_Setting.GetEnumValueLocaleID(v)] = v == RiverChoice.FlowingThrough ? "Flowing through" : v == RiverChoice.FromTheHills ? "From the hills" : v == RiverChoice.FromALake ? "From a lake" : v == RiverChoice.IntoALake ? "Into a lake" : v.ToString();
             }
             foreach (LakeChoice v in Enum.GetValues(typeof(LakeChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v.ToString();
+            foreach (RegionChoice v in Enum.GetValues(typeof(RegionChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = Biomes.DisplayName(v);
+            foreach (StreamChoice v in Enum.GetValues(typeof(StreamChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v.ToString();
             foreach (KeyValuePair<string, string> e in BaseEntries())
             {
                 entries[e.Key] = e.Value;
@@ -83,6 +87,10 @@ namespace RandomMap
                     "ship lane to the coast (sea maps) and a power line. Islands get a highway tunnel under the sea " +
                     "instead of the railway and power line. Air connections are always the base map's. " +
                     "Off: the base map's connections are kept and the terrain is fitted around them." },
+
+                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Streams)), "Streams" },
+                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Streams)),
+                    "How many streams join the river: tributaries, short head streams where it rises in the hills, and side streams of the longer tributaries. Normal is about one tributary per 3 km of river, at most five. Many is a land of streams, for a wetland or river country." },
 
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Hilliness)), "Hills and mountains" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Hilliness)),

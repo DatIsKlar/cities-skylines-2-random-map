@@ -34,6 +34,16 @@ namespace RandomMap.Generation
         Mountainous = 4,
     }
 
+    /// <summary>How many streams join the river: tributaries, head streams, side streams.</summary>
+    public enum StreamChoice
+    {
+        Normal = 0,
+        None = 1,
+        Few = 2,
+        /// <summary>A land of streams and wetland: about twice as many, with more branches.</summary>
+        Many = 3,
+    }
+
     public enum RiverChoice
     {
         Random = 0,
@@ -99,6 +109,9 @@ namespace RandomMap.Generation
         public RiverChoice m_River;
         public LakeChoice m_Lakes;
 
+        /// <summary>Region the map is modelled on (climate, trees, terrain tendencies); BaseMap = as before regions.</summary>
+        public RegionChoice m_Region;
+
         /// <summary>The base map's sea level; ship lanes float at it, so it never changes.</summary>
         public float m_SeaLevel;
 
@@ -149,6 +162,14 @@ namespace RandomMap.Generation
         public float m_OilCells = 4000f;
         public float m_FertileCells = 4000f;
         public float m_GroundWaterCells = 4000f;
+        /// <summary>Side streams joining the river: -1 = 1 to 3 by seed, 0 = none, else that many (if they fit).</summary>
+        public int m_Tributaries = -1;
+        /// <summary>How many streams: 0 none, 0.5 few, 1 normal, 2 many (a land of streams and wetland).</summary>
+        public float m_Streams = 1f;
+
+        public static float StreamDensity(StreamChoice c) => c == StreamChoice.None ? 0f : c == StreamChoice.Few ? 0.5f : c == StreamChoice.Many ? 2f : 1f;
+        /// <summary>Gully erosion on hill and mountain sides: 0 none, 1 normal.</summary>
+        public float m_Erosion = 1f;
     }
 
     public struct LakeSource
@@ -210,7 +231,20 @@ namespace RandomMap.Generation
 
         /// <summary>Points along the river channel (x, z, water surface above sea) and beside it, for the self-test.</summary>
         public readonly List<float[]> m_RiverProbes = new List<float[]>();
+        /// <summary>Points on the tributaries' channels (x, z, sea-relative level): should hold water.</summary>
+        public readonly List<float[]> m_CreekProbes = new List<float[]>();
+        /// <summary>Points 50 m beside the tributaries (x, z): should stay dry.</summary>
+        public readonly List<float[]> m_CreekBankProbes = new List<float[]>();
         public readonly List<float[]> m_BankProbes = new List<float[]>();
+
+        /// <summary>The region after Random was rolled, and its biome (null for the base map's own trees and climate).</summary>
+        public RegionChoice m_Region;
+        public Biome m_Biome;
+
+        /// <summary>
+        /// With a biome: each tree's species as an index into m_Biome.m_Palette (m_TreeSpecies is then unused).
+        /// </summary>
+        public readonly List<int> m_TreeKind = new List<int>();
 
         /// <summary>Trees to plant: position, species pick 0..1, age 0..1, rotation (radians).</summary>
         public readonly List<float> m_TreeX = new List<float>();
@@ -224,6 +258,10 @@ namespace RandomMap.Generation
         public float[] m_Fertility;
         /// <summary>Share of the base map's fertility the map gets (less where gentle low land is scarce).</summary>
         public float m_FertilityScale = 1f;
+        /// <summary>Share of the base map's groundwater the map gets (dry regions have less).</summary>
+        public float m_GroundWaterScale = 1f;
+        /// <summary>Hard old rock (1) vs soft sediment (0) on the 256 grid, for previews.</summary>
+        public float[] m_Geology;
         public float[] m_Ore;
         public float[] m_Oil;
         public float[] m_GroundWater;

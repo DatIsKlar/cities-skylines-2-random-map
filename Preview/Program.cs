@@ -66,6 +66,8 @@ internal static class Program
                 if (kv[0] == "land") dreq.m_Land = Enum.Parse<LandChoice>(kv[1], true);
                 if (kv[0] == "river") dreq.m_River = Enum.Parse<RiverChoice>(kv[1], true);
                 if (kv[0] == "lakes") dreq.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
+                if (kv[0] == "region") dreq.m_Region = Enum.Parse<RegionChoice>(kv[1], true);
+                if (kv[0] == "streams") dreq.m_Streams = float.Parse(kv[1], CultureInfo.InvariantCulture);
             }
             dreq.m_WorldResolution = 0;
             dreq.m_OwnConnections = true; dreq.m_ChooseStart = true; dreq.m_StartTileCount = 9; dreq.m_Constraints.Clear();
@@ -171,6 +173,8 @@ internal static class Program
                 if (kv[0] == "land") hreq.m_Land = Enum.Parse<LandChoice>(kv[1], true);
                 if (kv[0] == "river") hreq.m_River = Enum.Parse<RiverChoice>(kv[1], true);
                 if (kv[0] == "lakes") hreq.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
+                if (kv[0] == "region") hreq.m_Region = Enum.Parse<RegionChoice>(kv[1], true);
+                if (kv[0] == "streams") hreq.m_Streams = float.Parse(kv[1], CultureInfo.InvariantCulture);
             }
             hreq.m_WorldResolution = 0;
             hreq.m_OwnConnections = true; hreq.m_ChooseStart = true; hreq.m_StartTileCount = 9; hreq.m_Constraints.Clear();
@@ -304,7 +308,7 @@ internal static class Program
                     string line = $"{rst} {rreq.m_Seed} at {cells:F0} cells: ";
                     foreach (var (name, field) in new[] { ("ore", rres.m_Ore), ("oil", rres.m_Oil), ("fertile", rres.m_Fertility), ("ground", rres.m_GroundWater) })
                     {
-                        double lo = 0, hi = 1e7, target = cells * 10000.0 * (name == "fertile" ? rres.m_FertilityScale : 1f);
+                        double lo = 0, hi = 1e7, target = cells * 10000.0 * (name == "fertile" ? rres.m_FertilityScale : name == "ground" ? rres.m_GroundWaterScale : 1f);
                         for (int it = 0; it < 40; it++)
                         {
                             double k = 0.5 * (lo + hi), tot = 0;
@@ -483,6 +487,8 @@ internal static class Program
                         case "land": req.m_Land = Enum.Parse<LandChoice>(kv[1], true); break;
                         case "river": req.m_River = Enum.Parse<RiverChoice>(kv[1], true); break;
                         case "lakes": req.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true); break;
+                        case "region": req.m_Region = Enum.Parse<RegionChoice>(kv[1], true); break;
+                        case "streams": req.m_Streams = float.Parse(kv[1], CultureInfo.InvariantCulture); break;
                     }
                 }
                 if (own)
@@ -787,6 +793,8 @@ internal static class Program
             if (kv[0] == "land") req.m_Land = Enum.Parse<LandChoice>(kv[1], true);
             if (kv[0] == "river") req.m_River = Enum.Parse<RiverChoice>(kv[1], true);
             if (kv[0] == "lakes") req.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
+            if (kv[0] == "region") req.m_Region = Enum.Parse<RegionChoice>(kv[1], true);
+            if (kv[0] == "streams") req.m_Streams = float.Parse(kv[1], CultureInfo.InvariantCulture);
         }
     }
 
@@ -995,6 +1003,117 @@ internal static class Program
         DrawField(img, W, P + 256, 768, res.m_GroundWater, (0.15f, 0.4f, 0.95f));
 
         WritePng(path, W, P, img);
+        if (Environment.GetEnvironmentVariable("TREES") == "1")
+        {
+            RenderTrees(req, res, Path.ChangeExtension(path, null) + "_trees.png");
+        }
+        if (Environment.GetEnvironmentVariable("RES") == "1")
+        {
+            RenderResources(req, res, Path.ChangeExtension(path, null) + "_res.png");
+        }
+    }
+
+    /// <summary>
+    /// RES=1: 2 x 2 panels of 512 px on relief: geology (brown hard rock, sand-coloured sediment) with rivers and
+    /// lakes, fertile land (green), ore (red) and oil (black), groundwater (blue).
+    /// </summary>
+    private static void RenderResources(GenRequest req, GenResult res, string path)
+    {
+        const int P = 512, W = 2 * P;
+        var img = new byte[W * W * 3];
+        int f = res.m_Resolution / P;
+        var h = new float[P * P];
+        for (int z = 0; z < P; z++)
+        {
+            for (int x = 0; x < P; x++)
+            {
+                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
+            }
+        }
+        int hn = res.m_HydroResolution;
+        float cell = 14336f / P;
+        int cr = GenResult.kCellResolution;
+        for (int panel = 0; panel < 4; panel++)
+        {
+            int ox = panel % 2 * P, oy = panel / 2 * P;
+            for (int y = 0; y < P; y++)
+            {
+                for (int x = 0; x < P; x++)
+                {
+                    int z = P - 1 - y;
+                    bool wet = res.m_WaterSurface[(z * hn / P) * hn + x * hn / P] > h[z * P + x];
+                    float shade = Shade(h, P, x, z, cell);
+                    var c = wet ? (0.2f, 0.4f, 0.75f) : Mul((0.78f, 0.78f, 0.76f), 0.45f + 0.65f * shade);
+                    int ci = z * cr / P * cr + x * cr / P;
+                    if (!wet)
+                    {
+                        if (panel == 0 && res.m_Geology != null)
+                        {
+                            float g = res.m_Geology[ci];
+                            c = Mul(Lerp((0.9f, 0.82f, 0.55f), (0.45f, 0.3f, 0.22f), g), 0.45f + 0.65f * shade);
+                        }
+                        if (panel == 1) c = Lerp(c, (0.2f, 0.75f, 0.1f), 0.85f * Math.Min(1f, res.m_Fertility[ci]));
+                        if (panel == 2)
+                        {
+                            c = Lerp(c, (0.9f, 0.2f, 0.12f), 0.85f * Math.Min(1f, res.m_Ore[ci]));
+                        }
+                        if (panel == 3) c = Lerp(c, (0.15f, 0.4f, 0.95f), 0.85f * Math.Min(1f, res.m_GroundWater[ci]));
+                    }
+                    if (panel == 2) c = Lerp(c, (0.05f, 0.05f, 0.05f), 0.75f * Math.Min(1f, res.m_Oil[ci]));
+                    Put(img, W, ox + x, oy + y, c);
+                }
+            }
+        }
+        WritePng(path, W, W, img);
+    }
+
+    /// <summary>
+    /// TREES=1: a 2048 px map of the planted trees on grey relief, one dot per tree coloured by species (palette
+    /// index with a region, else the 0..1 species pick); the legend goes to the console.
+    /// </summary>
+    private static void RenderTrees(GenRequest req, GenResult res, string path)
+    {
+        const int P = 2048;
+        var img = new byte[P * P * 3];
+        int f = res.m_Resolution / P;
+        var h = new float[P * P];
+        for (int z = 0; z < P; z++)
+            for (int x = 0; x < P; x++)
+                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
+        float cell = 14336f / P;
+        for (int z = 0; z < P; z++)
+        {
+            for (int x = 0; x < P; x++)
+            {
+                int hi = (z * res.m_HydroResolution / P) * res.m_HydroResolution + x * res.m_HydroResolution / P;
+                float v = 0.45f + 0.45f * Shade(h, P, x, z, cell);
+                var c = res.m_WaterSurface[hi] > h[z * P + x] ? (0.25f, 0.45f, 0.75f) : (v * 0.92f, v * 0.88f, v * 0.8f);
+                Put(img, P, x, P - 1 - z, c);
+            }
+        }
+        (float, float, float)[] cols =
+        {
+            (0.05f, 0.4f, 0.1f), (0.9f, 0.6f, 0.0f), (0.6f, 0.1f, 0.7f), (0.0f, 0.75f, 0.75f), (0.85f, 0.1f, 0.1f),
+            (0.3f, 0.8f, 0.2f), (0.1f, 0.2f, 0.9f), (0.9f, 0.4f, 0.7f), (0.5f, 0.3f, 0.1f), (1f, 1f, 0.2f),
+            (0.0f, 0.0f, 0.0f), (1f, 1f, 1f), (0.5f, 0.5f, 0.0f), (0.0f, 0.5f, 0.4f),
+        };
+        bool kinds = res.m_Biome != null && res.m_TreeKind.Count == res.m_TreeX.Count;
+        for (int i = 0; i < res.m_TreeX.Count; i++)
+        {
+            int px = (int)((res.m_TreeX[i] + 7168f) / 14336f * P);
+            int pz = (int)((res.m_TreeZ[i] + 7168f) / 14336f * P);
+            if (px < 0 || pz < 0 || px >= P || pz >= P) continue;
+            var c = kinds ? cols[res.m_TreeKind[i] % cols.Length] : Lerp((0.1f, 0.5f, 0.1f), (0.8f, 0.5f, 0.1f), res.m_TreeSpecies[i]);
+            Put(img, P, px, P - 1 - pz, c);
+        }
+        if (kinds)
+        {
+            string[] names = { "dark green", "orange", "purple", "cyan", "red", "light green", "blue", "pink", "brown", "yellow", "black", "white", "olive", "teal" };
+            for (int j = 0; j < res.m_Biome.m_Palette.Length; j++)
+                Console.WriteLine($"   tree colour {names[j % names.Length]}: {res.m_Biome.m_Palette[j].m_Prefab}");
+        }
+        WritePng(path, P, P, img);
+        Console.WriteLine("   -> " + path);
     }
 
     private static int ToPx(float v) => (int)((v + 7168f) / 14336f * 1024f);

@@ -145,6 +145,10 @@ namespace RandomMap.Systems
             RandomMapSetting settings = Mod.Settings;
             // A camera position left from an earlier map must not be applied to this one.
             RandomMapCleanupSystem.s_CameraPivot = null;
+            RandomMapCleanupSystem.s_Climate = Entity.Null;
+            RandomMapCleanupSystem.s_GroundSet = Entity.Null;
+            s_ExpectClimate = null;
+            s_ExpectGround = null;
             Mod.Log.Info($"Building random map: style {pending.m_Style}, seed {pending.m_Seed}, base map '{pending.m_TemplateName}'.");
 
             // ---- survey the base map
@@ -163,6 +167,8 @@ namespace RandomMap.Systems
                 m_Land = pending.m_Land,
                 m_River = pending.m_River,
                 m_Lakes = pending.m_Lakes,
+                m_Region = pending.m_Region,
+                m_Streams = GenRequest.StreamDensity(pending.m_Streams),
                 m_MinHeight = hso.y,
                 m_MaxHeight = hso.y + hso.x,
                 m_Hilliness = settings?.Hilliness ?? 1f,
@@ -215,6 +221,9 @@ namespace RandomMap.Systems
             Mod.Log.Info($"  generated in {sw.ElapsedMilliseconds} ms");
 
             // ---- terrain (tree species heights are read first, from the base map's own ground)
+#if DEV_BUILD
+            DumpCatalog();
+#endif
             SurveyTreeHeights();
             ApplyHeightmaps(res, hso);
             Mod.Log.Info($"  heightmaps applied at {sw.ElapsedMilliseconds} ms");
@@ -235,7 +244,14 @@ namespace RandomMap.Systems
             // ---- resources
             WriteResources(res, settings?.ResourceAmount ?? 1f, tFert, tOre, tOil, tGround);
 
-            // ---- trees, bushes, rocks
+            // ---- climate (a region brings its own), trees, bushes, rocks
+            if (res.m_Biome != null)
+            {
+                ApplyClimate(res.m_Biome);
+                ApplyGroundSet(res.m_Biome);
+                s_ExpectClimate = res.m_Biome.m_Climate;
+                s_ExpectGround = res.m_Biome.m_Ground;
+            }
             if (!PlantForests(res))
             {
                 ThinTrees(res, settings?.ForestAmount ?? 1f, sea);
@@ -268,6 +284,9 @@ namespace RandomMap.Systems
             RecordCheckPoints(req, res, sea);
             RandomMapState.LastRiverInflow = res.m_RiverInflow;
             RandomMapState.LastRiverLake = res.m_RiverLakeCheck;
+            RandomMapState.LastCreek = res.m_CreekProbes.Count > 0
+                ? new[] { res.m_CreekProbes[0][0], res.m_CreekProbes[0][1], req.m_SeaLevel + res.m_CreekProbes[0][2] }
+                : null;
             RandomMapState.LastWaterPlan.Clear();
             foreach (LakeSource l in res.m_Lakes)
             {
@@ -295,9 +314,9 @@ namespace RandomMap.Systems
 #endif
             RandomMapCleanupSystem.s_SplatFrames = 0;
 
-            string record = string.Format(CultureInfo.InvariantCulture, "{0}, seed {1}, base map {2} ({3:yyyy-MM-dd HH:mm})",
+            string record = string.Format(CultureInfo.InvariantCulture, "{0}{4}, seed {1}, base map {2} ({3:yyyy-MM-dd HH:mm})",
                 res.m_Style == MapStyle.Surprise || res.m_Style == MapStyle.Custom ? $"{RandomMapMenu.StyleName(res.m_Style)} ({res.m_Recipe})" : RandomMapMenu.StyleName(res.m_Style),
-                pending.m_Seed, pending.m_TemplateName, DateTime.Now);
+                pending.m_Seed, pending.m_TemplateName, DateTime.Now, res.m_Biome != null ? $", region {res.m_Biome.m_Name}" : "");
             if (settings != null)
             {
                 settings.LastMapRecord = record;
@@ -559,7 +578,7 @@ namespace RandomMap.Systems
             ushort[] fert = Calibrate(res.m_Fertility, ResourceTarget(tFert, amount) * res.m_FertilityScale);
             ushort[] ore = Calibrate(res.m_Ore, ResourceTarget(tOre, amount));
             ushort[] oil = Calibrate(res.m_Oil, ResourceTarget(tOil, amount));
-            ushort[] ground = Calibrate(res.m_GroundWater, ResourceTarget(tGround, amount));
+            ushort[] ground = Calibrate(res.m_GroundWater, ResourceTarget(tGround, amount) * res.m_GroundWaterScale);
 
             NativeArray<NaturalResourceCell> map = m_NaturalResourceSystem.GetMap(readOnly: false, out JobHandle deps);
             deps.Complete();
@@ -637,6 +656,85 @@ namespace RandomMap.Systems
             return s;
         }
 
+#if DEV_BUILD
+        private static bool s_CatalogDumped;
+
+        /// <summary>Dev: logs every plant prefab (tree or not, size, count on this map) and every climate, once a session.</summary>
+        private void DumpCatalog()
+        {
+            if (s_CatalogDumped)
+            {
+                return;
+            }
+            s_CatalogDumped = true;
+            var onMap = new Dictionary<Entity, int>();
+            using (NativeArray<PrefabRef> prefabs = m_TreeQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
+            {
+                foreach (PrefabRef p in prefabs)
+                {
+                    onMap.TryGetValue(p.m_Prefab, out int n);
+                    onMap[p.m_Prefab] = n + 1;
+                }
+            }
+            var sb = new StringBuilder("  catalog: plants (name, tree, wood, size, on this map)\n");
+            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<PlantData>(), ComponentType.ReadOnly<PrefabData>()))
+            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in all)
+                {
+                    bool tree = EntityManager.HasComponent<TreeData>(e);
+                    float wood = tree ? EntityManager.GetComponentData<TreeData>(e).m_WoodAmount : 0f;
+                    float3 size = EntityManager.HasComponent<ObjectGeometryData>(e) ? EntityManager.GetComponentData<ObjectGeometryData>(e).m_Size : default;
+                    onMap.TryGetValue(e, out int n);
+                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    plant\t{0}\t{1}\t{2:F0}\t{3:F1}x{4:F1}x{5:F1}\t{6}\n",
+                        m_PrefabSystem.GetPrefabName(e), tree ? "tree" : "-", wood, size.x, size.y, size.z, n));
+                }
+            }
+            var climateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
+            sb.Append("  catalog: climates (current: ")
+              .Append(climateSystem.currentClimate != Entity.Null ? m_PrefabSystem.GetPrefabName(climateSystem.currentClimate) : "none").Append(")\n");
+            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Prefabs.Climate.ClimateData>(), ComponentType.ReadOnly<PrefabData>()))
+            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in all)
+                {
+                    var c = m_PrefabSystem.GetPrefab<Game.Prefabs.Climate.ClimatePrefab>(e);
+                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    climate\t{0}\tlat {1:F1}\tfreeze {2:F1}\ttemp", c.name, c.m_Latitude, c.m_FreezingTemperature));
+                    for (int m = 0; m < 12; m++)
+                    {
+                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0:F0}", c.m_Temperature != null ? c.m_Temperature.Evaluate(m / 12f) : float.NaN));
+                    }
+                    sb.Append("\tprecip");
+                    for (int m = 0; m < 12; m++)
+                    {
+                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0:F2}", c.m_Precipitation != null ? c.m_Precipitation.Evaluate(m / 12f) : float.NaN));
+                    }
+                    sb.Append("\tseasons");
+                    foreach (var s in c.m_Seasons)
+                    {
+                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0}@{1:F2}({2:F0}/{3:F0})", s.m_Prefab != null ? s.m_Prefab.name : "?", s.m_StartTime, s.m_TempNightDay.x, s.m_TempNightDay.y));
+                    }
+                    sb.Append('\n');
+                }
+            }
+            // Terrain texture sets (grass/dirt/rock and four extra layers) a map can use.
+            Entity curSet = m_TerrainMaterialSystem.currentTerrainRenderSettings;
+            sb.Append("  catalog: terrain texture sets (current: ")
+              .Append(curSet != Entity.Null ? m_PrefabSystem.GetPrefabName(curSet) : "none").Append(")\n");
+            var allPrefabs = Traverse.Create(m_PrefabSystem).Field("m_Prefabs").GetValue<List<PrefabBase>>();
+            foreach (PrefabBase pb in allPrefabs ?? new List<PrefabBase>())
+            {
+                if (pb is Game.Prefabs.Terrain.TerrainRenderSettingsPrefab t)
+                {
+                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    terrainset\t{0}\tclimate {1}\tlegacy {2}\tgrass {3}\tdirt {4}\trock {5}\textra {6} | {7} | {8} | {9}\tsplat x{10:F2}^{11:F2}\n",
+                        t.name, t.m_SpawnableCategories.m_Climate, t.m_UseLegacyTextureFormat, t.m_GrassDiffuse, t.m_DirtDiffuse, t.m_RockDiffuse,
+                        t.m_Extra1Diffuse, t.m_Extra2Diffuse, t.m_Extra3Diffuse, t.m_Extra4Diffuse, t.m_SplatMultiplier, t.m_SplatPower));
+                }
+            }
+            Mod.Log.Info(sb.ToString());
+        }
+#endif
+
         /// <summary>Per species: base-map tree count and where it grows, as a height rank among all base trees (0 low
         /// .. 1 high).</summary>
         private readonly Dictionary<Entity, (int count, float rank, float spread)> m_SpeciesHeights = new Dictionary<Entity, (int, float, float)>();
@@ -685,6 +783,10 @@ namespace RandomMap.Systems
         /// </summary>
         private bool PlantForests(GenResult res)
         {
+            if (res.m_Biome != null && res.m_TreeKind.Count == res.m_TreeX.Count)
+            {
+                return PlantBiomeForests(res);
+            }
             var mix = new Dictionary<Entity, int>();
             using (NativeArray<PrefabRef> prefabs = m_TreeQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
             {
@@ -806,6 +908,153 @@ namespace RandomMap.Systems
             }
             Mod.Log.Info($"  forests: removed {removed} base-map trees, planting {res.m_TreeX.Count} ({species.Count} species: {string.Join(", ", names)}{(species.Count > 6 ? ", ..." : "")})");
             return true;
+        }
+
+        /// <summary>Tree and bush prefabs by name (wild plants with TreeData).</summary>
+        private Dictionary<string, Entity> TreePrefabsByName()
+        {
+            var byName = new Dictionary<string, Entity>();
+            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<TreeData>(), ComponentType.ReadOnly<PrefabData>()))
+            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in all)
+                {
+                    byName[m_PrefabSystem.GetPrefabName(e)] = e;
+                }
+            }
+            return byName;
+        }
+
+        /// <summary>
+        /// A region's forest: the base map's trees go, and the generator's points are planted with the species it
+        /// chose from the region's palette. A species the game lacks (a removed pack) is replaced by the palette's first
+        /// one that exists. Returns false, leaving the trees alone, if none exists.
+        /// </summary>
+        private bool PlantBiomeForests(GenResult res)
+        {
+            Species[] pal = res.m_Biome.m_Palette;
+            Dictionary<string, Entity> byName = TreePrefabsByName();
+            var prefabs = new Entity[pal.Length];
+            Entity fallback = Entity.Null;
+            var missing = new List<string>();
+            for (int j = 0; j < pal.Length; j++)
+            {
+                if (byName.TryGetValue(pal[j].m_Prefab, out Entity e))
+                {
+                    prefabs[j] = e;
+                    if (fallback == Entity.Null) fallback = e;
+                }
+                else
+                {
+                    missing.Add(pal[j].m_Prefab);
+                }
+            }
+            if (fallback == Entity.Null)
+            {
+                Mod.Log.Warn($"  none of the {res.m_Biome.m_Name} trees exist in this game; thinning the base map's trees instead.");
+                return false;
+            }
+            for (int j = 0; j < pal.Length; j++)
+            {
+                if (prefabs[j] == Entity.Null) prefabs[j] = fallback;
+            }
+
+            int removed = m_TreeQuery.CalculateEntityCount();
+            using (NativeArray<Entity> old = m_TreeQuery.ToEntityArray(Allocator.Temp))
+            {
+                EntityManager.AddComponent<Deleted>(old);
+            }
+            var ecb = new EntityCommandBuffer(Allocator.Temp);
+            var rng = new Rng(res.m_TreeX.Count ^ 0x11E5);
+            for (int i = 0; i < res.m_TreeX.Count; i++)
+            {
+                float x = res.m_TreeX[i], z = res.m_TreeZ[i];
+                CreateTree(ecb, prefabs[res.m_TreeKind[i]], new float3(x, SampleHeights(res, x, z), z), res.m_TreeRotation[i], res.m_TreeAge[i], ref rng);
+            }
+            ecb.Playback(EntityManager);
+            ecb.Dispose();
+            RandomMapCleanupSystem.s_FramesToWait = Math.Max(RandomMapCleanupSystem.s_FramesToWait, 5);
+            Mod.Log.Info($"  forests ({res.m_Biome.m_Name}): removed {removed} base-map trees, planting {res.m_TreeX.Count} of {pal.Length} species" +
+                         (missing.Count > 0 ? $"; missing in this game, replaced: {string.Join(", ", missing)}" : ""));
+            return true;
+        }
+
+        private static void CreateTree(EntityCommandBuffer ecb, Entity prefab, float3 pos, float rotation, float age, ref Rng rng)
+        {
+            Entity e = ecb.CreateEntity();
+            ecb.AddComponent(e, new Game.Tools.CreationDefinition
+            {
+                m_Prefab = prefab,
+                m_RandomSeed = (int)rng.NextULong(),
+                m_Flags = Game.Tools.CreationFlags.Permanent,
+            });
+            ecb.AddComponent(e, new Game.Tools.ObjectDefinition
+            {
+                m_Position = pos,
+                m_Rotation = quaternion.RotateY(rotation),
+                m_ParentMesh = -1,
+                m_Probability = 100,
+                m_PrefabSubIndex = -1,
+                m_Scale = 1f,
+                m_Intensity = 1f,
+                m_Age = age,
+            });
+            ecb.AddComponent(e, default(Updated));
+        }
+
+        /// <summary>
+        /// Switches the city to the region's climate (temperatures, seasons, rain and snow). Saved with the city; a
+        /// save loaded without the mod keeps it, as it is a base-game climate. Applied again after load in case the
+        /// game's own post-load step puts the map's climate back.
+        /// </summary>
+        private void ApplyClimate(Biome biome)
+        {
+            var climateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
+            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Prefabs.Climate.ClimateData>(), ComponentType.ReadOnly<PrefabData>()))
+            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in all)
+                {
+                    if (m_PrefabSystem.GetPrefabName(e) == biome.m_Climate)
+                    {
+                        string before = climateSystem.currentClimate != Entity.Null ? m_PrefabSystem.GetPrefabName(climateSystem.currentClimate) : "none";
+                        climateSystem.currentClimate = e;
+                        RandomMapCleanupSystem.s_Climate = e;
+                        Mod.Log.Info($"  climate: {before} -> {biome.m_Climate} ({biome.m_Name})");
+                        return;
+                    }
+                }
+            }
+            Mod.Log.Warn($"  climate {biome.m_Climate} not found; the base map's climate stays.");
+        }
+
+        /// <summary>The region's terrain texture set: sandy ground for deserts, alpine rock, tropical soil.</summary>
+        private void ApplyGroundSet(Biome biome)
+        {
+            var all = Traverse.Create(m_PrefabSystem).Field("m_Prefabs").GetValue<List<PrefabBase>>();
+            foreach (PrefabBase pb in all ?? new List<PrefabBase>())
+            {
+                if (pb is Game.Prefabs.Terrain.TerrainRenderSettingsPrefab && pb.name == biome.m_Ground && m_PrefabSystem.TryGetEntity(pb, out Entity e))
+                {
+                    Entity cur = m_TerrainMaterialSystem.currentTerrainRenderSettings;
+                    string before = cur != Entity.Null ? m_PrefabSystem.GetPrefabName(cur) : "none";
+                    SetGroundSet(m_TerrainMaterialSystem, e);
+                    RandomMapCleanupSystem.s_GroundSet = e;
+                    Mod.Log.Info($"  ground textures: {before} -> {biome.m_Ground}");
+                    return;
+                }
+            }
+            Mod.Log.Warn($"  terrain texture set {biome.m_Ground} not found; the base map's ground stays.");
+        }
+
+        /// <summary>What the last region asked for, for the self-test; null without a region.</summary>
+        internal static string s_ExpectClimate, s_ExpectGround;
+
+        /// <summary>Switches the set and lets the game refresh which climate-bound decorations may spawn.</summary>
+        internal static void SetGroundSet(TerrainMaterialSystem tms, Entity set)
+        {
+            tms.currentTerrainRenderSettings = set;
+            Traverse.Create(tms).Field("m_SpawnableFilterDirty").SetValue(true);
         }
 
         /// <summary>
@@ -1262,6 +1511,14 @@ namespace RandomMap.Systems
             {
                 float[] r = res.m_RiverProbes[k * rivers / Math.Min(10, rivers)];
                 checks.Add(new CheckPoint { m_Kind = CheckKind.River, m_X = r[0], m_Z = r[1], m_Y = sea + r[2] });
+            }
+            foreach (float[] c in res.m_CreekProbes)
+            {
+                checks.Add(new CheckPoint { m_Kind = CheckKind.Creek, m_X = c[0], m_Z = c[1], m_Y = sea + c[2] });
+            }
+            foreach (float[] b in res.m_CreekBankProbes)
+            {
+                checks.Add(new CheckPoint { m_Kind = CheckKind.CreekBank, m_X = b[0], m_Z = b[1], m_Y = SampleHeights(res, b[0], b[1]) });
             }
             int banks = res.m_BankProbes.Count;
             for (int k = 0; k < Math.Min(10, banks); k++)

@@ -21,9 +21,39 @@ the highway, railway and power line. Right: the world map, then fertile land, or
 - **Its own outside connections:** a four-lane highway, a railway, a ship lane and a power line, planned
   around the new terrain (can be turned off to keep the base map's).
 - **Starting tiles** chosen on dry, gentle land near water.
-- **Resources** in a few large deposits; forests planted from the base map's tree species.
-- **Generator panel** in the new-game screen: preset, custom parts, sliders for hilliness, water, resources and
-  forest, base map, and seed. A seed can be replayed.
+- **Coast types:** the shore changes along its length between cliffs (12-35 m straight up from deep water), sandy
+  beaches and low marsh with wide tidal shallows. Regions set the mix: fjords mostly cliffs, Mediterranean and
+  highland coasts rocky, prairie and subtropical coasts marshy, tropical coasts mostly beaches.
+- **Fjords:** on Fjords maps with sea, one to five drowned valleys run 2-6 km inland from the coast: narrow, deep
+  sea inlets between steep walls, widening and narrowing along the way.
+- **Lakes and landforms by region:** glacial land (Boreal, Subarctic, Fjords) has many long lakes lying in one
+  direction, the way the ice left them, and low drumlins on its plains; deserts and the Australian bush get fields
+  of low dunes; dry regions have few lakes.
+- **Erosion:** water draining over the finished terrain carves branching gullies into hill and mountain sides
+  (stream power: catchment x slope), up to ~25 m deep; plains, roads, the start area, the river and the shore are
+  left alone. Sharper in dry regions (badlands), softer in boreal and prairie land.
+- **Tributaries:** side streams join the river where the land drains into it: about one per 3 km of river (at most
+  five, the number varies), short head streams where a river rises in the hills, and side branches on the longer
+  tributaries. The **Streams** option sets how many: None, Few, Normal or Many (a land of streams, for wetland or
+  river country).
+- **Resources follow the land:** a rough rock map (hard old rock in uplands and rugged ground, soft sediment in
+  basins and plains) puts ore in hard rock and oil in sedimentary basins and on the shallow sea shelf; farmland and
+  groundwater favour river and lake plains. Regions shift it: boreal and fjord land is mostly old rock, prairies deep
+  sediment, deserts farm and pump only along rivers, cold and dry regions have less farmland and groundwater.
+  The amount follows too: hard-rock and shield maps have more ore, sediment basins and desert or prairie maps more
+  oil (half to 1.6 times the base map's).
+- **Regions:** Boreal forest, Subarctic, Fjords, Alpine, Highlands and moors, Continental, Mediterranean,
+  Subtropical (East Asia), Tropical, Australian bush, Desert, Prairie, Dry hills (ranch), or Random. A region
+  switches the city to one of the game's climates (seasons, temperature, rain and snow) and ground textures
+  (red rock and dry grass for deserts, dry hills and the bush; alpine, Mediterranean and tropical ground), plants
+  its own tree species, and steers the sea, land, river and lakes you leave on Random (Fjords tend to be mountainous coast,
+  deserts have few lakes). "Base map's own" keeps the base map's climate and trees.
+- **Natural forests:** a tree line, woods along rivers and lakes, woods on shaded slopes and open sunny slopes in
+  dry regions, scrub on wet flats, palms and pines by the sea, lone trees and cacti in open land, open woodland
+  rather than solid forest in dry regions.
+- **Resources** in a few large deposits.
+- **Generator panel** in the new-game screen: preset, custom parts, region, sliders for hilliness, water,
+  resources and forest, base map, and seed. A seed can be replayed.
 
 The map is generated once, when the city is created. After that it is an ordinary city.
 
@@ -62,3 +92,7 @@ and resources.
 ```sh
 cd Preview && dotnet run -c Release -- out/ Mountains 42 --own
 ```
+
+`MIX="region=Desert"` picks a region (and, for the Custom style, `sea=`, `land=`, `river=`, `lakes=` parts);
+`TREES=1` also writes `<map>_trees.png`, every planted tree coloured by species.
+`RES=1` writes `<map>_res.png`: rock map, fertile land, ore and oil, groundwater on relief.

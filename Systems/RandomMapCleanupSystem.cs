@@ -32,6 +32,12 @@ namespace RandomMap.Systems
         /// </summary>
         public static Vector3? s_CameraPivot;
 
+        /// <summary>The climate a region switched the city to, checked again 2 and 30 frames after load; Null when none.</summary>
+        public static Entity s_Climate = Entity.Null;
+
+        /// <summary>The terrain texture set a region chose, checked again 2 and 30 frames after load; Null when none.</summary>
+        public static Entity s_GroundSet = Entity.Null;
+
         private TerrainMaterialSystem m_TerrainMaterialSystem;
         private CameraUpdateSystem m_CameraUpdateSystem;
         private EntityQuery m_LeftoverQuery;
@@ -69,6 +75,31 @@ namespace RandomMap.Systems
                 {
                     m_TerrainMaterialSystem.ForceUpdateWholeSplatmap();
                     Mod.Log.Info($"ground texture redrawn ({s_SplatFrames} frames after load)");
+                }
+                if (s_Climate != Entity.Null && (s_SplatFrames == 2 || s_SplatFrames == 30))
+                {
+                    var climate = World.GetOrCreateSystemManaged<Game.Simulation.ClimateSystem>();
+                    if (climate.currentClimate != s_Climate)
+                    {
+                        climate.currentClimate = s_Climate;
+                        Mod.Log.Info($"climate set again ({s_SplatFrames} frames after load): the game had changed it back");
+                    }
+                    if (s_SplatFrames == 30)
+                    {
+                        s_Climate = Entity.Null;
+                    }
+                }
+                if (s_GroundSet != Entity.Null && (s_SplatFrames == 2 || s_SplatFrames == 30))
+                {
+                    if (m_TerrainMaterialSystem.currentTerrainRenderSettings != s_GroundSet)
+                    {
+                        RandomMapLoadSystem.SetGroundSet(m_TerrainMaterialSystem, s_GroundSet);
+                        Mod.Log.Info($"ground textures set again ({s_SplatFrames} frames after load): the game had changed them back");
+                    }
+                    if (s_SplatFrames == 30)
+                    {
+                        s_GroundSet = Entity.Null;
+                    }
                 }
                 if (s_CameraPivot.HasValue && (s_SplatFrames == 2 || s_SplatFrames == 30) && m_CameraUpdateSystem.gamePlayController != null)
                 {

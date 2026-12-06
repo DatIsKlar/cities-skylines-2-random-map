@@ -82,11 +82,11 @@ namespace RandomMap.Generation
         public float m_MinLakeDepth = 5f;
         public int m_MaxLakes = 8;
 
-        public static StyleParams Create(GenRequest req, ref Rng rng)
+        public static StyleParams Create(GenRequest req, ref Rng rng, Biome biome = null)
         {
             var p = new StyleParams();
             p.m_Style = req.m_Style;
-            float water = TerrainGenerator.Clamp(req.m_WaterAmount, 0.25f, 3f);
+            float water = TerrainGenerator.Clamp(req.m_WaterAmount * (biome?.m_WaterScale ?? 1f), 0.25f, 3f);
             const float kHalf = GenRequest.kPlayableHalf;
 
             // Core the terrain is shaped around: the base map's starting tiles, or a random spot in the middle 80 %
@@ -190,15 +190,34 @@ namespace RandomMap.Generation
                     p.SetupLakes(ref rng, ctx);
                     p.m_Recipe = "lakes";
                     break;
-                case MapStyle.Custom:
-                    p.SetupMix(ref rng, ctx, req.m_Sea, req.m_Land, req.m_River, req.m_Lakes);
-                    break;
                 default:
-                    p.SetupMix(ref rng, ctx, SeaChoice.Random, LandChoice.Random, RiverChoice.Random, LakeChoice.Random);
+                {
+                    // Custom mix, or Surprise Me (all parts random). Parts left on Random follow the region's tendencies.
+                    bool custom = req.m_Style == MapStyle.Custom;
+                    SeaChoice sea = custom ? req.m_Sea : SeaChoice.Random;
+                    LandChoice land = custom ? req.m_Land : LandChoice.Random;
+                    RiverChoice river = custom ? req.m_River : RiverChoice.Random;
+                    LakeChoice lakes = custom ? req.m_Lakes : LakeChoice.Random;
+                    Biomes.BiasMix(biome, req.m_Seed, ref sea, ref land, ref river, ref lakes);
+                    p.SetupMix(ref rng, ctx, sea, land, river, lakes);
                     break;
+                }
             }
 
             p.m_WarpAmp = rng.Range(0.22f, 0.38f);
+
+            // The region's lakes: glacial land (boreal, subarctic, fjords) is full of them, deserts have few. Scales
+            // every lake setting but None; no random draw, so nothing else on the map moves.
+            float ls = biome?.m_LakeScale ?? 1f;
+            if (ls != 1f && p.m_MaxLakes > 0)
+            {
+                p.m_MaxLakes = Math.Clamp((int)Math.Round(p.m_MaxLakes * ls), 1, Math.Max(60, p.m_MaxLakes));
+                p.m_MinLakeArea /= ls;
+                if (p.m_Bowls)
+                {
+                    p.m_BowlThreshold += TerrainGenerator.Clamp(0.08f * (1f - ls), -0.05f, 0.06f);
+                }
+            }
             return p;
         }
 

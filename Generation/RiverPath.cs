@@ -239,6 +239,9 @@ namespace RandomMap.Generation
                     acc[parent[c]] += acc[c];
                 }
             }
+            // Kept for the tributaries (Tributaries.cs).
+            m_TrParent = parent;
+            m_TrAcc = acc;
 
             // Pick the river from all streams that leave the map or reach the sea, weighted towards big streams and
             // long runs across the map. 60 % of mountain maps and 35 % of others favour one rising on the map.
@@ -512,6 +515,19 @@ namespace RandomMap.Generation
                 // ...and the least gorge: cut beyond the breach cap summed along it (30,000 m^2 = 1 km of 30 m extra).
                 weight /= 1.0 + gorgeArea / 30000.0;
                 weight *= fallback;
+                if (p.m_RiverIntoLake == 1)
+                {
+                    // Into a lake: a river flowing in, long on the map, whose middle stretch is gentle enough for a lake
+                    // to sit in its valley (a steep or deeply cut course floods nothing at its level).
+                    if (spring)
+                    {
+                        weight *= 0.01;
+                    }
+                    int a0 = (int)(path.Count * 0.4f), a1 = Math.Max(a0 + 1, (int)(path.Count * 0.75f));
+                    a1 = Math.Min(path.Count - 1, a1);
+                    float midSlope = a1 > a0 ? Math.Max(0f, h[path[a0]] - h[path[a1]]) / ((a1 - a0) * kTraceCell) : 1f;
+                    weight *= Math.Pow(Math.Min(1f, inMap / 10000f), 2.0) / (1.0 + Math.Pow(midSlope / 0.015f, 2.0));
+                }
                 if (lakeHead && p.m_RiverLakeHead == 1 && spring && !lakeAt)
                 {
                     // Lake wanted: a spring only when no stream has room for one.
@@ -1042,9 +1058,11 @@ namespace RandomMap.Generation
                 return count;
             }
             // Hollow: the highest contour up to 2.5 m that joins it without a leak. Dug: rise from 2 m until the lake
-            // is big enough, as long as it does not leak (at most 10 m).
+            // is big enough, as long as it does not leak (at most 20 m).
             float contour = 0f, area = 0f;
-            float[] tries = hollow ? new[] { 2.5f, 2f, 1.5f, 1f, 0.5f } : new[] { 2f, 3f, 4f, 5f, 6f, 7f, 8f, 9f, 10f };
+            // (12-20 m: a steep mountain head, where only a strip lies within 10 m of the water: a tarn in a deep
+            // hollow.)
+            float[] tries = hollow ? new[] { 2.5f, 2f, 1.5f, 1f, 0.5f } : new[] { 2f, 3f, 4f, 5f, 6f, 7f, 8f, 9f, 10f, 12f, 14f, 17f, 20f };
             foreach (float tc in tries)
             {
                 int count = Flood(tc, out bool leak);
@@ -1552,6 +1570,9 @@ namespace RandomMap.Generation
 
         private static bool InMap(float x, float z, float margin) => Math.Abs(x) < kHalf - margin && Math.Abs(z) < kHalf - margin;
 
+        private static readonly float[] kBankOffsets = { 70f, 90f, 120f, 180f, 240f };
+        private static readonly float[] kSides = { -1f, 1f };
+
         /// <summary>Grid path -> smooth line with water surface, width and the spring or mouth.</summary>
         /// <param name="townX">Where the chosen stream leaves the map or reaches the sea; a spring stays at least 4 km above it.</param>
         private void BuildRiverLine(List<int> path, float[] h, int[] acc, bool[] isSea, float townX, float townZ, int headSkip = 0)
@@ -1757,6 +1778,53 @@ namespace RandomMap.Generation
                 // Steep at a spring, easing within 1.5 km.
                 float cap = kRiverMaxGradeHead + (kRiverMaxGrade - kRiverMaxGradeHead) * SmoothStep(0f, 1500f, along[i]);
                 surf[i] = Math.Max(0f, Math.Min(surf[i], surf[i + 1] + cap * ds));
+            }
+
+            // A hollow crossed "as a lake" holds water only if the land beside it does: on flat land the water stood
+            // over low banks and spilled. Capped at the lowest land 70-240 m to either side (not the sea), at most 8 m
+            // lower, then never rising downstream again.
+            int capped = 0;
+            float cappedMax = 0f;
+            for (int i = entryAt + 1; i + 1 < Math.Min(m, fillEnd + 1); i++)
+            {
+                if (surf[i] <= 0.3f || !InMap(xs[i], zs[i], 0f))
+                {
+                    continue;
+                }
+                float tx = xs[i + 1] - xs[i - 1], tz = zs[i + 1] - zs[i - 1];
+                float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
+                float low = float.MaxValue;
+                foreach (float off in kBankOffsets)
+                {
+                    foreach (float side in kSides)
+                    {
+                        float g = Shape(xs[i] - tz / tl * off * side, zs[i] + tx / tl * off * side, lod: false, river: false);
+                        if (g >= 0.3f)
+                        {
+                            low = Math.Min(low, g);
+                        }
+                    }
+                }
+                float limit = Math.Max(surf[i] - 8f, low - 0.5f);
+                if (limit < surf[i])
+                {
+                    capped++;
+                    cappedMax = Math.Max(cappedMax, surf[i] - limit);
+                    surf[i] = Math.Max(0f, limit);
+                }
+            }
+            if (capped > 0)
+            {
+                for (int i = entryAt + 1; i < m; i++)
+                {
+                    surf[i] = Math.Min(surf[i], surf[i - 1]);
+                }
+                // Off the map it stays level with where it comes in.
+                for (int i = entryAt - 1; i >= 0; i--)
+                {
+                    surf[i] = Math.Min(surf[i], surf[i + 1]);
+                }
+                Log($"river: water lowered under low banks at {capped} points, up to {cappedMax:F1} m");
             }
 
             // Head: on the map a spring, moved down to where the water is at most 20 m under the land. Off the map the

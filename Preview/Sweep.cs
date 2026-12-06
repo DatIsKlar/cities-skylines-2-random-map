@@ -167,6 +167,9 @@ internal static class Sweep
                 if (kv[0] == "land") req.m_Land = Enum.Parse<LandChoice>(kv[1], true);
                 if (kv[0] == "river") req.m_River = Enum.Parse<RiverChoice>(kv[1], true);
                 if (kv[0] == "lakes") req.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
+                if (kv[0] == "region") req.m_Region = Enum.Parse<RegionChoice>(kv[1], true);
+                if (kv[0] == "streams") req.m_Streams = float.Parse(kv[1], System.Globalization.CultureInfo.InvariantCulture);
+                if (kv[0] == "erosion") req.m_Erosion = float.Parse(kv[1], System.Globalization.CultureInfo.InvariantCulture);
             }
             req.m_WorldResolution = 0;
             req.m_OwnConnections = true;
@@ -209,6 +212,28 @@ internal static class Sweep
                 mapsLog.WriteLine(string.Join("\t", job.style, job.seed, res.m_Recipe, genMs, Hash(res.m_Heights).ToString("x16"),
                     Hash(res.m_WaterSurface).ToString("x16"), res.m_LandFraction.ToString("F4", ci), res.m_Lakes.Count,
                     res.m_RiverLineX?.Length ?? 0, found));
+                // SWEEP_DUMP=dir: heights, water and the river line of every map (float32), to look at one closely.
+                string dumpDir = Environment.GetEnvironmentVariable("SWEEP_DUMP");
+                if (!string.IsNullOrEmpty(dumpDir))
+                {
+                    Directory.CreateDirectory(dumpDir);
+                    string stem = Path.Combine(dumpDir, $"{job.style}_{job.seed}");
+                    void W(string path, float[] a) { if (a == null) return; var b = new byte[a.Length * 4]; Buffer.BlockCopy(a, 0, b, 0, b.Length); File.WriteAllBytes(path, b); }
+                    W(stem + ".h", res.m_Heights);
+                    W(stem + ".water", res.m_WaterSurface);
+                    W(stem + ".rx", res.m_RiverLineX);
+                    W(stem + ".rz", res.m_RiverLineZ);
+                    W(stem + ".rs", res.m_RiverLineSurface);
+                    W(stem + ".rw", res.m_RiverLineHalfWidth);
+                    File.WriteAllText(stem + ".info", $"{res.m_Resolution} {res.m_HydroResolution} {req.m_SeaLevel}");
+                }
+                // SWEEP_GENLOG=file: every map's generator log, for statistics over a sweep (region, coasts, streams...).
+                string genLog = Environment.GetEnvironmentVariable("SWEEP_GENLOG");
+                if (!string.IsNullOrEmpty(genLog))
+                {
+                    File.AppendAllLines(genLog, res.m_Log.Append(LandStats(res, req.m_SeaLevel)).Append($"region {res.m_Region}")
+                        .Select(l => $"{job.style}\t{job.seed}\t{l}"));
+                }
             }
             active.TryRemove(slot, out _);
             mapsDone.AddOrUpdate(job.style, 1, (_, v) => v + 1);
@@ -1117,7 +1142,7 @@ internal static class Sweep
             {
                 float x = -kHalf + (i % n + 0.5f) * cell, z = -kHalf + (i / n + 0.5f) * cell;
                 float g = Program.SamplePublic(res, x, z);
-                if (g < sea - 0.5f && res.m_WaterSurface[i] < g && !OnRiverBank(res, x, z))
+                if (g < sea - 0.5f && res.m_WaterSurface[i] < g && !OnRiverBank(res, x, z) && !BesideSea(res, i % n, i / n, n, sea))
                 {
                     pits++;
                     if (g < pitLow) { pitLow = g; pitX = x; pitZ = z; }
@@ -1174,6 +1199,70 @@ internal static class Sweep
     /// Within 15 m beyond the river's half-width: the bank slope, which rises from 2-3 m under the water at the
     /// half-width, so the water's edge lies a few metres up it.
     /// </summary>
+    /// <summary>
+    /// Within two cells of the sea's water: a shore cell at the foot of a cliff, whose sample point lies under sea
+    /// level while the cell's average (what the plan sees) is dry. The sea wets it; not an enclosed pit.
+    /// </summary>
+    /// <summary>
+    /// One line of land statistics on a 256 grid over the playable map: dry land, of it flat (slope under 5 %),
+    /// buildable (under 12 %) and steep (over 35 %), and the dry ground's 5th-95th percentile height above sea.
+    /// </summary>
+    private static string LandStats(GenResult res, float sea)
+    {
+        const int g = 256;
+        float cell = 2f * kHalf / g;
+        var h = new float[g * g];
+        var wet = new bool[g * g];
+        int hn = res.m_HydroResolution;
+        for (int z = 0; z < g; z++)
+        {
+            for (int x = 0; x < g; x++)
+            {
+                float wx = -kHalf + (x + 0.5f) * cell, wz = -kHalf + (z + 0.5f) * cell;
+                h[z * g + x] = Program.SamplePublic(res, wx, wz);
+                int hx = Math.Clamp((int)((wx + kHalf) / (2f * kHalf) * hn), 0, hn - 1), hz = Math.Clamp((int)((wz + kHalf) / (2f * kHalf) * hn), 0, hn - 1);
+                wet[z * g + x] = res.m_WaterSurface[hz * hn + hx] > h[z * g + x] + 0.3f;
+            }
+        }
+        int dry = 0, flat = 0, build = 0, steep = 0;
+        var heights = new List<float>();
+        for (int z = 1; z < g - 1; z++)
+        {
+            for (int x = 1; x < g - 1; x++)
+            {
+                int i = z * g + x;
+                if (wet[i]) continue;
+                dry++;
+                heights.Add(h[i] - sea);
+                float sx = (h[i + 1] - h[i - 1]) / (2f * cell), sz = (h[i + g] - h[i - g]) / (2f * cell);
+                float sl = MathF.Sqrt(sx * sx + sz * sz);
+                if (sl < 0.05f) flat++;
+                if (sl < 0.12f) build++;
+                if (sl > 0.35f) steep++;
+            }
+        }
+        heights.Sort();
+        int all = (g - 2) * (g - 2);
+        float p5 = heights.Count > 0 ? heights[heights.Count / 20] : 0f, p95 = heights.Count > 0 ? heights[heights.Count * 19 / 20] : 0f;
+        return FormattableString.Invariant($"landstats: dry {100f * dry / all:F1}% flat {100f * flat / Math.Max(1, dry):F1}% buildable {100f * build / Math.Max(1, dry):F1}% steep {100f * steep / Math.Max(1, dry):F1}% height p5 {p5:F0} p95 {p95:F0}");
+    }
+
+    private static bool BesideSea(GenResult res, int cx, int cz, int n, float sea)
+    {
+        for (int dz = -2; dz <= 2; dz++)
+        {
+            for (int dx = -2; dx <= 2; dx++)
+            {
+                int x = cx + dx, z = cz + dz;
+                if (x >= 0 && z >= 0 && x < n && z < n && Math.Abs(res.m_WaterSurface[z * n + x] - sea) < 0.3f)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static bool OnRiverBank(GenResult res, float x, float z)
     {
         if (res.m_RiverLineX == null)

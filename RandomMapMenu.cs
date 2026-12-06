@@ -22,6 +22,9 @@ namespace RandomMap
         public LandChoice m_Land;
         public RiverChoice m_River;
         public LakeChoice m_Lakes;
+        /// <summary>Region (climate, trees, terrain tendencies) as set when the game was started; Random rolled by the generator.</summary>
+        public RegionChoice m_Region;
+        public StreamChoice m_Streams;
         /// <summary>Also the new city's map name, which is how the load system recognises it.</summary>
         public string m_DisplayName;
     }
@@ -46,6 +49,8 @@ namespace RandomMap
         /// Deepest point of the last map's head or end lake and its level above sea (x, z, level), or null.
         /// </summary>
         public static float[] LastRiverLake;
+        /// <summary>A point on the first tributary (x, z, water height), or null without one.</summary>
+        public static float[] LastCreek;
 
         /// <summary>
         /// The last map's planned water for the self-test table: (kind 0 = lake/river source, 1 = river line point
@@ -70,6 +75,10 @@ namespace RandomMap
         River,
         /// <summary>150 m beside the river: should stay dry (no flooding).</summary>
         Bank,
+        /// <summary>On a tributary's channel: should hold some water.</summary>
+        Creek,
+        /// <summary>50 m beside a tributary: should stay dry.</summary>
+        CreekBank,
     }
 
     public struct CheckPoint
@@ -303,7 +312,9 @@ namespace RandomMap
             entry.prefabReferences = chosen.prefabReferences;
             entry.contentPrerequisites = chosen.contentPrerequisites;
             entry.startingYear = chosen.startingYear;
-            entry.displayName = string.Format(CultureInfo.InvariantCulture, "Random {0} #{1}", StyleName(style), seed);
+            RegionChoice region = Biomes.Resolve(Mod.Settings?.Region ?? RegionChoice.BaseMap, seed);
+            entry.displayName = string.Format(CultureInfo.InvariantCulture, "Random {0} #{1}", StyleName(style), seed)
+                                + (region != RegionChoice.BaseMap ? " (" + Biomes.DisplayName(region) + ")" : "");
 
             // The option decides, unless the self-test forced it on for its run.
             RandomMapState.OwnConnections = s_ForcedOwn || (Mod.Settings?.OwnConnections ?? true);
@@ -317,11 +328,13 @@ namespace RandomMap
                 m_Land = Mod.Settings?.Land ?? LandChoice.Random,
                 m_River = Mod.Settings?.River ?? RiverChoice.Random,
                 m_Lakes = Mod.Settings?.Lakes ?? LakeChoice.Random,
+                m_Region = Mod.Settings?.Region ?? RegionChoice.BaseMap,
+                m_Streams = Mod.Settings?.Streams ?? StreamChoice.Normal,
             };
             string mix = style == MapStyle.Custom
                 ? $" (sea {Mod.Settings?.Sea}, land {Mod.Settings?.Land}, river {Mod.Settings?.River}, lakes {Mod.Settings?.Lakes})"
                 : string.Empty;
-            Mod.Log.Info($"New game on a random map: style {style}{mix}, seed {seed}, base map '{t.displayName}', map name '{entry.displayName}'.");
+            Mod.Log.Info($"New game on a random map: style {style}{mix}, region {Mod.Settings?.Region ?? RegionChoice.BaseMap}, seed {seed}, base map '{t.displayName}', map name '{entry.displayName}'.");
         }
     }
 

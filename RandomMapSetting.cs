@@ -66,6 +66,14 @@ namespace RandomMap
         [SettingsUIDisableByCondition(typeof(RandomMapSetting), nameof(IsNotCustom))]
         public LakeChoice Lakes { get; set; } = LakeChoice.Random;
 
+        /// <summary>Region the map is modelled on: climate, trees, and the tendencies of the parts left on Random.</summary>
+        [SettingsUISection(kSection, kGeneratorGroup)]
+        public RegionChoice Region { get; set; } = RegionChoice.BaseMap;
+
+        /// <summary>How many streams join the river; Many for a land of streams and wetland.</summary>
+        [SettingsUISection(kSection, kGeneratorGroup)]
+        public StreamChoice Streams { get; set; } = StreamChoice.Normal;
+
         public bool IsNotCustom() => m_Preset != MapStyle.Custom;
 
         /// <summary>Seed of the last random map made (0 = none yet), for "repeat last map".</summary>
@@ -211,6 +219,8 @@ namespace RandomMap
             Land = LandChoice.Random;
             River = RiverChoice.Random;
             Lakes = LakeChoice.Random;
+            Region = RegionChoice.BaseMap;
+            Streams = StreamChoice.Normal;
             LastMapRecord = string.Empty;
             LastSeed = 0;
             NextSeed = 0;

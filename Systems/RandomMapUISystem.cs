@@ -28,7 +28,41 @@ namespace RandomMap.Systems
             base.OnCreate();
             AddUpdateBinding(new GetterValueBinding<string>("randomMap", "panel", BuildState));
             AddBinding(new TriggerBinding<string, string>("randomMap", "set", OnSet));
+#if DEV_BUILD
+            AddBinding(m_Probe = new ValueBinding<string>("randomMap", "probe", string.Empty));
+            AddBinding(new TriggerBinding<string>("randomMap", "probeReport", OnProbeReport));
+#endif
         }
+
+#if DEV_BUILD
+        // Dev builds: the self-test drives the panel through UI/RandomMap.mjs's probe. A command is "<n>|<verb>[:args]"
+        // (n makes each one a new value); the panel answers with "<n>|<json>" on probeReport.
+        private ValueBinding<string> m_Probe;
+        private int m_ProbeSeq;
+
+        /// <summary>The last answer: its command number and JSON.</summary>
+        public static int LastReportSeq = -1;
+        public static string LastReport;
+
+        /// <summary>Sends a probe command; returns its number, which the answer carries.</summary>
+        public int SendProbe(string command)
+        {
+            m_ProbeSeq++;
+            m_Probe.Update(m_ProbeSeq.ToString(CultureInfo.InvariantCulture) + "|" + command);
+            return m_ProbeSeq;
+        }
+
+        private static void OnProbeReport(string report)
+        {
+            int bar = report.IndexOf('|');
+            if (bar > 0 && int.TryParse(report.Substring(0, bar), NumberStyles.Integer, CultureInfo.InvariantCulture, out int seq))
+            {
+                LastReportSeq = seq;
+                LastReport = report.Substring(bar + 1);
+            }
+            Mod.Log.Info("  ui probe: " + (report.Length > 1500 ? report.Substring(0, 1500) + "..." : report));
+        }
+#endif
 
         /// <summary>What each preset is made of, shown in the panel and copied into the parts when one is picked.</summary>
         private static void PresetParts(MapStyle preset, out SeaChoice sea, out LandChoice land, out RiverChoice river, out LakeChoice lakes)
@@ -117,6 +151,21 @@ namespace RandomMap.Systems
             Options(sb, "lands", Enum.GetNames(typeof(LandChoice)));
             Options(sb, "rivers", Enum.GetNames(typeof(RiverChoice)));
             Options(sb, "lakeOptions", Enum.GetNames(typeof(LakeChoice)));
+            Prop(sb, "region", s.Region.ToString());
+            Prop(sb, "streams", s.Streams.ToString());
+            Options(sb, "streamOptions", new[] { "None", "Few", "Normal", "Many" });
+            sb.Append("\"regions\":[");
+            var regions = (RegionChoice[])Enum.GetValues(typeof(RegionChoice));
+            for (int i = 0; i < regions.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":");
+                Str(sb, regions[i].ToString());
+                sb.Append(",\"name\":");
+                Str(sb, Biomes.DisplayName(regions[i]));
+                sb.Append('}');
+            }
+            sb.Append("],");
             Num(sb, "hills", (int)Math.Round(s.Hilliness * 100f));
             Num(sb, "water", (int)Math.Round(s.WaterAmount * 100f));
             Num(sb, "resources", (int)Math.Round(s.ResourceAmount * 100f));
@@ -281,6 +330,12 @@ namespace RandomMap.Systems
                         break;
                     case "baseMap":
                         s.BaseMap = value;
+                        break;
+                    case "region":
+                        if (Enum.TryParse(value, out RegionChoice region)) s.Region = region;
+                        break;
+                    case "streams":
+                        if (Enum.TryParse(value, out StreamChoice streams)) s.Streams = streams;
                         break;
                     case "own":
                         s.OwnConnections = value == "true";

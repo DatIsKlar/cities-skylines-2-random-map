@@ -34,6 +34,18 @@ let Field;
 let TextInput;
 let OursContext;
 
+/*
+ * Self-test probe (dev builds only: the "randomMap.probe" binding exists there). Rows register their label, shown
+ * value and step function while rendering; the probe reports them and clicks the arrows, by a real DOM click when the
+ * element can be found, else through the same handler.
+ */
+let probeRows = {};
+const probeErrors = [];
+
+function slug(label) {
+    return String(label).replace(/[^A-Za-z]/g, "");
+}
+
 function h(type, props, ...children) {
     return React.createElement(type, props, ...children);
 }
@@ -73,27 +85,41 @@ const styles = {
 };
 
 /** "‹ value ›": arrows step through options; clicking the value steps forward. */
-function Cycler({ options, current, onPick, dim }) {
+function Cycler({ options, current, onPick, dim, probeLabel }) {
     const index = Math.max(0, options.findIndex((o) => o.id === current));
     const step = (d) => onPick(options[(index + d + options.length) % options.length].id);
     const name = options.length ? options[index].name : current;
-    return h("div", { style: styles.cycler },
-        h("div", { style: styles.arrow, onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "‹"),
-        h("div", { style: dim ? { ...styles.value, ...styles.dim } : styles.value, onClick: () => step(1) }, name),
-        h("div", { style: styles.arrow, onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "›"));
+    const id = "rm-" + slug(probeLabel || "");
+    if (probeLabel) {
+        probeRows[probeLabel] = { value: name, step, options: options.length, id };
+    }
+    return h("div", { style: styles.cycler, id: id + "-row" },
+        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "‹"),
+        h("div", { style: dim ? { ...styles.value, ...styles.dim } : styles.value, id: id + "-value", onClick: () => step(1) }, name),
+        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "›"));
 }
 
 /** A percentage in 10 % steps between min and max. */
-function Stepper({ value, min, max, onPick }) {
+function Stepper({ value, min, max, onPick, probeLabel }) {
     const clamp = (v) => Math.max(min, Math.min(max, v));
-    return h("div", { style: styles.cycler },
-        h("div", { style: styles.arrow, onClick: () => onPick(clamp(value - 10)) }, "−"),
-        h("div", { style: styles.value }, value + " %"),
-        h("div", { style: styles.arrow, onClick: () => onPick(clamp(value + 10)) }, "+"));
+    const id = "rm-" + slug(probeLabel || "");
+    if (probeLabel) {
+        probeRows[probeLabel] = { value: value + " %", step: (d) => onPick(clamp(value + 10 * d)), options: 0, id };
+    }
+    return h("div", { style: styles.cycler, id: id + "-row" },
+        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => onPick(clamp(value - 10)) }, "−"),
+        h("div", { style: styles.value, id: id + "-value" }, value + " %"),
+        h("div", { style: styles.arrow, id: id + "-next", onClick: () => onPick(clamp(value + 10)) }, "+"));
 }
 
 function Row(label, control) {
-    return h(Field, { label }, control);
+    const tagged = control && (control.type === Cycler || control.type === Stepper)
+        ? React.cloneElement(control, { probeLabel: label })
+        : control;
+    if (!tagged || tagged === control) {
+        probeRows[label] = probeRows[label] || { value: null, step: null, options: 0, id: null };
+    }
+    return h(Field, { label }, tagged);
 }
 
 /**
@@ -135,6 +161,7 @@ function SeedBox({ seed }) {
 }
 
 function GeneratorPanel() {
+    probeRows = {};
     const json = API.useValue(panel$);
     let s = null;
     try {
@@ -147,7 +174,7 @@ function GeneratorPanel() {
     }
     const custom = s.preset === "Custom";
 
-    return h("div", { style: styles.panel },
+    return h("div", { style: styles.panel, id: "rm-panel" },
         h("div", { style: styles.heading }, "Map generator"),
         Row("Preset", h(Cycler, { options: s.presets, current: s.preset, onPick: (v) => set("preset", v) })),
         h("div", { style: styles.info }, s.presetInfo),
@@ -155,11 +182,13 @@ function GeneratorPanel() {
         Row("Land", h(Cycler, { options: s.lands, current: s.land, dim: !custom, onPick: (v) => set("land", v) })),
         Row("River", h(Cycler, { options: s.rivers, current: s.river, dim: !custom, onPick: (v) => set("river", v) })),
         Row("Lakes", h(Cycler, { options: s.lakeOptions, current: s.lakes, dim: !custom, onPick: (v) => set("lakes", v) })),
+        Row("Streams", h(Cycler, { options: s.streamOptions, current: s.streams, onPick: (v) => set("streams", v) })),
         Row("Hills and mountains", h(Stepper, { value: s.hills, min: 50, max: 200, onPick: (v) => set("hills", v) })),
         Row("Water", h(Stepper, { value: s.water, min: 50, max: 200, onPick: (v) => set("water", v) })),
         Row("Natural resources", h(Stepper, { value: s.resources, min: 50, max: 200, onPick: (v) => set("resources", v) })),
         Row("Forest", h(Stepper, { value: s.forest, min: 0, max: 150, onPick: (v) => set("forest", v) })),
-        Row("Climate (base map)", h(Cycler, { options: s.baseMaps, current: s.baseMap, onPick: (v) => set("baseMap", v) })),
+        Row("Region", h(Cycler, { options: s.regions, current: s.region, onPick: (v) => set("region", v) })),
+        Row(s.region === "BaseMap" ? "Climate (base map)" : "Base map", h(Cycler, { options: s.baseMaps, current: s.baseMap, onPick: (v) => set("baseMap", v) })),
         Row("Seed", h("div", { style: styles.cycler },
             h(SeedBox, { seed: s.seed }),
             h("div", { style: styles.button, onClick: () => set("dice", ""), title: "New random seed" }, "Roll"))),
@@ -192,6 +221,7 @@ function makeBoundary() {
         }
 
         componentDidCatch(error) {
+            probeErrors.push("panel failed: " + error);
             console.log("RandomMap: map generator panel failed: " + error);
         }
 
@@ -237,5 +267,148 @@ export default (registry) => {
         return h(Original, { ...props, content });
     });
 
+    startProbe();
     console.log("RandomMap: map generator panel ready.");
 };
+
+// ---------------------------------------------------------------------------------------------------- self-test probe
+
+function rectOf(el) {
+    if (!el || !el.getBoundingClientRect) {
+        return null;
+    }
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+}
+
+/** Clicks an element the way a player would; returns how ("click", "event") or null if it could not. */
+function domClick(el) {
+    if (!el) {
+        return null;
+    }
+    try {
+        if (typeof el.click === "function") {
+            el.click();
+            return "click";
+        }
+    } catch (e) {
+        probeErrors.push("el.click failed: " + e);
+    }
+    try {
+        for (const type of ["mousedown", "mouseup", "click"]) {
+            el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+        }
+        return "event";
+    } catch (e) {
+        probeErrors.push("dispatchEvent failed: " + e);
+    }
+    return null;
+}
+
+/** Leaf elements whose text is exactly `text` (case ignored). */
+function findByText(text) {
+    const out = [];
+    const want = text.toLowerCase();
+    const all = document.getElementsByTagName("*");
+    for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (el.childElementCount === 0 && el.textContent && el.textContent.trim().toLowerCase() === want) {
+            out.push(el);
+        }
+    }
+    return out;
+}
+
+function runProbe(command) {
+    const bar = command.indexOf("|");
+    if (bar < 0) {
+        return;
+    }
+    const seq = command.substring(0, bar);
+    const parts = command.substring(bar + 1).split(":");
+    const report = { verb: parts[0] };
+    try {
+        switch (parts[0]) {
+            case "select": {
+                // The "Random Map" entry in the map list; the click bubbles up to the entry's own handler.
+                // Since the 2026-12 update a Game Mode screen (Easy / Normal) comes first: pick the last mode offered
+                // (Normal), then the next "select" finds the map list.
+                const hits = findByText("Random Map");
+                report.found = hits.length;
+                if (hits.length) {
+                    report.method = domClick(hits[0]);
+                } else {
+                    const modes = findByText("Select mode");
+                    report.modes = modes.length;
+                    if (modes.length) {
+                        report.modeMethod = domClick(modes[modes.length - 1]);
+                    }
+                }
+                break;
+            }
+            case "dump": {
+                const panel = document.getElementById("rm-panel");
+                report.panel = !!panel;
+                report.panelRect = rectOf(panel);
+                report.screen = { w: window.innerWidth, h: window.innerHeight };
+                report.rows = Object.keys(probeRows).map((label) => {
+                    const r = probeRows[label];
+                    const row = r.id ? document.getElementById(r.id + "-row") : null;
+                    return { label, value: r.value, options: r.options, rect: rectOf(row) };
+                });
+                break;
+            }
+            case "click": {
+                const label = parts[1];
+                const d = Number(parts[2] || "1");
+                const r = probeRows[label];
+                report.label = label;
+                if (!r) {
+                    report.error = "no row";
+                    break;
+                }
+                const el = r.id ? document.getElementById(r.id + (d < 0 ? "-prev" : "-next")) : null;
+                report.method = domClick(el);
+                if (!report.method && r.step) {
+                    r.step(d);
+                    report.method = "handler";
+                }
+                break;
+            }
+            default:
+                report.error = "unknown verb";
+        }
+    } catch (e) {
+        report.error = String(e);
+    }
+    // A modal in front of the screen ("Loading playset content..." since the 2026-12 update): the player cannot
+    // click yet and screenshots show only the dialog.
+    report.busy = findByText("Please wait").length > 0;
+    report.errors = probeErrors.slice();
+    API.trigger("randomMap", "probeReport", seq + "|" + JSON.stringify(report));
+}
+
+function startProbe() {
+    let probe$;
+    try {
+        probe$ = API.bindValue("randomMap", "probe", "");
+    } catch (e) {
+        return;
+    }
+    let last = "";
+    const check = (v) => {
+        if (typeof v === "string" && v !== last && v.indexOf("|") > 0) {
+            last = v;
+            runProbe(v);
+        }
+    };
+    let sub = null;
+    try {
+        sub = probe$.subscribe(check);
+    } catch (e) {
+        sub = null;
+    }
+    // Polling as well, in case the subscription's listener is not called for values set before it existed.
+    setInterval(() => check(sub && sub.value !== undefined ? sub.value : probe$.value), 250);
+    window.addEventListener("error", (e) => probeErrors.push("window error: " + (e && e.message)));
+}
