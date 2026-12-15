@@ -405,13 +405,15 @@ namespace RandomMap.Generation
                         if (d < r)
                         {
                             float f = d / r;
-                            // Parabolic U-valley cross-section: flat wide floor near d=0 curving steeply up to trough shoulders.
+                            // Parabolic U-valley cross-section: flat wide floor near d=0 curving steeply up to trough shoulders,
+                            // smoothly feathered to 0 at d=r so upper trough shoulders never form a hard cliff lip.
                             float wallH = 38f + 32f * hardGrid[i];
                             float uTarget = axisH[i] + wallH * f * f;
                             if (uTarget < h[i])
                             {
+                                float edgeFade = 1f - SmoothStep(0.50f, 1.0f, f);
                                 float rockEase = 1f - 0.25f * hardGrid[i];
-                                cut = Clamp((h[i] - uTarget) * (0.55f + 0.30f * axisW[i]) * rockEase, 0f, 22f);
+                                cut = Clamp((h[i] - uTarget) * (0.55f + 0.30f * axisW[i]) * rockEase, 0f, 22f) * edgeFade;
                             }
                         }
                     }
