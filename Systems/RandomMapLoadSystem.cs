@@ -78,7 +78,7 @@ namespace RandomMap.Systems
             });
             m_TreeQuery = GetEntityQuery(new EntityQueryDesc
             {
-                All = new[] { ComponentType.ReadOnly<Game.Objects.Tree>(), ComponentType.ReadOnly<Transform>() },
+                All = new[] { ComponentType.ReadOnly<Game.Objects.Tree>(), ComponentType.ReadOnly<Transform>(), ComponentType.ReadOnly<PrefabRef>() },
                 None = new[] { ComponentType.ReadOnly<Owner>(), ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Temp>() },
             });
             // Loose static objects other than trees: rocks, cliffs, bushes, decals (Brushable, thinned to the new
@@ -135,31 +135,95 @@ namespace RandomMap.Systems
             }
             catch (Exception e)
             {
-                Mod.Log.Error(e, "Making the random map failed part-way; the city may show parts of the base map.");
+                // Apply reports its own stage failures; this is the last resort for anything outside its Step calls.
+                Mod.Log.Error(e, $"Making the random map failed in stage '{s_ApplyStage}' " +
+                    (s_ApplyMutated
+                        ? "unexpectedly; the city may show parts of the base map."
+                        : "before any change was made; the base map is unchanged."));
             }
         }
+
+        /// <summary>Stage the random-map build is in, for the last-resort error in OnUpdate.</summary>
+        private static string s_ApplyStage = "none";
+        private static bool s_ApplyMutated;
 
         private void Apply(PendingMap pending)
         {
             var sw = Stopwatch.StartNew();
             RandomMapSetting settings = Mod.Settings;
+            // The survey + generate phase reads the base map (upgrading legacy water sources first if needed so
+            // SeaLevel is valid) without touching terrain, trees, or nets: if it fails, we return early. The apply
+            // phase then runs stage by stage (Step below), so a failure names its stage in the log, dependent stages
+            // are skipped, and the others still run.
+            s_ApplyStage = "survey";
+            s_ApplyMutated = false;
+            float2 hso;
+            GenRequest req;
+            float sea;
+            GenResult res = null;
+            double tFert, tOre, tOil, tGround;
+            HashSet<Entity> elevated;
+            bool own;
+            var failedStages = new List<string>();
+            var skippedStages = new List<string>();
+            // needs: the stage this one builds on; why: what it takes from it, for the log.
+            void Step(string name, Action action, string needs = null, string why = null)
+            {
+                if (needs != null && (failedStages.Contains(needs) || skippedStages.Contains(needs)))
+                {
+                    skippedStages.Add(name);
+                    Mod.Log.Warn($"Skipping stage '{name}' because stage '{needs}' did not complete: {why}. " +
+                                 "That part stays as on the base map.");
+                    return;
+                }
+                s_ApplyStage = name;
+                s_ApplyMutated = true;
+                try
+                {
+#if DEV_BUILD
+                    // Dev test hook: Mods/RandomMap/fail-stage.txt naming a stage forces that stage to fail, so the
+                    // self-test can check stage isolation (dependent stages are skipped, the others still run, and the
+                    // log names each).
+                    string failFile = Path.Combine(Application.persistentDataPath, "Mods", "RandomMap", "fail-stage.txt");
+                    if (File.Exists(failFile) && File.ReadAllText(failFile).Trim() == name)
+                    {
+                        throw new InvalidOperationException($"Test hook: forced failure in stage '{name}' (fail-stage.txt).");
+                    }
+                    ForcedFailure(name);
+#endif
+                    action();
+#if DEV_BUILD
+                    s_Safety?.m_Ran.Add(name);
+#endif
+                }
+                catch (Exception e)
+                {
+                    failedStages.Add(name);
+                    Mod.Log.Error(e, $"Making the random map failed in stage '{name}', which stopped part-way: " +
+                                     "what it had already changed stays changed, the rest is still the base map's. " +
+                                     "Stages that need it are skipped, the others still run.");
+                }
+            }
             // A camera position left from an earlier map must not be applied to this one.
             RandomMapCleanupSystem.s_CameraPivot = null;
             RandomMapCleanupSystem.s_Climate = Entity.Null;
             RandomMapCleanupSystem.s_GroundSet = Entity.Null;
+#if DEV_BUILD
             s_ExpectClimate = null;
             s_ExpectGround = null;
+            s_Safety = null;
+#endif
             Mod.Log.Info($"Building random map: style {pending.m_Style}, seed {pending.m_Seed}, base map '{pending.m_TemplateName}'.");
 
             // ---- survey the base map
-            float2 hso = m_TerrainSystem.heightScaleOffset;
+            hso = m_TerrainSystem.heightScaleOffset;
             if (m_WaterSystem.UseLegacyWaterSources)
             {
                 m_WaterSystem.UseLegacyWaterSources = false;
                 Mod.Log.Info($"  base map used legacy water sources; upgraded (sea level now {m_WaterSystem.SeaLevel:F1}).");
             }
 
-            var req = new GenRequest
+            req = new GenRequest
             {
                 m_Seed = pending.m_Seed,
                 m_Style = pending.m_Style,
@@ -173,25 +237,48 @@ namespace RandomMap.Systems
                 m_MaxHeight = hso.y + hso.x,
                 m_Hilliness = settings?.Hilliness ?? 1f,
                 m_WaterAmount = settings?.WaterAmount ?? 1f,
-                // Stage 2 plants its own forests: about as many trees as the base map had, scaled by the slider.
+                // Plant forests with about as many trees as the base map had, scaled by the slider.
                 m_TreeTarget = (int)(Mathf.Clamp(m_TreeQuery.CalculateEntityCount(), 80000, 250000) * (settings?.ForestAmount ?? 1f)),
                 m_BackdropWaterResolution = m_WaterSystem.WaterBackdropTexture != null ? m_WaterSystem.WaterBackdropTexture.width : 0,
             };
-            var elevated = new HashSet<Entity>();
+#if DEV_BUILD
+            {
+                // Dev builds: experimental flags from the options field plus the self-test line's flag.<name>=1 tokens.
+                var known = new List<string>();
+                var unknown = new List<string>();
+                RandomMapState.ParseFlags(settings?.ExperimentalFlags, known, unknown);
+                foreach (string f in RandomMapState.AutoTestFlags)
+                {
+                    if (!known.Contains(f)) { known.Add(f); }
+                }
+                foreach (string f in known)
+                {
+                    if (Flags.LegacyNoOp(f)) { Mod.Log.Info($"  flags: '{f}' is the default behaviour now, ignored (use no-{f} to switch it off)"); }
+                    req.SetFlag(f);
+                }
+                if (unknown.Count > 0)
+                {
+                    Mod.Log.Warn($"  flags: ignoring unknown flag name(s) {string.Join(", ", unknown)} (known: {Flags.KnownList()})");
+                }
+                Mod.Log.Info($"  flags: {(known.Count > 0 ? string.Join(" ", known) : "(none)")}");
+            }
+#else
+            Mod.Log.Info("  flags: (none)");
+#endif
+            elevated = new HashSet<Entity>();
             CollectConstraints(req, elevated, out int roadEdges, out int trackEdges, out int shipEdges, out float lowestGround);
             CollectStartTiles(req);
-            bool own = RandomMapState.OwnConnections;
+            own = RandomMapState.OwnConnections;
             if (own)
             {
-                // Stage 2: the base map's nets are replaced, so the terrain is not fitted to them, and the starting
-                // tiles are chosen on the new terrain.
+                // Replace the base map's nets, so the terrain is not fitted to them and starting tiles are chosen on the new terrain.
                 req.m_Constraints.Clear();
                 req.m_OwnConnections = true;
                 req.m_ChooseStart = true;
                 req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
             }
 
-            float sea = m_WaterSystem.SeaLevel;
+            sea = m_WaterSystem.SeaLevel;
             bool hadSea = sea > hso.y + 1f;
             if (!hadSea)
             {
@@ -203,128 +290,263 @@ namespace RandomMap.Systems
                          $", {roadEdges} road / {trackEdges} track / {shipEdges} ship-lane edges -> {req.m_Constraints.Count} segments, " +
                          $"{req.m_StartAreas.Count} starting tiles");
 
-            ReadResourceTotals(out double tFert, out double tOre, out double tOil, out double tGround);
+            ReadResourceTotals(out tFert, out tOre, out tOil, out tGround);
             float amountSetting = settings?.ResourceAmount ?? 1f;
-            req.m_OreCells = (float)(ResourceTarget(tOre, amountSetting) / 10000.0);
-            req.m_OilCells = (float)(ResourceTarget(tOil, amountSetting) / 10000.0);
-            req.m_FertileCells = (float)(ResourceTarget(tFert, amountSetting) / 10000.0);
-            req.m_GroundWaterCells = (float)(ResourceTarget(tGround, amountSetting) / 10000.0);
+            req.m_OreCells = (float)(ResourceTarget(tOre, amountSetting) / kMaxResourceCell);
+            req.m_OilCells = (float)(ResourceTarget(tOil, amountSetting) / kMaxResourceCell);
+            req.m_FertileCells = (float)(ResourceTarget(tFert, amountSetting) / kMaxResourceCell);
+            req.m_GroundWaterCells = (float)(ResourceTarget(tGround, amountSetting) / kMaxResourceCell);
             Mod.Log.Info($"  base map resources (raw): fertile {tFert:E2}, ore {tOre:E2}, oil {tOil:E2}, groundwater {tGround:E2}");
             DumpRequest(req, pending);
 
             // ---- generate
-            GenResult res = TerrainGenerator.Generate(req);
+            s_ApplyStage = "generate";
+            res = TerrainGenerator.Generate(req);
             foreach (string line in res.m_Log)
             {
                 Mod.Log.Info("  gen: " + line);
             }
             Mod.Log.Info($"  generated in {sw.ElapsedMilliseconds} ms");
+            // Same FNV-1a as Preview/Sweep.cs Hash, over the same arrays straight out of Generate (before any Apply step),
+            // so equal to the offline heights_hash / water_hash for the same request.
+            Mod.Log.Info($"  map hashes: heights {HashFloats(res.m_Heights):x16} water {HashFloats(res.m_WaterSurface):x16}");
 
             // ---- terrain (tree species heights are read first, from the base map's own ground)
 #if DEV_BUILD
             DumpCatalog();
+            // What the base map has before anything changes, so the self-test can count what survived.
+            s_Safety = SnapshotBaseMap(failedStages, skippedStages);
+            s_Safety.m_ReplacesNets = own || RandomMapState.ExperimentRebuildConnections;
 #endif
-            SurveyTreeHeights();
-            ApplyHeightmaps(res, hso);
-            Mod.Log.Info($"  heightmaps applied at {sw.ElapsedMilliseconds} ms");
+            Step("heightmaps", () =>
+            {
+                SurveyTreeHeights();
+                ApplyHeightmaps(res, hso);
+                Mod.Log.Info($"  heightmaps applied at {sw.ElapsedMilliseconds} ms");
+            });
 
-            // ---- water
-            int removed = m_WaterSourceQuery.CalculateEntityCount();
-            EntityManager.DestroyEntity(m_WaterSourceQuery);
-            ResetWater(hso, sea);
-            int added = CreateWaterSources(res);
-            int prefilled = PrefillWater(res);
-            int outside = PrefillBackdrop(res, sea);
-            // Not done: stretching the water system's "new map" mode (m_NewMap 5 -> 720) to pre-fill flowing rivers
-            // left even lakes empty at load. Rivers fill in 40-60 s of play.
-            Mod.Log.Info($"  water: removed {removed} base-map sources, added {added} lake/river sources, sea level {sea:F1}, " +
-                         $"{prefilled} water cells filled at load, {outside} river cells outside the map " +
-                         $"(outside water {(m_WaterSystem.simulateBackdrop ? "simulated" : "static")})");
-
-            // ---- resources
-            WriteResources(res, settings?.ResourceAmount ?? 1f, tFert, tOre, tOil, tGround);
-
-            // ---- climate (a region brings its own), trees, bushes, rocks
-            if (res.m_Biome != null)
+            Step("water", () =>
             {
-                ApplyClimate(res.m_Biome);
-                ApplyGroundSet(res.m_Biome);
-                s_ExpectClimate = res.m_Biome.m_Climate;
-                s_ExpectGround = res.m_Biome.m_Ground;
-            }
-            if (!PlantForests(res))
-            {
-                ThinTrees(res, settings?.ForestAmount ?? 1f, sea);
-            }
-            ThinNatureObjects(res, settings?.ForestAmount ?? 1f, sea);
-            RemoveBaseMapBuildings();
-
-            // ---- ground textures, dependants
-            ClearPaintedTextures();
-            m_TerrainSystem.OnAreaChanged(new Bounds2(new float2(-kHalf - 100f), new float2(kHalf + 100f)));
-            EntityManager.AddComponent<Updated>(m_MapFeatureQuery);
-            if (own)
-            {
-                MoveStartingTiles(res);
-                BuildPlannedConnections(res);
-            }
-#if DEV_BUILD
-            else if (RandomMapState.ExperimentRebuildConnections)
-            {
-                RebuildBaseConnectionsExperiment();
-            }
-#endif
-            else
-            {
-                MarkElevatedNets(elevated);
-            }
-
-#if DEV_BUILD
-            // What the self-test checks in the running city.
-            RecordCheckPoints(req, res, sea);
-            RandomMapState.LastRiverInflow = res.m_RiverInflow;
-            RandomMapState.LastRiverLake = res.m_RiverLakeCheck;
-            RandomMapState.LastCreek = res.m_CreekProbes.Count > 0
-                ? new[] { res.m_CreekProbes[0][0], res.m_CreekProbes[0][1], req.m_SeaLevel + res.m_CreekProbes[0][2] }
-                : null;
-            RandomMapState.LastWaterPlan.Clear();
-            foreach (LakeSource l in res.m_Lakes)
-            {
-                RandomMapState.LastWaterPlan.Add(new[] { 0f, l.m_X, l.m_Z, l.m_Level });
-            }
-            if (res.m_RiverLineX != null)
-            {
-                float along = 0f, next = 0f;
-                for (int i = 0; i < res.m_RiverLineX.Length; i++)
+                // ---- water
+                // Everything of ours that can fail comes first (the new sources as recorded orders, the two prefill
+                // images); only then is the base map's water replaced. An error while preparing leaves the base
+                // map's sources and water as they were, not a dry or sea-only map.
+                var ecb = new EntityCommandBuffer(Allocator.Temp);
+                Texture2D fill = null, outsideFill = null;
+                try
                 {
-                    if (i > 0)
+                    int added = RecordWaterSources(ecb, res);
+                    fill = BuildWaterPrefill(res, out int prefilled);
+                    outsideFill = BuildBackdropPrefill(res, sea, out int outside);
+#if DEV_BUILD
+                    ForcedFailure("water-replace");
+#endif
+                    int removed = ReplaceWaterSources(ecb);
+                    ResetWater(hso, sea);
+                    // After ResetWater: it empties the water texture and setting the sea level rewrites the outside one.
+                    ApplyWaterPrefill(fill);
+                    ApplyBackdropPrefill(outsideFill);
+                    // Not done: stretching the water system's "new map" mode (m_NewMap 5 -> 720) to pre-fill flowing
+                    // rivers left even lakes empty at load. Rivers fill in 40-60 s of play.
+                    Mod.Log.Info($"  water: removed {removed} base-map sources, added {added} lake/river sources, sea level {sea:F1}, " +
+                                 $"{prefilled} water cells filled at load, {outside} river cells outside the map " +
+                                 $"(outside water {(m_WaterSystem.simulateBackdrop ? "simulated" : "static")})");
+                }
+                finally
+                {
+                    ecb.Dispose();
+                    if (fill != null) UnityEngine.Object.Destroy(fill);
+                    if (outsideFill != null) UnityEngine.Object.Destroy(outsideFill);
+                }
+            }, needs: "heightmaps", why: "the water depths and source heights are measured from the new ground");
+
+            Step("resources", () =>
+            {
+                WriteResources(res, settings?.ResourceAmount ?? 1f, tFert, tOre, tOil, tGround);
+            }, needs: "heightmaps", why: "the resources are placed to fit the new terrain");
+
+            Step("climate and trees", () =>
+            {
+                // ---- climate (a region brings its own), rocks/props/buildings, then trees
+                if (res.m_Biome != null)
+                {
+                    ApplyClimate(res.m_Biome);
+                    ApplyGroundSet(res.m_Biome);
+#if DEV_BUILD
+                    s_ExpectClimate = res.m_Biome.m_Climate;
+                    s_ExpectGround = res.m_Biome.m_Ground;
+#endif
+                }
+                // Thin nature objects and remove base buildings before planting trees so a tree failure never leaves
+                // base rocks/buildings stranded in pits on the new heightmap.
+                ThinNatureObjects(res, settings?.ForestAmount ?? 1f, sea);
+                RemoveBaseMapBuildings();
+                if (!PlantForests(res))
+                {
+                    ThinTrees(res, settings?.ForestAmount ?? 1f, sea);
+                }
+            }, needs: "heightmaps", why: "forests and rocks follow the new terrain, and the base map's buildings only have to go when the ground changes");
+
+            Step("textures and connections", () =>
+            {
+                // ---- ground textures, dependants
+                ClearPaintedTextures();
+                m_TerrainSystem.OnAreaChanged(new Bounds2(new float2(-kHalf - 100f), new float2(kHalf + 100f)));
+                EntityManager.AddComponent<Updated>(m_MapFeatureQuery);
+                if (own)
+                {
+                    // Build connections before moving starting tiles/camera so a net failure leaves the base start intact.
+                    BuildPlannedConnections(res);
+                    MoveStartingTiles(res);
+                }
+#if DEV_BUILD
+                else if (RandomMapState.ExperimentRebuildConnections)
+                {
+                    RebuildBaseConnectionsExperiment();
+                }
+#endif
+                else
+                {
+                    MarkElevatedNets(elevated);
+                }
+            }, needs: "heightmaps", why: "the starting tiles and connections are planned on the new terrain");
+
+            Step("checkpoints", () =>
+            {
+#if DEV_BUILD
+                // What the self-test checks in the running city.
+                RecordCheckPoints(req, res, sea);
+                RandomMapState.LastRiverInflow = res.m_RiverInflow;
+                RandomMapState.LastRiverLake = res.m_RiverLakeCheck;
+                RandomMapState.LastCreek = res.m_CreekProbes.Count > 0
+                    ? new[] { res.m_CreekProbes[0][0], res.m_CreekProbes[0][1], req.m_SeaLevel + res.m_CreekProbes[0][2] }
+                    : null;
+                RandomMapState.LastWaterPlan.Clear();
+                foreach (LakeSource l in res.m_Lakes)
+                {
+                    RandomMapState.LastWaterPlan.Add(new[] { 0f, l.m_X, l.m_Z, l.m_Level });
+                }
+                if (res.m_RiverLineX != null)
+                {
+                    float along = 0f, next = 0f;
+                    for (int i = 0; i < res.m_RiverLineX.Length; i++)
                     {
-                        float dx = res.m_RiverLineX[i] - res.m_RiverLineX[i - 1], dz = res.m_RiverLineZ[i] - res.m_RiverLineZ[i - 1];
-                        along += (float)Math.Sqrt(dx * dx + dz * dz);
+                        if (i > 0)
+                        {
+                            float dx = res.m_RiverLineX[i] - res.m_RiverLineX[i - 1], dz = res.m_RiverLineZ[i] - res.m_RiverLineZ[i - 1];
+                            along += (float)Math.Sqrt(dx * dx + dz * dz);
+                        }
+                        if (along >= next && Math.Abs(res.m_RiverLineX[i]) < kHalf && Math.Abs(res.m_RiverLineZ[i]) < kHalf)
+                        {
+                            RandomMapState.LastWaterPlan.Add(new[] { 1f, res.m_RiverLineX[i], res.m_RiverLineZ[i], sea + res.m_RiverLineSurface[i] });
+                            next = along + 500f;
+                        }
                     }
-                    if (along >= next && Math.Abs(res.m_RiverLineX[i]) < kHalf && Math.Abs(res.m_RiverLineZ[i]) < kHalf)
+                }
+                RandomMapState.LastRailCrossing = res.m_RailCrossing;
+                RandomMapState.LastStartCentre = own ? res.m_StartCentre : null;
+#endif
+            });
+            bool heightmapsFailed = failedStages.Contains("heightmaps");
+            if (!heightmapsFailed)
+            {
+                RandomMapCleanupSystem.s_SplatFrames = 0;
+            }
+
+            Step("record", () =>
+            {
+                string record = string.Format(CultureInfo.InvariantCulture, "{0}{4}, seed {1}, base map {2} ({3:yyyy-MM-dd HH:mm})",
+                    res.m_Style == MapStyle.Surprise || res.m_Style == MapStyle.Custom ? $"{RandomMapMenu.StyleName(res.m_Style)} ({res.m_Recipe})" : RandomMapMenu.StyleName(res.m_Style),
+                    pending.m_Seed, pending.m_TemplateName, DateTime.Now, res.m_Biome != null ? $", region {res.m_Biome.m_Name}" : "");
+                if (!heightmapsFailed && settings != null)
+                {
+                    settings.LastMapRecord = record;
+                    settings.LastSeed = pending.m_Seed;
+                    settings.ApplyAndSave();
+                }
+                Mod.Log.Info($"Random map ready in {sw.ElapsedMilliseconds} ms: {record}. Land {res.m_LandFraction:P0}, starting area dry {res.m_StartAreaLandFraction:P0}.");
+            });
+            if (failedStages.Count > 0)
+            {
+                Mod.Log.Error($"Random map built with failed stages: {string.Join(", ", failedStages)}" +
+                              (skippedStages.Count > 0 ? $" (skipped because of that: {string.Join(", ", skippedStages)})" : "") +
+                              "; the city may show parts of the base map in those.");
+            }
+        }
+
+#if DEV_BUILD
+        // ------------------------------------------------------------------ self-test: forced failures
+
+        /// <summary>The base map's entities before the load changed anything, and what the load then did.</summary>
+        internal sealed class SafetyEvidence
+        {
+            public Entity[] m_BaseTrees, m_BaseWaterSources, m_BaseNets;
+            /// <summary>Whether this load swaps the base map's nets (own connections, or the rebuild experiment).</summary>
+            public bool m_ReplacesNets;
+            /// <summary>Whether the place named by the line's fail= word was reached.</summary>
+            public bool m_HookFired;
+            public readonly List<string> m_Ran = new List<string>();
+            public List<string> m_Failed, m_Skipped;
+        }
+
+        /// <summary>Of the last random map loaded; null if its load did not get to the first stage.</summary>
+        internal static SafetyEvidence s_Safety;
+
+        /// <summary>
+        /// Throws when the self-test line says fail=<paramref name="at"/>: a stage's name, or one of the points just
+        /// before something of the base map is replaced (trees-commit, nets-replace, water-replace).
+        /// </summary>
+        private static void ForcedFailure(string at)
+        {
+            if (RandomMapState.AutoTestFail != at)
+            {
+                return;
+            }
+            if (s_Safety != null)
+            {
+                s_Safety.m_HookFired = true;
+            }
+            throw new InvalidOperationException($"Test hook: forced failure at '{at}' (self-test fail={at}); this error is expected.");
+        }
+
+        private SafetyEvidence SnapshotBaseMap(List<string> failed, List<string> skipped)
+        {
+            var evidence = new SafetyEvidence { m_Failed = failed, m_Skipped = skipped };
+            using (NativeArray<Entity> trees = m_TreeQuery.ToEntityArray(Allocator.Temp))
+            {
+                evidence.m_BaseTrees = trees.ToArray();
+            }
+            using (NativeArray<Entity> sources = m_WaterSourceQuery.ToEntityArray(Allocator.Temp))
+            {
+                evidence.m_BaseWaterSources = sources.ToArray();
+            }
+            var nets = new List<Entity>();
+            using (NativeArray<Entity> edges = m_EdgeQuery.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in edges)
+                {
+                    if (IsConnectionEdge(EntityManager, e))
                     {
-                        RandomMapState.LastWaterPlan.Add(new[] { 1f, res.m_RiverLineX[i], res.m_RiverLineZ[i], sea + res.m_RiverLineSurface[i] });
-                        next = along + 500f;
+                        nets.Add(e);
                     }
                 }
             }
-            RandomMapState.LastRailCrossing = res.m_RailCrossing;
-            RandomMapState.LastStartCentre = own ? res.m_StartCentre : null;
-#endif
-            RandomMapCleanupSystem.s_SplatFrames = 0;
-
-            string record = string.Format(CultureInfo.InvariantCulture, "{0}{4}, seed {1}, base map {2} ({3:yyyy-MM-dd HH:mm})",
-                res.m_Style == MapStyle.Surprise || res.m_Style == MapStyle.Custom ? $"{RandomMapMenu.StyleName(res.m_Style)} ({res.m_Recipe})" : RandomMapMenu.StyleName(res.m_Style),
-                pending.m_Seed, pending.m_TemplateName, DateTime.Now, res.m_Biome != null ? $", region {res.m_Biome.m_Name}" : "");
-            if (settings != null)
-            {
-                settings.LastMapRecord = record;
-                settings.LastSeed = pending.m_Seed;
-                settings.ApplyAndSave();
-            }
-            Mod.Log.Info($"Random map ready in {sw.ElapsedMilliseconds} ms: {record}. Land {res.m_LandFraction:P0}, starting area dry {res.m_StartAreaLandFraction:P0}.");
+            evidence.m_BaseNets = nets.ToArray();
+            return evidence;
         }
+
+        /// <summary>A road, track, ship lane or power line of its own: what FindBaseConnections removes.</summary>
+        internal static bool IsConnectionEdge(EntityManager em, Entity edge)
+        {
+            if (em.HasComponent<Owner>(edge))
+            {
+                return false;
+            }
+            Entity prefab = em.GetComponentData<PrefabRef>(edge).m_Prefab;
+            return em.HasComponent<RoadData>(prefab) || em.HasComponent<TrackData>(prefab) ||
+                   em.HasComponent<WaterwayData>(prefab) || em.HasComponent<PowerLineData>(prefab);
+        }
+#endif
 
         // ------------------------------------------------------------------ survey
 
@@ -483,8 +705,14 @@ namespace RandomMap.Systems
                 m_TerrainSystem.ReplaceWorldHeightmap(world);
             }
             Texture2D playable = MakeHeightTexture(res.m_Heights, res.m_Resolution, hso, "RandomMapHeights", keepReadable: true);
-            m_TerrainSystem.ReplaceHeightmap(playable);
-            UnityEngine.Object.Destroy(playable);
+            try
+            {
+                m_TerrainSystem.ReplaceHeightmap(playable);
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(playable);
+            }
         }
 
         private static Texture2D MakeHeightTexture(float[] heights, int res, float2 hso, string name, bool keepReadable)
@@ -517,72 +745,17 @@ namespace RandomMap.Systems
             return tex;
         }
 
-        private static readonly AccessTools.FieldRef<WaterSystem, WaterSimulation> s_WaterSim =
-            AccessTools.FieldRefAccess<WaterSystem, WaterSimulation>("m_waterSim");
-
-        /// <summary>
-        /// Empties the base map's water (it is stored as depth, so its lakes would pour over the new
-        /// ground), then sets the sea level, which makes the water system re-evaluate where the sea
-        /// reaches on the new terrain and refill it on its next step (the same path as moving the
-        /// sea level slider in the editor; ResetToSealevel would use the base map's sea extent).
-        /// </summary>
-        private void ResetWater(float2 hso, float sea)
-        {
-            WaterSimulation sim = s_WaterSim(m_WaterSystem);
-            sim.ResetToLevel(hso.y - 10f, m_WaterSystem.WaterTexture, false, false);
-            m_WaterSystem.SeaLevel = sea;
-            m_WaterSystem.UseActiveCellsCulling = false;
-        }
-
-        private int CreateWaterSources(GenResult res)
-        {
-            // Through a command buffer: EntityManager.CreateEntity's Span overload trips CS7069 in a mod assembly.
-            EntityArchetype archetype = EntityManager.CreateArchetype(
-                ComponentType.ReadWrite<WaterSourceData>(), ComponentType.ReadWrite<Transform>(),
-                ComponentType.ReadWrite<Created>(), ComponentType.ReadWrite<Updated>());
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            int count = 0;
-            foreach (LakeSource lake in res.m_Lakes)
-            {
-                float ground = SampleHeights(res, lake.m_X, lake.m_Z);
-                if (lake.m_Level - ground < 0.5f)
-                {
-                    // Too shallow here: the source's water would stand above the lake's level.
-                    continue;
-                }
-                Entity e = ecb.CreateEntity(archetype);
-                ecb.SetComponent(e, new WaterSourceData
-                {
-                    m_ConstantDepth = 0,
-                    m_Radius = lake.m_Radius,
-                    m_Height = lake.m_Level - ground,
-                    m_Multiplier = 1f,
-                    m_Polluted = 0f,
-                    m_Id = m_WaterSystem.GetNextSourceId(),
-                    m_Modifier = 1f,
-                });
-                ecb.SetComponent(e, new Transform(new float3(lake.m_X, ground, lake.m_Z), quaternion.identity));
-                count++;
-                if (Mod.Settings?.VerboseLogging == true)
-                {
-                    Mod.Log.Info($"    source at ({lake.m_X:F0},{lake.m_Z:F0}) ground {ground:F1} level {lake.m_Level:F1} radius {lake.m_Radius:F0}");
-                }
-            }
-            ecb.Playback(EntityManager);
-            ecb.Dispose();
-            return count;
-        }
-
         private void WriteResources(GenResult res, float amount, double tFert, double tOre, double tOil, double tGround)
         {
-            ushort[] fert = Calibrate(res.m_Fertility, ResourceTarget(tFert, amount) * res.m_FertilityScale);
-            ushort[] ore = Calibrate(res.m_Ore, ResourceTarget(tOre, amount));
-            ushort[] oil = Calibrate(res.m_Oil, ResourceTarget(tOil, amount));
-            ushort[] ground = Calibrate(res.m_GroundWater, ResourceTarget(tGround, amount) * res.m_GroundWaterScale);
+            ushort[] fert = Calibrate(res.m_Fertility, ResourceTarget(tFert, amount) * res.m_FertilityScale, "fertile");
+            ushort[] ore = Calibrate(res.m_Ore, ResourceTarget(tOre, amount), "ore");
+            ushort[] oil = Calibrate(res.m_Oil, ResourceTarget(tOil, amount), "oil");
+            ushort[] ground = Calibrate(res.m_GroundWater, ResourceTarget(tGround, amount) * res.m_GroundWaterScale, "groundwater");
 
             NativeArray<NaturalResourceCell> map = m_NaturalResourceSystem.GetMap(readOnly: false, out JobHandle deps);
             deps.Complete();
-            if (map.Length == fert.Length)
+            bool wroteNat = map.Length == fert.Length;
+            if (wroteNat)
             {
                 for (int i = 0; i < map.Length; i++)
                 {
@@ -597,25 +770,35 @@ namespace RandomMap.Systems
             }
             else
             {
-                Mod.Log.Warn($"  natural resource map is {map.Length} cells, expected {fert.Length}; left unchanged.");
+                Mod.Log.Error($"  natural resource map is {map.Length} cells, expected {fert.Length}; " +
+                              "the generated resources were NOT written — this map has the base map's resources.");
             }
 
             NativeArray<GroundWater> gw = m_GroundWaterSystem.GetMap(readOnly: false, out JobHandle deps2);
             deps2.Complete();
-            if (gw.Length == ground.Length)
+            bool wroteGw = gw.Length == ground.Length;
+            if (wroteGw)
             {
                 for (int i = 0; i < gw.Length; i++)
                 {
-                    short v = (short)Math.Min(ground[i], (ushort)10000);
+                    short v = (short)Math.Min(ground[i], (ushort)kMaxResourceCell);
                     gw[i] = new GroundWater { m_Amount = v, m_Max = v, m_Polluted = 0 };
                 }
             }
             else
             {
-                Mod.Log.Warn($"  groundwater map is {gw.Length} cells, expected {ground.Length}; left unchanged.");
+                Mod.Log.Error($"  groundwater map is {gw.Length} cells, expected {ground.Length}; " +
+                              "the generated groundwater was NOT written — this map has the base map's.");
             }
-            Mod.Log.Info($"  resources written (x{amount:F1}): fertile {Sum(fert):E2}, ore {Sum(ore):E2}, oil {Sum(oil):E2}, groundwater {Sum(ground):E2}");
+            if (wroteNat || wroteGw)
+            {
+                Mod.Log.Info($"  resources written (x{amount:F1}): " +
+                    (wroteNat ? $"fertile {Sum(fert):E2}, ore {Sum(ore):E2}, oil {Sum(oil):E2}" : "natural resources skipped") + ", " +
+                    (wroteGw ? $"groundwater {Sum(ground):E2}" : "groundwater skipped"));
+            }
         }
+
+        private const double kMaxResourceCell = 10000.0;
 
         /// <summary>
         /// Total cell value a resource gets: the base map's total x the slider. A base map with (almost) none of a
@@ -623,12 +806,12 @@ namespace RandomMap.Systems
         /// </summary>
         private static double ResourceTarget(double baseTotal, float amount)
         {
-            const double kTypical = 0.12 * 256 * 256 * 10000;
+            const double kTypical = 0.12 * 256 * 256 * kMaxResourceCell;
             return Math.Max(baseTotal, kTypical * 0.5) * amount;
         }
 
         /// <summary>Scales a 0..1 field to cell values (max 10000) whose sum hits the target.</summary>
-        private static ushort[] Calibrate(float[] field, double target)
+        private static ushort[] Calibrate(float[] field, double target, string what)
         {
             double lo = 0, hi = 1e7;
             for (int iter = 0; iter < 40; iter++)
@@ -637,14 +820,21 @@ namespace RandomMap.Systems
                 double total = 0;
                 foreach (float v in field)
                 {
-                    total += Math.Min(10000.0, v * k);
+                    total += Math.Min(kMaxResourceCell, v * k);
                 }
                 if (total < target) lo = k; else hi = k;
             }
             var result = new ushort[field.Length];
+            double sum = 0;
             for (int i = 0; i < field.Length; i++)
             {
-                result[i] = (ushort)Math.Min(10000.0, field[i] * lo);
+                result[i] = (ushort)Math.Min(kMaxResourceCell, field[i] * lo);
+                sum += result[i];
+            }
+            if (sum < target * 0.95)
+            {
+                // Cells saturate at 10000: the field cannot reach the requested total at any scale.
+                Mod.Log.Warn($"  {what} calibration saturated at {sum:E2} of target {target:E2}");
             }
             return result;
         }
@@ -654,352 +844,6 @@ namespace RandomMap.Systems
             double s = 0;
             foreach (ushort v in values) s += v;
             return s;
-        }
-
-#if DEV_BUILD
-        private static bool s_CatalogDumped;
-
-        /// <summary>Dev: logs every plant prefab (tree or not, size, count on this map) and every climate, once a session.</summary>
-        private void DumpCatalog()
-        {
-            if (s_CatalogDumped)
-            {
-                return;
-            }
-            s_CatalogDumped = true;
-            var onMap = new Dictionary<Entity, int>();
-            using (NativeArray<PrefabRef> prefabs = m_TreeQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
-            {
-                foreach (PrefabRef p in prefabs)
-                {
-                    onMap.TryGetValue(p.m_Prefab, out int n);
-                    onMap[p.m_Prefab] = n + 1;
-                }
-            }
-            var sb = new StringBuilder("  catalog: plants (name, tree, wood, size, on this map)\n");
-            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<PlantData>(), ComponentType.ReadOnly<PrefabData>()))
-            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
-            {
-                foreach (Entity e in all)
-                {
-                    bool tree = EntityManager.HasComponent<TreeData>(e);
-                    float wood = tree ? EntityManager.GetComponentData<TreeData>(e).m_WoodAmount : 0f;
-                    float3 size = EntityManager.HasComponent<ObjectGeometryData>(e) ? EntityManager.GetComponentData<ObjectGeometryData>(e).m_Size : default;
-                    onMap.TryGetValue(e, out int n);
-                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    plant\t{0}\t{1}\t{2:F0}\t{3:F1}x{4:F1}x{5:F1}\t{6}\n",
-                        m_PrefabSystem.GetPrefabName(e), tree ? "tree" : "-", wood, size.x, size.y, size.z, n));
-                }
-            }
-            var climateSystem = World.GetOrCreateSystemManaged<ClimateSystem>();
-            sb.Append("  catalog: climates (current: ")
-              .Append(climateSystem.currentClimate != Entity.Null ? m_PrefabSystem.GetPrefabName(climateSystem.currentClimate) : "none").Append(")\n");
-            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<Game.Prefabs.Climate.ClimateData>(), ComponentType.ReadOnly<PrefabData>()))
-            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
-            {
-                foreach (Entity e in all)
-                {
-                    var c = m_PrefabSystem.GetPrefab<Game.Prefabs.Climate.ClimatePrefab>(e);
-                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    climate\t{0}\tlat {1:F1}\tfreeze {2:F1}\ttemp", c.name, c.m_Latitude, c.m_FreezingTemperature));
-                    for (int m = 0; m < 12; m++)
-                    {
-                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0:F0}", c.m_Temperature != null ? c.m_Temperature.Evaluate(m / 12f) : float.NaN));
-                    }
-                    sb.Append("\tprecip");
-                    for (int m = 0; m < 12; m++)
-                    {
-                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0:F2}", c.m_Precipitation != null ? c.m_Precipitation.Evaluate(m / 12f) : float.NaN));
-                    }
-                    sb.Append("\tseasons");
-                    foreach (var s in c.m_Seasons)
-                    {
-                        sb.Append(string.Format(CultureInfo.InvariantCulture, " {0}@{1:F2}({2:F0}/{3:F0})", s.m_Prefab != null ? s.m_Prefab.name : "?", s.m_StartTime, s.m_TempNightDay.x, s.m_TempNightDay.y));
-                    }
-                    sb.Append('\n');
-                }
-            }
-            // Terrain texture sets (grass/dirt/rock and four extra layers) a map can use.
-            Entity curSet = m_TerrainMaterialSystem.currentTerrainRenderSettings;
-            sb.Append("  catalog: terrain texture sets (current: ")
-              .Append(curSet != Entity.Null ? m_PrefabSystem.GetPrefabName(curSet) : "none").Append(")\n");
-            var allPrefabs = Traverse.Create(m_PrefabSystem).Field("m_Prefabs").GetValue<List<PrefabBase>>();
-            foreach (PrefabBase pb in allPrefabs ?? new List<PrefabBase>())
-            {
-                if (pb is Game.Prefabs.Terrain.TerrainRenderSettingsPrefab t)
-                {
-                    sb.Append(string.Format(CultureInfo.InvariantCulture, "    terrainset\t{0}\tclimate {1}\tlegacy {2}\tgrass {3}\tdirt {4}\trock {5}\textra {6} | {7} | {8} | {9}\tsplat x{10:F2}^{11:F2}\n",
-                        t.name, t.m_SpawnableCategories.m_Climate, t.m_UseLegacyTextureFormat, t.m_GrassDiffuse, t.m_DirtDiffuse, t.m_RockDiffuse,
-                        t.m_Extra1Diffuse, t.m_Extra2Diffuse, t.m_Extra3Diffuse, t.m_Extra4Diffuse, t.m_SplatMultiplier, t.m_SplatPower));
-                }
-            }
-            Mod.Log.Info(sb.ToString());
-        }
-#endif
-
-        /// <summary>Per species: base-map tree count and where it grows, as a height rank among all base trees (0 low
-        /// .. 1 high).</summary>
-        private readonly Dictionary<Entity, (int count, float rank, float spread)> m_SpeciesHeights = new Dictionary<Entity, (int, float, float)>();
-
-        private void SurveyTreeHeights()
-        {
-            m_SpeciesHeights.Clear();
-            using (NativeArray<PrefabRef> prefabs = m_TreeQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
-            using (NativeArray<Transform> transforms = m_TreeQuery.ToComponentDataArray<Transform>(Allocator.Temp))
-            {
-                int n = prefabs.Length;
-                if (n == 0)
-                {
-                    return;
-                }
-                var order = new int[n];
-                var ys = new float[n];
-                for (int i = 0; i < n; i++)
-                {
-                    order[i] = i;
-                    ys[i] = transforms[i].m_Position.y;
-                }
-                Array.Sort(ys, order);
-                var sum = new Dictionary<Entity, (int c, double s, double s2)>();
-                for (int r = 0; r < n; r++)
-                {
-                    Entity p = prefabs[order[r]].m_Prefab;
-                    double q = (r + 0.5) / n;
-                    sum.TryGetValue(p, out var t);
-                    sum[p] = (t.c + 1, t.s + q, t.s2 + q * q);
-                }
-                foreach (var kv in sum)
-                {
-                    double mean = kv.Value.s / kv.Value.c;
-                    double var = Math.Max(0.0, kv.Value.s2 / kv.Value.c - mean * mean);
-                    m_SpeciesHeights[kv.Key] = (kv.Value.c, (float)mean, (float)Math.Sqrt(var));
-                }
-            }
-        }
-
-        /// <summary>
-        /// Stage 2: removes the base map's trees and plants the generator's forest points. Species come from the base
-        /// map's own mix (so they suit its climate), laid out along the generator's clustered species value so a wood is
-        /// mostly one kind, with a fifth picked at random. Built with permanent build orders (no cost). Returns false,
-        /// leaving the trees alone, if no tree species can be found.
-        /// </summary>
-        private bool PlantForests(GenResult res)
-        {
-            if (res.m_Biome != null && res.m_TreeKind.Count == res.m_TreeX.Count)
-            {
-                return PlantBiomeForests(res);
-            }
-            var mix = new Dictionary<Entity, int>();
-            using (NativeArray<PrefabRef> prefabs = m_TreeQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
-            {
-                foreach (PrefabRef p in prefabs)
-                {
-                    mix.TryGetValue(p.m_Prefab, out int n);
-                    mix[p.m_Prefab] = n + 1;
-                }
-            }
-            if (mix.Count == 0)
-            {
-                using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<TreeData>(), ComponentType.ReadOnly<PrefabData>()))
-                using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
-                {
-                    foreach (Entity e in all)
-                    {
-                        mix[e] = 1;
-                    }
-                }
-            }
-            if (mix.Count == 0)
-            {
-                Mod.Log.Warn("  no tree species found; thinning the base map's trees instead of planting.");
-                return false;
-            }
-            var species = new List<Entity>(mix.Keys);
-            species.Sort((a, b) => mix[b].CompareTo(mix[a]));
-            var cumulative = new float[species.Count];
-            float total = 0f;
-            for (int i = 0; i < species.Count; i++)
-            {
-                total += mix[species[i]];
-                cumulative[i] = total;
-            }
-
-            int removed = m_TreeQuery.CalculateEntityCount();
-            using (NativeArray<Entity> old = m_TreeQuery.ToEntityArray(Allocator.Temp))
-            {
-                EntityManager.AddComponent<Deleted>(old);
-            }
-
-            // Each new tree's height rank among the new trees, so species keep the base map's low-to-high order (palms
-            // by the shore, pines up high) whatever the absolute heights.
-            int count = res.m_TreeX.Count;
-            var heights = new float[count];
-            var byHeight = new int[count];
-            for (int i = 0; i < count; i++)
-            {
-                heights[i] = SampleHeights(res, res.m_TreeX[i], res.m_TreeZ[i]);
-                byHeight[i] = i;
-            }
-            var sortedHeights = (float[])heights.Clone();
-            Array.Sort(sortedHeights, byHeight);
-            var rankOf = new float[count];
-            for (int r = 0; r < count; r++)
-            {
-                rankOf[byHeight[r]] = (r + 0.5f) / count;
-            }
-            var weights = new float[species.Count];
-
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            var rng = new Rng(res.m_TreeX.Count ^ 0x11E5);
-            for (int i = 0; i < count; i++)
-            {
-                float pick = rng.NextFloat() < 0.2f ? rng.NextFloat() : res.m_TreeSpecies[i];
-                int k;
-                if (m_SpeciesHeights.Count > 0)
-                {
-                    float wsum = 0f;
-                    for (int j = 0; j < species.Count; j++)
-                    {
-                        float w = 0f;
-                        if (m_SpeciesHeights.TryGetValue(species[j], out var h))
-                        {
-                            float d = (rankOf[i] - h.rank) / Math.Max(h.spread, 0.12f);
-                            w = h.count * (float)Math.Exp(-0.5 * d * d);
-                        }
-                        wsum += w;
-                        weights[j] = wsum;
-                    }
-                    k = Array.BinarySearch(weights, pick * wsum);
-                    k = k < 0 ? Math.Min(~k, species.Count - 1) : k;
-                }
-                else
-                {
-                    k = Array.BinarySearch(cumulative, pick * total);
-                    k = k < 0 ? Math.Min(~k, species.Count - 1) : k;
-                }
-                float x = res.m_TreeX[i], z = res.m_TreeZ[i];
-                var pos = new float3(x, heights[i], z);
-                Entity e = ecb.CreateEntity();
-                ecb.AddComponent(e, new Game.Tools.CreationDefinition
-                {
-                    m_Prefab = species[k],
-                    m_RandomSeed = (int)rng.NextULong(),
-                    m_Flags = Game.Tools.CreationFlags.Permanent,
-                });
-                ecb.AddComponent(e, new Game.Tools.ObjectDefinition
-                {
-                    m_Position = pos,
-                    m_Rotation = quaternion.RotateY(res.m_TreeRotation[i]),
-                    m_ParentMesh = -1,
-                    m_Probability = 100,
-                    m_PrefabSubIndex = -1,
-                    m_Scale = 1f,
-                    m_Intensity = 1f,
-                    m_Age = res.m_TreeAge[i],
-                });
-                ecb.AddComponent(e, default(Updated));
-            }
-            ecb.Playback(EntityManager);
-            ecb.Dispose();
-            RandomMapCleanupSystem.s_FramesToWait = Math.Max(RandomMapCleanupSystem.s_FramesToWait, 5);
-            var names = new List<string>();
-            for (int i = 0; i < species.Count && i < 6; i++)
-            {
-                string where = m_SpeciesHeights.TryGetValue(species[i], out var h) ? $" at height rank {h.rank:F2}" : "";
-                names.Add($"{m_PrefabSystem.GetPrefabName(species[i])} {mix[species[i]] * 100f / total:F0}%{where}");
-            }
-            Mod.Log.Info($"  forests: removed {removed} base-map trees, planting {res.m_TreeX.Count} ({species.Count} species: {string.Join(", ", names)}{(species.Count > 6 ? ", ..." : "")})");
-            return true;
-        }
-
-        /// <summary>Tree and bush prefabs by name (wild plants with TreeData).</summary>
-        private Dictionary<string, Entity> TreePrefabsByName()
-        {
-            var byName = new Dictionary<string, Entity>();
-            using (EntityQuery q = EntityManager.CreateEntityQuery(ComponentType.ReadOnly<TreeData>(), ComponentType.ReadOnly<PrefabData>()))
-            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
-            {
-                foreach (Entity e in all)
-                {
-                    byName[m_PrefabSystem.GetPrefabName(e)] = e;
-                }
-            }
-            return byName;
-        }
-
-        /// <summary>
-        /// A region's forest: the base map's trees go, and the generator's points are planted with the species it
-        /// chose from the region's palette. A species the game lacks (a removed pack) is replaced by the palette's first
-        /// one that exists. Returns false, leaving the trees alone, if none exists.
-        /// </summary>
-        private bool PlantBiomeForests(GenResult res)
-        {
-            Species[] pal = res.m_Biome.m_Palette;
-            Dictionary<string, Entity> byName = TreePrefabsByName();
-            var prefabs = new Entity[pal.Length];
-            Entity fallback = Entity.Null;
-            var missing = new List<string>();
-            for (int j = 0; j < pal.Length; j++)
-            {
-                if (byName.TryGetValue(pal[j].m_Prefab, out Entity e))
-                {
-                    prefabs[j] = e;
-                    if (fallback == Entity.Null) fallback = e;
-                }
-                else
-                {
-                    missing.Add(pal[j].m_Prefab);
-                }
-            }
-            if (fallback == Entity.Null)
-            {
-                Mod.Log.Warn($"  none of the {res.m_Biome.m_Name} trees exist in this game; thinning the base map's trees instead.");
-                return false;
-            }
-            for (int j = 0; j < pal.Length; j++)
-            {
-                if (prefabs[j] == Entity.Null) prefabs[j] = fallback;
-            }
-
-            int removed = m_TreeQuery.CalculateEntityCount();
-            using (NativeArray<Entity> old = m_TreeQuery.ToEntityArray(Allocator.Temp))
-            {
-                EntityManager.AddComponent<Deleted>(old);
-            }
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            var rng = new Rng(res.m_TreeX.Count ^ 0x11E5);
-            for (int i = 0; i < res.m_TreeX.Count; i++)
-            {
-                float x = res.m_TreeX[i], z = res.m_TreeZ[i];
-                CreateTree(ecb, prefabs[res.m_TreeKind[i]], new float3(x, SampleHeights(res, x, z), z), res.m_TreeRotation[i], res.m_TreeAge[i], ref rng);
-            }
-            ecb.Playback(EntityManager);
-            ecb.Dispose();
-            RandomMapCleanupSystem.s_FramesToWait = Math.Max(RandomMapCleanupSystem.s_FramesToWait, 5);
-            Mod.Log.Info($"  forests ({res.m_Biome.m_Name}): removed {removed} base-map trees, planting {res.m_TreeX.Count} of {pal.Length} species" +
-                         (missing.Count > 0 ? $"; missing in this game, replaced: {string.Join(", ", missing)}" : ""));
-            return true;
-        }
-
-        private static void CreateTree(EntityCommandBuffer ecb, Entity prefab, float3 pos, float rotation, float age, ref Rng rng)
-        {
-            Entity e = ecb.CreateEntity();
-            ecb.AddComponent(e, new Game.Tools.CreationDefinition
-            {
-                m_Prefab = prefab,
-                m_RandomSeed = (int)rng.NextULong(),
-                m_Flags = Game.Tools.CreationFlags.Permanent,
-            });
-            ecb.AddComponent(e, new Game.Tools.ObjectDefinition
-            {
-                m_Position = pos,
-                m_Rotation = quaternion.RotateY(rotation),
-                m_ParentMesh = -1,
-                m_Probability = 100,
-                m_PrefabSubIndex = -1,
-                m_Scale = 1f,
-                m_Intensity = 1f,
-                m_Age = age,
-            });
-            ecb.AddComponent(e, default(Updated));
         }
 
         /// <summary>
@@ -1047,152 +891,16 @@ namespace RandomMap.Systems
             Mod.Log.Warn($"  terrain texture set {biome.m_Ground} not found; the base map's ground stays.");
         }
 
+#if DEV_BUILD
         /// <summary>What the last region asked for, for the self-test; null without a region.</summary>
         internal static string s_ExpectClimate, s_ExpectGround;
+#endif
 
         /// <summary>Switches the set and lets the game refresh which climate-bound decorations may spawn.</summary>
         internal static void SetGroundSet(TerrainMaterialSystem tms, Entity set)
         {
             tms.currentTerrainRenderSettings = set;
             Traverse.Create(tms).Field("m_SpawnableFilterDirty").SetValue(true);
-        }
-
-        /// <summary>
-        /// Keeps the base map's trees only where the new map has forest, never under water. No trees are created, so a
-        /// base map with few trees gives a sparse map.
-        /// </summary>
-        private void ThinTrees(GenResult res, float amount, float sea)
-        {
-            using (NativeArray<Entity> trees = m_TreeQuery.ToEntityArray(Allocator.Temp))
-            using (NativeArray<Transform> transforms = m_TreeQuery.ToComponentDataArray<Transform>(Allocator.Temp))
-            {
-                var remove = new NativeList<Entity>(trees.Length, Allocator.Temp);
-                int n = res.m_HydroResolution;
-                float cell = 2f * kHalf / n;
-                int wet = 0;
-                for (int i = 0; i < trees.Length; i++)
-                {
-                    float3 p = transforms[i].m_Position;
-                    int cx = Mathf.Clamp((int)((p.x + kHalf) / cell), 0, n - 1);
-                    int cz = Mathf.Clamp((int)((p.z + kHalf) / cell), 0, n - 1);
-                    int c = cz * n + cx;
-                    float ground = SampleHeights(res, p.x, p.z);
-                    if (res.m_WaterSurface[c] > ground - 0.5f || ground < sea + 0.3f)
-                    {
-                        remove.Add(trees[i]);
-                        wet++;
-                        continue;
-                    }
-                    float keep = res.m_Forest[c] * amount;
-                    if (Hash01(p.x, p.z) >= keep)
-                    {
-                        remove.Add(trees[i]);
-                    }
-                }
-                EntityManager.AddComponent<Deleted>(remove.AsArray());
-                Mod.Log.Info($"  trees: {trees.Length} on the base map, {trees.Length - remove.Length} kept, {wet} removed for water, {remove.Length - wet} thinned");
-                remove.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// The base map's other loose objects. Brushable prefabs (rocks, cliffs, bushes, decals) are thinned: plants
-        /// follow the forest like trees; rocks stay only on steep dry ground (elsewhere they trace the old coastlines
-        /// and hills). Other placed props are removed; markers and objects attached to a net are left alone.
-        /// </summary>
-        private void ThinNatureObjects(GenResult res, float forestAmount, float sea)
-        {
-            const float kRockSlope = 0.35f;
-            const float kRockKeep = 0.7f;
-            using (NativeArray<Entity> objects = m_NatureQuery.ToEntityArray(Allocator.Temp))
-            using (NativeArray<Transform> transforms = m_NatureQuery.ToComponentDataArray<Transform>(Allocator.Temp))
-            using (NativeArray<PrefabRef> prefabs = m_NatureQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
-            {
-                var remove = new NativeList<Entity>(objects.Length, Allocator.Temp);
-                var removedNames = new Dictionary<Entity, int>();
-                var keptNames = new Dictionary<Entity, int>();
-                int n = res.m_HydroResolution;
-                float cell = 2f * kHalf / n;
-                var removedProps = new Dictionary<Entity, int>();
-                int skipped = 0, plants = 0, plantsKept = 0, rocks = 0, rocksKept = 0, props = 0;
-                for (int i = 0; i < objects.Length; i++)
-                {
-                    Entity prefab = prefabs[i].m_Prefab;
-                    if (!EntityManager.HasComponent<ObjectGeometryData>(prefab))
-                    {
-                        skipped++;
-                        continue;
-                    }
-                    Game.Objects.GeometryFlags flags = EntityManager.GetComponentData<ObjectGeometryData>(prefab).m_Flags;
-                    if ((flags & Game.Objects.GeometryFlags.Marker) != 0 || EntityManager.HasComponent<Game.Objects.Attached>(objects[i]))
-                    {
-                        // Markers, and objects on a net (a roundabout on a highway node): they go or stay with their
-                        // net.
-                        skipped++;
-                        continue;
-                    }
-                    if ((flags & Game.Objects.GeometryFlags.Brushable) == 0)
-                    {
-                        // Placed props sit on a flattened lot at the base map's height, so on new terrain they stand in
-                        // a pit or on a plinth.
-                        props++;
-                        removedProps.TryGetValue(prefab, out int pc);
-                        removedProps[prefab] = pc + 1;
-                        remove.Add(objects[i]);
-                        continue;
-                    }
-
-                    float3 p = transforms[i].m_Position;
-                    int cx = Mathf.Clamp((int)((p.x + kHalf) / cell), 0, n - 1);
-                    int cz = Mathf.Clamp((int)((p.z + kHalf) / cell), 0, n - 1);
-                    int c = cz * n + cx;
-                    float ground = SampleHeights(res, p.x, p.z);
-                    bool wet = res.m_WaterSurface[c] > ground - 0.5f || ground < sea + 0.3f;
-                    bool keep;
-                    if (EntityManager.HasComponent<Game.Objects.Plant>(objects[i]))
-                    {
-                        plants++;
-                        keep = !wet && Hash01(p.x, p.z) < res.m_Forest[c] * forestAmount;
-                        if (keep) plantsKept++;
-                    }
-                    else
-                    {
-                        rocks++;
-                        keep = !wet && Slope(res, p.x, p.z) >= kRockSlope && Hash01(p.z, p.x) < kRockKeep;
-                        if (keep) rocksKept++;
-                    }
-                    Dictionary<Entity, int> tally = keep ? keptNames : removedNames;
-                    tally.TryGetValue(prefab, out int count);
-                    tally[prefab] = count + 1;
-                    if (!keep)
-                    {
-                        remove.Add(objects[i]);
-                    }
-                }
-                EntityManager.AddComponent<Deleted>(remove.AsArray());
-                Mod.Log.Info($"  nature objects: {plants} plants ({plantsKept} kept), {rocks} rocks/decals/other ({rocksKept} kept, only on slopes >= {kRockSlope:F2}), " +
-                             $"{props} placed props removed, {skipped} markers and net objects left alone");
-                Mod.Log.Info("    removed: " + TopNames(removedNames));
-                Mod.Log.Info("    kept: " + TopNames(keptNames));
-                if (props > 0)
-                {
-                    Mod.Log.Info("    props removed: " + TopNames(removedProps));
-                }
-                remove.Dispose();
-            }
-        }
-
-        private string TopNames(Dictionary<Entity, int> tally)
-        {
-            var list = new List<KeyValuePair<Entity, int>>(tally);
-            list.Sort((a, b) => b.Value.CompareTo(a.Value));
-            var sb = new StringBuilder();
-            for (int i = 0; i < list.Count && i < 10; i++)
-            {
-                if (i > 0) sb.Append(", ");
-                sb.Append(m_PrefabSystem.GetPrefabName(list[i].Key)).Append(" x").Append(list[i].Value);
-            }
-            return list.Count == 0 ? "(none)" : sb.ToString() + (list.Count > 10 ? $" (+{list.Count - 10} more kinds)" : "");
         }
 
         /// <summary>
@@ -1203,7 +911,7 @@ namespace RandomMap.Systems
         /// </summary>
         private void MoveStartingTiles(GenResult res)
         {
-            if (res.m_StartTiles == null)
+            if (res.m_StartTiles == null || res.m_StartTiles.Length == 0)
             {
                 return;
             }
@@ -1270,6 +978,10 @@ namespace RandomMap.Systems
                 start.Add(tile);
             }
 
+            if (res.m_StartCentre == null || res.m_StartCentre.Length < 2)
+            {
+                return;
+            }
             float x = res.m_StartCentre[0], z = res.m_StartCentre[1];
             CameraUpdateSystem cameras = World.GetOrCreateSystemManaged<CameraUpdateSystem>();
             bool moved = false;
@@ -1302,117 +1014,6 @@ namespace RandomMap.Systems
                 EntityManager.AddComponent<Deleted>(buildings);
                 Mod.Log.Info($"  base-map buildings removed: {buildings.Length}" + (buildings.Length > 0 ? " (" + TopNames(names) + ")" : ""));
             }
-        }
-
-        /// <summary>
-        /// Writes the planned lakes, river and sea straight into the water simulation, so the map starts full instead
-        /// of filling from its sources over minutes. The texture holds depth above ground per 7 m cell (x depth, yz
-        /// velocity, w pollution).
-        /// </summary>
-        private int PrefillWater(GenResult res)
-        {
-            RenderTexture target = m_WaterSystem.WaterTexture;
-            if (target == null || target.graphicsFormat != GraphicsFormat.R32G32B32A32_SFloat)
-            {
-                Mod.Log.Warn($"  water prefill skipped: unexpected water texture {target?.graphicsFormat}");
-                return 0;
-            }
-            int w = target.width, h = target.height;
-            float cell = 2f * kHalf / w;
-            int n = res.m_HydroResolution;
-            float hydroCell = 2f * kHalf / n;
-            var depths = new NativeArray<float4>(w * h, Allocator.Temp);
-            int wet = 0;
-            for (int z = 0; z < h; z++)
-            {
-                float wz = -kHalf + (z + 0.5f) * cell;
-                int hz = Mathf.Clamp((int)((wz + kHalf) / hydroCell), 0, n - 1);
-                for (int x = 0; x < w; x++)
-                {
-                    float wx = -kHalf + (x + 0.5f) * cell;
-                    float surface = res.m_WaterSurface[hz * n + Mathf.Clamp((int)((wx + kHalf) / hydroCell), 0, n - 1)];
-                    if (surface < -1e6f)
-                    {
-                        continue;
-                    }
-                    float depth = surface - SampleHeights(res, wx, wz);
-                    if (depth > 0.05f)
-                    {
-                        depths[z * w + x] = new float4(depth, 0f, 0f, 0f);
-                        wet++;
-                    }
-                }
-            }
-            var texture = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
-            texture.SetPixelData(depths, 0);
-            texture.Apply(false, false);
-            Graphics.CopyTexture(texture, target);
-            UnityEngine.Object.Destroy(texture);
-            depths.Dispose();
-            return wet;
-        }
-
-        /// <summary>
-        /// Writes the river beyond the map edge into the game's water layer for the world outside the map (56 m cells,
-        /// same layout as the main water texture). Setting the sea level filled it with sea only, so an inflowing river
-        /// started at the border. The sea is rewritten as the game does it (depth to sea level where ground is lower),
-        /// the river on top.
-        /// </summary>
-        private int PrefillBackdrop(GenResult res, float sea)
-        {
-            RenderTexture target = m_WaterSystem.WaterBackdropTexture;
-            if (res.m_BackdropWater == null || target == null || target.graphicsFormat != GraphicsFormat.R32G32B32A32_SFloat ||
-                target.width != res.m_BackdropWaterResolution || target.height != res.m_BackdropWaterResolution)
-            {
-                Mod.Log.Warn($"  outside water skipped: texture {target?.width}x{target?.height} {target?.graphicsFormat}");
-                return 0;
-            }
-            int n = target.width;
-            float cell = 2f * GenRequest.kWorldHalf / n;
-            int wres = res.m_WorldResolution;
-            int f = Math.Max(1, wres / n);
-            var depths = new NativeArray<float4>(n * n, Allocator.Temp);
-            int river = 0;
-            for (int z = 0; z < n; z++)
-            {
-                for (int x = 0; x < n; x++)
-                {
-                    // Ground: the mean of the world-map pixels in this cell.
-                    float sum = 0f;
-                    for (int dz = 0; dz < f; dz++)
-                    {
-                        int row = (Math.Min(z * f + dz, wres - 1)) * wres;
-                        for (int dx = 0; dx < f; dx++)
-                        {
-                            sum += res.m_WorldHeights[row + Math.Min(x * f + dx, wres - 1)];
-                        }
-                    }
-                    float ground = sum / (f * f);
-                    int i = z * n + x;
-                    float depth = sea - ground;
-                    float surface = res.m_BackdropWater[i];
-                    if (surface > float.MinValue && surface - ground > Math.Max(depth, 0.05f))
-                    {
-                        depth = surface - ground;
-                        river++;
-                    }
-                    if (depth > 0.05f)
-                    {
-                        depths[i] = new float4(depth, 0f, 0f, 0f);
-                    }
-                }
-            }
-            var texture = new Texture2D(n, n, TextureFormat.RGBAFloat, false, true);
-            texture.SetPixelData(depths, 0);
-            texture.Apply(false, false);
-            Graphics.CopyTexture(texture, target);
-            if (m_WaterSystem.WaterBackdropRenderTexture != null)
-            {
-                Graphics.CopyTexture(texture, m_WaterSystem.WaterBackdropRenderTexture);
-            }
-            UnityEngine.Object.Destroy(texture);
-            depths.Dispose();
-            return river;
         }
 
         /// <summary>Ground slope (rise over run) of the generated heights, over about 14 m.</summary>
@@ -1468,6 +1069,7 @@ namespace RandomMap.Systems
             Mod.Log.Info($"  {count} bridge/tunnel edges and nodes marked for rebuild");
         }
 
+#if DEV_BUILD
         /// <summary>A handful of places whose water and ground the self-test checks in the running game.</summary>
         private static void RecordCheckPoints(GenRequest req, GenResult res, float sea)
         {
@@ -1543,23 +1145,11 @@ namespace RandomMap.Systems
                 roads++;
             }
         }
+#endif
 
-        private static float SampleHeights(GenResult res, float x, float z)
-        {
-            int n = res.m_Resolution;
-            float fx = (x + kHalf) / (2f * kHalf) * n - 0.5f;
-            float fz = (z + kHalf) / (2f * kHalf) * n - 0.5f;
-            int x0 = Mathf.Clamp((int)Math.Floor(fx), 0, n - 1);
-            int z0 = Mathf.Clamp((int)Math.Floor(fz), 0, n - 1);
-            int x1 = Math.Min(x0 + 1, n - 1);
-            int z1 = Math.Min(z0 + 1, n - 1);
-            float tx = Mathf.Clamp01(fx - x0);
-            float tz = Mathf.Clamp01(fz - z0);
-            float[] h = res.m_Heights;
-            float a = h[z0 * n + x0] + (h[z0 * n + x1] - h[z0 * n + x0]) * tx;
-            float b = h[z1 * n + x0] + (h[z1 * n + x1] - h[z1 * n + x0]) * tx;
-            return a + (b - a) * tz;
-        }
+        private static float SampleHeights(GenResult res, float x, float z) => res.SampleHeight(x, z);
+
+        private static ulong HashFloats(float[] a) => FnvHash.HashFloats(a);
 
         /// <summary>Writes the generator input next to the logs, so the Preview tool can replay this base map offline.</summary>
         private static void DumpRequest(GenRequest req, PendingMap pending)
@@ -1591,7 +1181,7 @@ namespace RandomMap.Systems
                 }
                 string dir = Path.Combine(Application.persistentDataPath, "Logs");
                 Directory.CreateDirectory(dir);
-                string name = "RandomMap-request-" + string.Join("_", pending.m_TemplateName.Split(Path.GetInvalidFileNameChars())).Replace(' ', '_') + ".tsv";
+                string name = "RandomMap-request-" + GenRequest.SanitizeBaseName(pending.m_TemplateName) + ".tsv";
                 File.WriteAllText(Path.Combine(dir, name), sb.ToString());
             }
             catch (Exception e)

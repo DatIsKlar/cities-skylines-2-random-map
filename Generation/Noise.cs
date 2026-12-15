@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace RandomMap.Generation
 {
@@ -7,7 +8,7 @@ namespace RandomMap.Generation
     /// Pure C#, no Unity types, so the offline preview tool runs the exact same code as the game.
     /// Output of <see cref="Sample"/> is roughly [-1, 1].
     /// </summary>
-    public sealed class Noise
+    public sealed partial class Noise
     {
         private static readonly float[] kGradX = { 1, -1, 1, -1, 1, -1, 0, 0, 0.7071f, -0.7071f, 0.7071f, -0.7071f };
         private static readonly float[] kGradY = { 0, 0, 0, 0, 1, 1, -1, -1, 0.7071f, 0.7071f, -0.7071f, -0.7071f };
@@ -16,7 +17,9 @@ namespace RandomMap.Generation
         private const float kG2 = 0.21132486540f; // (3 - sqrt(3)) / 6
 
         private readonly byte[] m_Perm = new byte[512];
-        private readonly byte[] m_PermMod12 = new byte[512];
+        // kGradX/Y[m_Perm[k] % 12] per hash index: one dependent load less per simplex corner.
+        private readonly float[] m_GX = new float[512];
+        private readonly float[] m_GY = new float[512];
 
         public Noise(int seed)
         {
@@ -34,10 +37,16 @@ namespace RandomMap.Generation
             for (int i = 0; i < 512; i++)
             {
                 m_Perm[i] = p[i & 255];
-                m_PermMod12[i] = (byte)(m_Perm[i] % 12);
+                int g = m_Perm[i] % 12;
+                m_GX[i] = kGradX[g];
+                m_GY[i] = kGradY[g];
             }
+#if RANDOMMAP_SIMD
+            InitSimd();
+#endif
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float Sample(float x, float y)
         {
             float s = (x + y) * kF2;
@@ -64,28 +73,30 @@ namespace RandomMap.Generation
 
             int ii = i & 255;
             int jj = j & 255;
+            byte[] perm = m_Perm;
+            float[] gxs = m_GX, gys = m_GY;
 
             float n = 0f;
             float t0 = 0.5f - x0 * x0 - y0 * y0;
             if (t0 > 0f)
             {
-                int g = m_PermMod12[ii + m_Perm[jj]];
+                int g = ii + perm[jj];
                 t0 *= t0;
-                n += t0 * t0 * (kGradX[g] * x0 + kGradY[g] * y0);
+                n += t0 * t0 * (gxs[g] * x0 + gys[g] * y0);
             }
             float t1 = 0.5f - x1 * x1 - y1 * y1;
             if (t1 > 0f)
             {
-                int g = m_PermMod12[ii + i1 + m_Perm[jj + j1]];
+                int g = ii + i1 + perm[jj + j1];
                 t1 *= t1;
-                n += t1 * t1 * (kGradX[g] * x1 + kGradY[g] * y1);
+                n += t1 * t1 * (gxs[g] * x1 + gys[g] * y1);
             }
             float t2 = 0.5f - x2 * x2 - y2 * y2;
             if (t2 > 0f)
             {
-                int g = m_PermMod12[ii + 1 + m_Perm[jj + 1]];
+                int g = ii + 1 + perm[jj + 1];
                 t2 *= t2;
-                n += t2 * t2 * (kGradX[g] * x2 + kGradY[g] * y2);
+                n += t2 * t2 * (gxs[g] * x2 + gys[g] * y2);
             }
             return 70f * n;
         }
@@ -96,9 +107,24 @@ namespace RandomMap.Generation
 
         /// <summary>
         /// Octaves o0 .. o1 - 1 of Fbm, summed but not normalised, so coarse octaves can come from the layer cache:
-        /// Fbm(n) = (FbmSum(0, k) + FbmSum(k, n)) / FbmNorm(n). Same order of adds as Fbm, so bit-identical.
+        /// Fbm(n) = (FbmSum(0, k) + FbmSum(k, n)) / FbmNorm(n).
+        /// Not bit-identical to Fbm in general: the split rounds differently from the one running sum
+        /// (S3 + ((a3 + a4) + a5) vs ((S3 + a3) + a4) + a5); the two agree to float precision only.
         /// </summary>
         public float FbmSum(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)
+        {
+#if RANDOMMAP_SIMD
+            // Offline Preview build only (NoiseSimd.cs): the octaves' samples in vector lanes, bit-identical to the loop below.
+            if (SimdEnabled && o1 - o0 >= SimdMinOctaves && o1 - o0 <= kSimdLanes && o1 <= kOffsets)
+            {
+                return FbmSumSimd(x, y, o0, o1, lacunarity, gain);
+            }
+#endif
+            return FbmSumScalar(x, y, o0, o1, lacunarity, gain);
+        }
+
+        /// <summary>The scalar FbmSum loop (what the game runs; the reference for the offline vector path).</summary>
+        public float FbmSumScalar(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)
         {
             float sum = 0f, amp = 1f;
             for (int o = 0; o < o1; o++)
@@ -106,8 +132,8 @@ namespace RandomMap.Generation
                 if (o >= o0)
                 {
                     // A fixed per-octave offset and rotation keeps octave lattices from lining up.
-                    float ox = x + o * 19.19f;
-                    float oy = y - o * 7.73f;
+                    float ox = o < kOffsets ? x + kOffX[o] : x + o * kFbmOffX;
+                    float oy = o < kOffsets ? y - kOffY[o] : y - o * kFbmOffY;
                     sum += amp * Sample(ox * 0.8f - oy * 0.6f, ox * 0.6f + oy * 0.8f);
                 }
                 amp *= gain;
@@ -117,9 +143,45 @@ namespace RandomMap.Generation
             return sum;
         }
 
+        private const int kOffsets = 16;
+        private const float kFbmOffX = 19.19f, kFbmOffY = 7.73f;
+        private const float kRidgedOffX = 31.7f, kRidgedOffY = 11.3f;
+        private static readonly float[] kOffX = MakeOffsets(kFbmOffX), kOffY = MakeOffsets(kFbmOffY);
+        private static readonly float[] kNormHalf = MakeNormHalf();
+
+        private static float[] MakeOffsets(float k)
+        {
+            var t = new float[kOffsets];
+            for (int o = 0; o < kOffsets; o++)
+            {
+                t[o] = o * k;
+            }
+            return t;
+        }
+
+        private static float[] MakeNormHalf()
+        {
+            var t = new float[kOffsets + 1];
+            for (int n = 0; n <= kOffsets; n++)
+            {
+                float norm = 0f, amp = 1f;
+                for (int o = 0; o < n; o++)
+                {
+                    norm += amp;
+                    amp *= 0.5f;
+                }
+                t[n] = norm;
+            }
+            return t;
+        }
+
         /// <summary>The sum of Fbm's octave amplitudes (what it divides by).</summary>
         public static float FbmNorm(int octaves, float gain = 0.5f)
         {
+            if (gain == 0.5f && octaves >= 0 && octaves <= kOffsets)
+            {
+                return kNormHalf[octaves];
+            }
             float norm = 0f, amp = 1f;
             for (int o = 0; o < octaves; o++)
             {
@@ -128,13 +190,6 @@ namespace RandomMap.Generation
             }
             return norm;
         }
-
-        /// <summary>
-        /// Ridged multifractal (Musgrave): sharp crests, each octave weighted by the one above so
-        /// detail gathers on the ridges. Output about [0, 1].
-        /// </summary>
-        public float Ridged(float x, float y, int octaves, float lacunarity = 2.1f, float gain = 0.5f) =>
-            RidgedFrom(x, y, octaves, lacunarity, gain, 0, 0f, 0f);
 
         /// <summary>
         /// Raw simplex value of Ridged's octave o (before the abs): smooth, so it can be interpolated and fed to
@@ -147,8 +202,8 @@ namespace RandomMap.Generation
                 x *= lacunarity;
                 y *= lacunarity;
             }
-            float ox = x + o * 31.7f;
-            float oy = y + o * 11.3f;
+            float ox = x + o * kRidgedOffX;
+            float oy = y + o * kRidgedOffY;
             return Sample(ox * 0.8f + oy * 0.6f, -ox * 0.6f + oy * 0.8f);
         }
 
@@ -158,8 +213,8 @@ namespace RandomMap.Generation
             float sum = 0f, amp = 0.5f, weight = 1f, norm = 0f;
             for (int o = 0; o < octaves; o++)
             {
-                float ox = x + o * 31.7f;
-                float oy = y + o * 11.3f;
+                float ox = x + o * kRidgedOffX;
+                float oy = y + o * kRidgedOffY;
                 float raw = o < given ? (o == 0 ? raw0 : raw1) : Sample(ox * 0.8f + oy * 0.6f, -ox * 0.6f + oy * 0.8f);
                 float n = 1f - Math.Abs(raw);
                 n *= n;

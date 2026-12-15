@@ -17,23 +17,23 @@ the highway, railway and power line. Right: the world map, then fertile land, or
   sea (none / coast / island / archipelago), land (flat to mountainous), river and lakes.
 - **Rivers traced from the terrain:** they rise from a spring in the hills, flow out of a lake, run in from the
   map edge, or end in a lake. Each river flows downhill to the sea or off the map, with valleys, banks and gorges
-  cut to match. It is fed from its source like the game's own rivers, so dams work.
+  cut to match. It is fed from its source like the game's own rivers.
 - **Its own outside connections:** a four-lane highway, a railway, a ship lane and a power line, planned
   around the new terrain (can be turned off to keep the base map's).
 - **Starting tiles** chosen on dry, gentle land near water.
-- **Coast types:** the shore changes along its length between cliffs (12-35 m straight up from deep water), sandy
+- **Coast types:** the shore changes along its length between cliffs (12-35 m straight up from deep water, up to 56 m in fjords), sandy
   beaches and low marsh with wide tidal shallows. Regions set the mix: fjords mostly cliffs, Mediterranean and
-  highland coasts rocky, prairie and subtropical coasts marshy, tropical coasts mostly beaches.
+  highland coasts rocky, prairie coasts marshy, subtropical and tropical coasts mostly beaches with tidal marsh.
 - **Fjords:** on Fjords maps with sea, one to five drowned valleys run 2-6 km inland from the coast: narrow, deep
   sea inlets between steep walls, widening and narrowing along the way.
 - **Lakes and landforms by region:** glacial land (Boreal, Subarctic, Fjords) has many long lakes lying in one
-  direction, the way the ice left them, and low drumlins on its plains; deserts and the Australian bush get fields
+  direction, the way the ice left them, with low drumlins on Boreal and Subarctic plains; deserts and the Australian bush get fields
   of low dunes; dry regions have few lakes.
 - **Erosion:** water draining over the finished terrain carves branching gullies into hill and mountain sides
-  (stream power: catchment x slope), up to ~25 m deep; plains, roads, the start area, the river and the shore are
+  (stream power: sqrt(catchment) x slope), up to 30 m deep (over 40 m in desert badlands); plains, roads, the start area, the river and the shore are
   left alone. Sharper in dry regions (badlands), softer in boreal and prairie land.
-- **Tributaries:** side streams join the river where the land drains into it: about one per 3 km of river (at most
-  five, the number varies), short head streams where a river rises in the hills, and side branches on the longer
+- **Tributaries:** side streams join the river where the land drains into it: about one per 3 km of river on Normal
+  (capped at 2 on Few, 5 on Normal, 10 on Many), short head streams where a river rises in the hills, and side branches on the longer
   tributaries. The **Streams** option sets how many: None, Few, Normal or Many (a land of streams, for wetland or
   river country).
 - **Resources follow the land:** a rough rock map (hard old rock in uplands and rugged ground, soft sediment in
@@ -53,13 +53,13 @@ the highway, railway and power line. Right: the world map, then fertile land, or
   rather than solid forest in dry regions.
 - **Resources** in a few large deposits.
 - **Generator panel** in the new-game screen: preset, custom parts, region, sliders for hilliness, water,
-  resources and forest, base map, and seed. A seed can be replayed.
+  resources and forest, base map, and seed. A seed can be replayed with the same options and base map.
 
 The map is generated once, when the city is created. After that it is an ordinary city.
 
 ## Requirements
 
-- Cities: Skylines II 1.6.x (built against 1.6.2f1).
+- Cities: Skylines II 1.7.x (built against 1.7.0f1).
 - Harmony at runtime, from BepInEx 5 or a Harmony mod.
 
 ## Installing

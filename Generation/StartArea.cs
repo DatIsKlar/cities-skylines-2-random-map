@@ -9,6 +9,7 @@ namespace RandomMap.Generation
         /// <summary>The map is a 23 x 23 grid of purchasable tiles over the playable square.</summary>
         public const int kMapTiles = 23;
         private const float kTileSize = 2f * kHalf / kMapTiles;
+        private static readonly float[] s_StartWetLimits = { 0.03f, 0.08f, 0.25f };
 
         /// <summary>
         /// The starting area the roads lead to, kept dry and gentle: the chosen tiles, or the base map's. The terrain
@@ -45,7 +46,7 @@ namespace RandomMap.Generation
                 {
                     float wx = -kHalf + (x + 0.5f) * cell;
                     RiverSample r = SampleRiver(wx, wz);
-                    float hh = RavineCarve(wx, wz, RiverCarve(ShapeWith(wx, wz, true, r), r));
+                    float hh = RavineCarve(wx, wz, RiverCarve(ShapeWith(wx, wz, true), r));
                     int i = z * n + x;
                     h[i] = hh;
                     river[i] = r.m_Has && r.m_D < r.m_W + 40f;
@@ -53,6 +54,30 @@ namespace RandomMap.Generation
                     sea[i] = hh < 0.5f;
                 }
             });
+            // The start's soft edge (levelled ground, ~225 m past the tiles) holds a head lake's water down to its own
+            // ground, leaving the lake dry: keep the tiles 3 cells (~300 m) clear of the lake.
+            bool oldHeadLake = m_Req.Flag(Flags.NoStartNearHeadlake);
+            var nearHeadLake = new bool[cells];
+            if (!oldHeadLake && (m_HlMask != null || m_TlMask != null))
+            {
+                for (int z = 0; z < n; z++)
+                {
+                    for (int x = 0; x < n; x++)
+                    {
+                        if (!headLake[z * n + x])
+                        {
+                            continue;
+                        }
+                        for (int dz = Math.Max(0, z - 3); dz <= Math.Min(n - 1, z + 3); dz++)
+                        {
+                            for (int dx = Math.Max(0, x - 3); dx <= Math.Min(n - 1, x + 3); dx++)
+                            {
+                                nearHeadLake[dz * n + dx] = true;
+                            }
+                        }
+                    }
+                }
+            }
             // Sea: below sea level and connected to the map edge, not the river's own sea-level stretch.
             var openSea = new bool[cells];
             var queue = new Queue<int>();
@@ -106,7 +131,7 @@ namespace RandomMap.Generation
             float bWet = 0f, bSlope = 0f, bRelief = 0f, bRiver = 0f, bSea = 0f;
             // At most 3 % wet (no river through the town), then 8 %, then a quarter before giving up: very wet maps
             // (islands at 200 % water) may have no drier block.
-            foreach (float wetLimit in new[] { 0.03f, 0.08f, 0.25f })
+            foreach (float wetLimit in s_StartWetLimits)
             {
                 if (bx >= 0)
                 {
@@ -131,7 +156,7 @@ namespace RandomMap.Generation
                                 {
                                     wet++;
                                 }
-                                if (headLake[i])
+                                if (oldHeadLake ? headLake[i] : nearHeadLake[i])
                                 {
                                     inHeadLake++;
                                 }
@@ -192,7 +217,7 @@ namespace RandomMap.Generation
             if (bx < 0)
             {
                 // The base map's tiles stay, so the roads must lead there, not to the core.
-                float sx = 0f, sz = 0f, minX = float.MaxValue, maxX = float.MinValue;
+                float sx = 0f, sz = 0f, minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
                 int pts = 0;
                 foreach (float[] poly in m_Req.m_StartAreas)
                 {
@@ -202,6 +227,8 @@ namespace RandomMap.Generation
                         sz += poly[q + 1];
                         minX = Math.Min(minX, poly[q]);
                         maxX = Math.Max(maxX, poly[q]);
+                        minZ = Math.Min(minZ, poly[q + 1]);
+                        maxZ = Math.Max(maxZ, poly[q + 1]);
                         pts++;
                     }
                 }
@@ -209,7 +236,7 @@ namespace RandomMap.Generation
                 {
                     m_SiteX = sx / pts;
                     m_SiteZ = sz / pts;
-                    m_SiteR = Math.Max(400f, 0.5f * (maxX - minX));
+                    m_SiteR = Math.Max(400f, 0.5f * Math.Max(maxX - minX, maxZ - minZ));
                 }
                 Log($"starting tiles: no dry block found, keeping the base map's round ({m_SiteX:F0},{m_SiteZ:F0})");
                 return;

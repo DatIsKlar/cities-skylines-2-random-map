@@ -52,7 +52,13 @@ function h(type, props, ...children) {
 
 function playSound(name) {
     try {
-        requestAnimationFrame(() => API.trigger("audio", "playSound", name, 1));
+        requestAnimationFrame(() => {
+            try {
+                API.trigger("audio", "playSound", name, 1);
+            } catch (e) {
+                /* silent */
+            }
+        });
     } catch (e) {
         /* silent */
     }
@@ -86,12 +92,16 @@ const styles = {
 
 /** "‹ value ›": arrows step through options; clicking the value steps forward. */
 function Cycler({ options, current, onPick, dim, probeLabel }) {
-    const index = Math.max(0, options.findIndex((o) => o.id === current));
-    const step = (d) => onPick(options[(index + d + options.length) % options.length].id);
-    const name = options.length ? options[index].name : current;
+    const n = options.length;
+    const index = n ? Math.max(0, options.findIndex((o) => o.id === current)) : 0;
+    const step = (d) => {
+        if (!n) return;
+        onPick(options[((index + d) % n + n) % n].id);
+    };
+    const name = n ? options[index].name : current;
     const id = "rm-" + slug(probeLabel || "");
     if (probeLabel) {
-        probeRows[probeLabel] = { value: name, step, options: options.length, id };
+        probeRows[probeLabel] = { value: name, step, options: n, id };
     }
     return h("div", { style: styles.cycler, id: id + "-row" },
         h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "‹"),
@@ -102,14 +112,20 @@ function Cycler({ options, current, onPick, dim, probeLabel }) {
 /** A percentage in 10 % steps between min and max. */
 function Stepper({ value, min, max, onPick, probeLabel }) {
     const clamp = (v) => Math.max(min, Math.min(max, v));
+    const step = (d) => {
+        const next = clamp(value + 10 * d);
+        if (next !== value) {
+            onPick(next);
+        }
+    };
     const id = "rm-" + slug(probeLabel || "");
     if (probeLabel) {
-        probeRows[probeLabel] = { value: value + " %", step: (d) => onPick(clamp(value + 10 * d)), options: 0, id };
+        probeRows[probeLabel] = { value: value + " %", step, options: 0, id };
     }
     return h("div", { style: styles.cycler, id: id + "-row" },
-        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => onPick(clamp(value - 10)) }, "−"),
+        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "−"),
         h("div", { style: styles.value, id: id + "-value" }, value + " %"),
-        h("div", { style: styles.arrow, id: id + "-next", onClick: () => onPick(clamp(value + 10)) }, "+"));
+        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "+"));
 }
 
 function Row(label, control) {
@@ -137,9 +153,11 @@ function SeedBox({ seed }) {
     }, [seed, editing]);
     const commit = () => {
         setEditing(false);
-        const digits = text.replace(/[^0-9]/g, "");
-        if (digits.length > 0 && digits !== String(seed) && Number(digits) > 0 && Number(digits) <= 2147483647) {
-            set("seed", digits);
+        const trimmed = text.trim();
+        const num = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : 0;
+        if (num > 0 && num <= 2147483647 && num !== seed) {
+            setText(String(num));
+            set("seed", String(num));
         } else {
             setText(String(seed));
         }
@@ -153,7 +171,11 @@ function SeedBox({ seed }) {
         onBlur: commit,
         onKeyDown: (e) => {
             if (e.keyCode === 13) {
-                commit();
+                if (e.currentTarget && typeof e.currentTarget.blur === "function") {
+                    e.currentTarget.blur();
+                } else {
+                    commit();
+                }
             }
         },
     };
@@ -267,7 +289,7 @@ export default (registry) => {
         return h(Original, { ...props, content });
     });
 
-    startProbe();
+    maybeStartProbe(panel$);
     console.log("RandomMap: map generator panel ready.");
 };
 
@@ -388,6 +410,30 @@ function runProbe(command) {
     API.trigger("randomMap", "probeReport", seq + "|" + JSON.stringify(report));
 }
 
+let probeStarted = false;
+
+function maybeStartProbe(panelBinding) {
+    if (!panelBinding) return;
+    const checkDev = (raw) => {
+        if (probeStarted || !raw) return;
+        try {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.devBuild) {
+                probeStarted = true;
+                startProbe();
+            }
+        } catch (e) {
+            /* ignore */
+        }
+    };
+    checkDev(panelBinding.value);
+    try {
+        panelBinding.subscribe(checkDev);
+    } catch (e) {
+        /* ignore */
+    }
+}
+
 function startProbe() {
     let probe$;
     try {
@@ -410,5 +456,9 @@ function startProbe() {
     }
     // Polling as well, in case the subscription's listener is not called for values set before it existed.
     setInterval(() => check(sub && sub.value !== undefined ? sub.value : probe$.value), 250);
-    window.addEventListener("error", (e) => probeErrors.push("window error: " + (e && e.message)));
+    window.addEventListener("error", (e) => {
+        if (probeErrors.length < 200) {
+            probeErrors.push("window error: " + (e && e.message));
+        }
+    });
 }

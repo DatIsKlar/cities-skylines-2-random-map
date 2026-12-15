@@ -40,7 +40,7 @@ namespace RandomMap.Generation
         /// detail, with the valley), each try floods from E downstream only, over land up to 5, 7 or 9 m over the water
         /// at E, with the ridge band (200 m across) as a wall. A try is refused if it leaks (grid or map edge, 300 m),
         /// is under 1 or over 8 km2, or needs a ridge over 25 m high or 2.5 km long. The biggest lake under 5 km2 wins
-        /// (or the smallest over). The river is then cut 100 m into the lake. False if nothing fits; the river flows
+        /// (or the smallest over). The river line is then cut three vertices past E (TruncateRiver). False if nothing fits; the river flows
         /// on.
         /// </summary>
         private bool TryTerminalLake()
@@ -101,86 +101,105 @@ namespace RandomMap.Generation
             }
             // One grid for all tries: the river from the first E to the last ridge, plus 2.5 km round it, inside the
             // map.
-            float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
-            int gFrom = int.MaxValue, gTo = 0;
-            foreach (var t in tries.Concat(second))
+            float minX = 0f, minZ = 0f;
+            int gw = 0, gh = 0;
+            float[] land = null;
+            int[] nearRiver = null;
+            void BuildGrid(IEnumerable<(int at, float dam, float contour)> all)
             {
-                gFrom = Math.Min(gFrom, t.at);
-                gTo = Math.Max(gTo, t.at);
-            }
-            for (int i = gFrom; i <= Math.Min(last, gTo + 80); i++)
-            {
-                minX = Math.Min(minX, m_RvX[i]);
-                maxX = Math.Max(maxX, m_RvX[i]);
-                minZ = Math.Min(minZ, m_RvZ[i]);
-                maxZ = Math.Max(maxZ, m_RvZ[i]);
-            }
-            minX = Math.Max(-kHalf, minX - 2500f);
-            minZ = Math.Max(-kHalf, minZ - 2500f);
-            maxX = Math.Min(kHalf, maxX + 2500f);
-            maxZ = Math.Min(kHalf, maxZ + 2500f);
-            int gw = (int)((maxX - minX) / kTlCell) + 1, gh = (int)((maxZ - minZ) / kTlCell) + 1;
-            var land = new float[gw * gh];
-            Parallel.For(0, gh, zi =>
-            {
-                for (int xi = 0; xi < gw; xi++)
+                minX = float.MaxValue;
+                minZ = float.MaxValue;
+                float maxX = float.MinValue, maxZ = float.MinValue;
+                int gFrom = int.MaxValue, gTo = 0;
+                foreach (var t in all)
                 {
-                    land[zi * gw + xi] = Shape(minX + xi * kTlCell, minZ + zi * kTlCell, lod: false);
+                    gFrom = Math.Min(gFrom, t.at);
+                    gTo = Math.Max(gTo, t.at);
                 }
-            });
-
-            // Per cell, the first river vertex whose bank is within 150 m: the lake may not come up beside the river
-            // above its mouth, or its shore lowers the bank and the river spills in early.
-            var nearRiver = new int[gw * gh];
-            Array.Fill(nearRiver, int.MaxValue);
-            for (int i = 0; i < m_RvCount; i++)
-            {
-                float rr = m_RvW[i] + 150f;
-                int cx0 = Math.Max(0, (int)((m_RvX[i] - rr - minX) / kTlCell)), cx1 = Math.Min(gw - 1, (int)((m_RvX[i] + rr - minX) / kTlCell) + 1);
-                int cz0 = Math.Max(0, (int)((m_RvZ[i] - rr - minZ) / kTlCell)), cz1 = Math.Min(gh - 1, (int)((m_RvZ[i] + rr - minZ) / kTlCell) + 1);
-                for (int cz = cz0; cz <= cz1; cz++)
+                for (int i = gFrom; i <= Math.Min(last, gTo + 80); i++)
                 {
-                    for (int cx = cx0; cx <= cx1; cx++)
+                    minX = Math.Min(minX, m_RvX[i]);
+                    maxX = Math.Max(maxX, m_RvX[i]);
+                    minZ = Math.Min(minZ, m_RvZ[i]);
+                    maxZ = Math.Max(maxZ, m_RvZ[i]);
+                }
+                minX = Math.Max(-kHalf, minX - 2500f);
+                minZ = Math.Max(-kHalf, minZ - 2500f);
+                maxX = Math.Min(kHalf, maxX + 2500f);
+                maxZ = Math.Min(kHalf, maxZ + 2500f);
+                gw = (int)((maxX - minX) / kTlCell) + 1;
+                gh = (int)((maxZ - minZ) / kTlCell) + 1;
+                var l = new float[gw * gh];
+                int w = gw;
+                float x0 = minX, z0 = minZ;
+                Parallel.For(0, gh, zi =>
+                {
+                    for (int xi = 0; xi < w; xi++)
                     {
-                        float ddx = minX + cx * kTlCell - m_RvX[i], ddz = minZ + cz * kTlCell - m_RvZ[i];
-                        if (ddx * ddx + ddz * ddz <= rr * rr && i < nearRiver[cz * gw + cx])
+                        l[zi * w + xi] = Shape(x0 + xi * kTlCell, z0 + zi * kTlCell, lod: false);
+                    }
+                });
+                land = l;
+
+                // Per cell, the first river vertex whose bank is within 150 m: the lake may not come up beside the river
+                // above its mouth, or its shore lowers the bank and the river spills in early.
+                var near = new int[gw * gh];
+                Array.Fill(near, int.MaxValue);
+                for (int i = 0; i < m_RvCount; i++)
+                {
+                    float rr = m_RvW[i] + 150f;
+                    int cx0 = Math.Max(0, (int)((m_RvX[i] - rr - minX) / kTlCell)), cx1 = Math.Min(gw - 1, (int)((m_RvX[i] + rr - minX) / kTlCell) + 1);
+                    int cz0 = Math.Max(0, (int)((m_RvZ[i] - rr - minZ) / kTlCell)), cz1 = Math.Min(gh - 1, (int)((m_RvZ[i] + rr - minZ) / kTlCell) + 1);
+                    for (int cz = cz0; cz <= cz1; cz++)
+                    {
+                        for (int cx = cx0; cx <= cx1; cx++)
                         {
-                            nearRiver[cz * gw + cx] = i;
+                            float ddx = minX + cx * kTlCell - m_RvX[i], ddz = minZ + cz * kTlCell - m_RvZ[i];
+                            if (ddx * ddx + ddz * ddz <= rr * rr && i < near[cz * gw + cx])
+                            {
+                                near[cz * gw + cx] = i;
+                            }
                         }
                     }
                 }
+                nearRiver = near;
             }
+            Array.Clear(m_TlWhy, 0, m_TlWhy.Length);
+            m_TlMaxSmall = 0f;
+            BuildGrid(tries.Concat(second));
             int bestAt = -1;
             float bestDam = 0f, bestContour = 0f, bestArea = 0f;
+            int totalTries = 0;
             m_TlMinArea = 1e6f;
             for (int pass = 0; pass < 2 && bestAt < 0; pass++)
             {
-            if (pass == 1)
-            {
-                m_TlMinArea = 0.35e6f;
-                tries = second;
-            }
-            foreach (var (at, dam, contour) in tries)
-            {
-                if (!TerminalFlood(at, dam, contour, land, nearRiver, gw, gh, minX, minZ, false, out float area))
+                if (pass == 1)
                 {
-                    continue;
+                    m_TlMinArea = 0.35e6f;
                 }
-                bool better = bestAt < 0
-                    || (area <= 5e6f && (bestArea > 5e6f || area > bestArea))
-                    || (area > 5e6f && bestArea > 5e6f && area < bestArea);
-                if (better)
+                var passTries = pass == 0 ? tries : second;
+                totalTries += passTries.Count;
+                foreach (var (at, dam, contour) in passTries)
                 {
-                    bestAt = at;
-                    bestDam = dam;
-                    bestContour = contour;
-                    bestArea = area;
+                    if (!TerminalFlood(at, dam, contour, land, nearRiver, gw, gh, minX, minZ, false, out float area))
+                    {
+                        continue;
+                    }
+                    bool better = bestAt < 0
+                        || (area <= 5e6f && (bestArea > 5e6f || area > bestArea))
+                        || (area > 5e6f && bestArea > 5e6f && area < bestArea);
+                    if (better)
+                    {
+                        bestAt = at;
+                        bestDam = dam;
+                        bestContour = contour;
+                        bestArea = area;
+                    }
                 }
-            }
             }
             if (DebugRiver)
             {
-                Log($"river: terminal lake tries {tries.Count}, refused: no ridge place {m_TlWhy[0]}, grid edge {m_TlWhy[1]}, map edge {m_TlWhy[2]}, " +
+                Log($"river: terminal lake tries {totalTries}, refused: no ridge place {m_TlWhy[0]}, grid edge {m_TlWhy[1]}, map edge {m_TlWhy[2]}, " +
                     $"over 8 km2 {m_TlWhy[3]}, under 1 km2 {m_TlWhy[4]} (biggest {m_TlMaxSmall / 1e6f:F2} km2), ridge too tall or long {m_TlWhy[5]}");
             }
             if (bestAt < 0)
@@ -289,9 +308,9 @@ namespace RandomMap.Generation
                 }
             }
             area = count * kTlCell * kTlCell;
-            m_TlMaxSmall = Math.Max(m_TlMaxSmall, area);
             if (area < m_TlMinArea)
             {
+                m_TlMaxSmall = Math.Max(m_TlMaxSmall, area);
                 m_TlWhy[4]++;
                 return false;
             }
@@ -452,7 +471,7 @@ namespace RandomMap.Generation
         /// + m_TlBed m further in (land up to the contour fully, up to 6 m more less and less); the ridge is raised to
         /// its crest with a little noise.
         /// </summary>
-        private float TerminalLake(float x, float z, float h)
+        private float ApplyTerminalLake(float x, float z, float h)
         {
             float m = TerminalField(m_TlMask, x, z);
             if (m > 1e-3f)
@@ -487,20 +506,7 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            Array.Resize(ref m_RvX, count);
-            Array.Resize(ref m_RvZ, count);
-            Array.Resize(ref m_RvS, count);
-            Array.Resize(ref m_RvSurf, count);
-            Array.Resize(ref m_RvW, count);
-            Array.Resize(ref m_RvNarrow, count);
-            Array.Resize(ref m_RvHead, count);
-            Array.Resize(ref m_RvFill, count);
-            Array.Resize(ref m_RvAlluv, count);
-            Array.Resize(ref m_RvGorge, count);
-            Array.Resize(ref m_RvValleyW, count);
-            Array.Resize(ref m_RvDX, count);
-            Array.Resize(ref m_RvDZ, count);
-            Array.Resize(ref m_RvLen2, count);
+            ResizeRiverArrays(count);
             if (m_Out.m_RiverLineLand != null && m_Out.m_RiverLineLand.Length > count)
             {
                 float[] l = m_Out.m_RiverLineLand;

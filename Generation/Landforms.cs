@@ -23,10 +23,13 @@ namespace RandomMap.Generation
                 return;
             }
             m_NLandform = new Noise(m_Req.m_Seed ^ 0xD0E5);
-            var rng = new Rng(m_Req.m_Seed ^ 0xD0E6);
-            double wind = rng.Range(0f, (float)Math.PI);
-            m_WindCos = (float)Math.Cos(wind);
-            m_WindSin = (float)Math.Sin(wind);
+            if (m_Landform == 1)
+            {
+                var rng = new Rng(m_Req.m_Seed ^ 0xD0E6);
+                double wind = rng.Range(0f, (float)Math.PI);
+                m_WindCos = (float)Math.Cos(wind);
+                m_WindSin = (float)Math.Sin(wind);
+            }
         }
 
         /// <summary>Metres added at (x, z) (world metres) before the flat-land weighting in ShapeWith.</summary>

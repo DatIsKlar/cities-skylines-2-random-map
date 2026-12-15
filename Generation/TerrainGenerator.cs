@@ -18,6 +18,10 @@ namespace RandomMap.Generation
         public const int kCtrlRes = 1024;
         private const float kHalf = GenRequest.kPlayableHalf;
         private const float kCtrlCell = 2f * kHalf / kCtrlRes;
+        // Three distinct sqrt(2) approximations used by different subsystems — DO NOT unify; converging re-rolls maps.
+        private const float kDiag3 = 1.414f;
+        private const float kDiag4 = 1.4142f;
+        private const float kDiag = 1.41421356f;
 
         private readonly GenRequest m_Req;
         private readonly GenResult m_Out;
@@ -28,12 +32,13 @@ namespace RandomMap.Generation
 
         // Control grid fields (kCtrlRes^2).
         private float[] m_StartMask;
-        private float[] m_StartDist;
         private float[] m_GroundW, m_GroundT;
         private float[] m_ElevW, m_ElevCap;
         private float[] m_TunnelW, m_TunnelFloor;
-        private float[] m_WaterW, m_WaterCap;
+        private float[] m_WaterW;
+        private const float kWaterCap = -10f;
         private float[] m_RoadMask;
+        private readonly bool m_FHardnessErosion;
         /// <summary>
         /// Lowest level (above sea) of a net in a shallow cutting within 26 m, float.MaxValue elsewhere: no lake rises
         /// over it.
@@ -75,12 +80,21 @@ namespace RandomMap.Generation
                 m_BowlCos = (float)Math.Cos(flow);
                 m_BowlSin = (float)Math.Sin(flow);
             }
+            InitHardness();
+            m_FHardnessErosion = !req.Flag(Flags.NoHardnessErosion);
+            InitReliefStructure();
+            InitCoastStructure();
             m_Out.m_Style = m_P.m_Style;
             m_Out.m_Recipe = m_P.m_Recipe;
         }
 
         public static GenResult Generate(GenRequest req)
         {
+            // RunHydrology averages blocks of m_Resolution / kCtrlRes pixels into each control cell.
+            if (req.m_Resolution <= 0 || req.m_Resolution % kCtrlRes != 0)
+            {
+                throw new ArgumentException($"GenRequest.m_Resolution must be a positive multiple of {kCtrlRes}, got {req.m_Resolution}.");
+            }
             var gen = new TerrainGenerator(req);
             gen.Run();
             return gen.m_Out;
@@ -120,31 +134,58 @@ namespace RandomMap.Generation
             Log($"perf {stage}: {wall:F0} ms wall, {work:F0} ms of row work on {threads.Count} threads = {work / Math.Max(1.0, wall):F1}x parallel");
         }
 
+        /// <summary>Per-stage timing (env RANDOMMAP_STAGETIME=1): "stagetime NAME ms" lines in the log; no effect on the output.</summary>
+        private static readonly bool s_StageTime = Environment.GetEnvironmentVariable("RANDOMMAP_STAGETIME") == "1";
+        /// <summary>Env RANDOMMAP_ROUTEDIAG=1: keep the planner's route grids in the result for Preview/RouteDiag.cs; no effect on the output.</summary>
+        private static readonly bool s_RouteDiag = Environment.GetEnvironmentVariable("RANDOMMAP_ROUTEDIAG") == "1";
+        private long m_LapAt;
+
+        private void Lap(string name)
+        {
+            if (!s_StageTime)
+            {
+                return;
+            }
+            long now = Stopwatch.GetTimestamp();
+            if (m_LapAt != 0)
+            {
+                Log($"stagetime {name} {(now - m_LapAt) * 1000.0 / Stopwatch.Frequency:F1}");
+            }
+            m_LapAt = Stopwatch.GetTimestamp();
+        }
+
         private void Run()
         {
             var sw = Stopwatch.StartNew();
             if (Calibrate)
             {
-                System.Threading.ThreadPool.GetMinThreads(out int minW, out int minIo);
-                System.Threading.ThreadPool.GetMaxThreads(out int maxW, out int maxIo);
-                Log($"perf cpu: {Environment.ProcessorCount} logical processors; thread pool min {minW}/{minIo}, max {maxW}/{maxIo}; " +
-                    $"runtime {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
+                LogCalibrateCpu();
             }
             Log($"style {m_P.m_Style} ({m_P.m_Recipe}), seed {m_Req.m_Seed}, sea level {m_Req.m_SeaLevel:F1}, " +
                 $"height range {m_Req.m_MinHeight:F0}..{m_Req.m_MaxHeight:F0}, {m_Req.m_Constraints.Count} constraint segments, " +
                 $"{m_Req.m_StartAreas.Count} start tiles");
             Log(m_P.Describe());
 
+            m_LapAt = 0;
+            Lap("start");
             BuildInlets();
+            Lap("inlets");
+            BuildLandShape();
+            Lap("landshape");
+            BuildHydroBase();
+            Lap("hydrobase");
             if (m_P.m_River)
             {
                 TraceRiver();
+                RecordRiverSeaMouth();
+                Lap("traceriver");
                 Log($"river traced {sw.ElapsedMilliseconds} ms");
             }
             UseCoreAsSite();
             if (m_Req.m_ChooseStart)
             {
                 ChooseStartTiles();
+                Lap("choosestart");
                 Log($"starting tiles chosen {sw.ElapsedMilliseconds} ms");
             }
             BuildTrendField();
@@ -153,85 +194,150 @@ namespace RandomMap.Generation
             if (m_Req.m_OwnConnections)
             {
                 // Routes are planned on the natural terrain, then the terrain is fitted to them.
+                Lap("fields1");
                 PlanConnections();
+                if (s_RouteDiag)
+                {
+                    m_Out.m_RouteDiag = new RouteDiagData { m_N = kRouteRes, m_H = m_RouteH, m_Hs = m_RouteHs, m_River = m_RouteRiver, m_RiverNear = m_RouteRiverNear, m_Lake = m_RouteLake, m_Wet = m_RouteWet };
+                }
+                Lap("planconnections");
                 BuildTrendField();
                 BuildStartFields();
                 BuildConstraintFields();
             }
+            Lap("fields2");
             Log($"control fields {sw.ElapsedMilliseconds} ms");
             BuildErosion();
+            Lap("erosion");
             Log($"erosion {sw.ElapsedMilliseconds} ms");
+            BuildSlopesAndSediment();
+            Lap("slopessediment");
             if (m_P.m_River)
             {
                 BuildTributaries();
+                Lap("tributaries");
+                ProtectCreekCorridors();
+                Lap("protectcreekcorridors");
                 Log($"tributaries {sw.ElapsedMilliseconds} ms");
             }
+            BakeSedimentIntoErosion();
 
             // The smooth noise layers on a node grid (LayerCache.cs), interpolated by the playable pass.
             float lcell = 2f * kHalf / kLNodes;
             BuildLayers(-kHalf, lcell, lod: false, skipInside: 0f);
+            Lap("layers");
             Log($"layer cache {sw.ElapsedMilliseconds} ms");
             if (Calibrate)
             {
-                // One thread: cost of a noise sample and a whole playable pixel (.NET 8 offline: ~11 ns, ~500 ns).
-                var cal = Stopwatch.StartNew();
-                float sink = 0f;
-                for (int i = 0; i < 2000000; i++)
-                {
-                    sink += m_NHills.Sample(i * 0.0137f, i * 0.0071f);
-                }
-                double nsSample = cal.Elapsed.TotalMilliseconds * 1e6 / 2000000;
-                cal.Restart();
-                for (int xi = 0; xi < 65536; xi++)
-                {
-                    sink += FinalHeight(-kHalf + ((xi % 4096) + 0.5f) * 3.5f, -kHalf + ((xi / 4096) * 256 + 0.5f) * 3.5f, false);
-                }
-                double nsExact = cal.Elapsed.TotalMilliseconds * 1e6 / 65536;
-                cal.Restart();
-                var cb = new LayerBuffers();
-                for (int xi = 0; xi < 65536; xi++)
-                {
-                    float x = -kHalf + ((xi % 4096) + 0.5f) * 3.5f, z = -kHalf + ((xi / 4096) * 256 + 0.5f) * 3.5f;
-                    if (xi % 4096 == 0)
-                    {
-                        LayerRow(-kHalf, lcell, z, cb.Row);
-                    }
-                    LayerPixel(cb.Row, -kHalf, lcell, x, cb.L);
-                    sink += FinalHeight(x, z, false, cb.L);
-                }
-                Log($"perf calibration: Noise.Sample {nsSample:F1} ns, FinalHeight {nsExact:F0} ns/px, from the layer cache " +
-                    $"{cal.Elapsed.TotalMilliseconds * 1e6 / 65536:F0} ns/px, on one thread (offline .NET 8 on this PC: 10.9 ns, 500 ns) [{sink:F0}]");
+                RunCalibration(lcell);
             }
 
             int res = m_Req.m_Resolution;
+            float[] heights = BuildPlayableHeights(res, lcell);
+            Log($"playable heights {sw.ElapsedMilliseconds} ms");
+            Lap("playableheights");
+
+            if (DebugRiver)
+            {
+                LogRiverDiagnostics();
+            }
+            DeStepRiverBanks(heights, res);
+            Lap("destep");
+            RunHydrology(heights, res);
+            if (!m_Req.Flag(Flags.NoDryBelowSeaRaise))
+            {
+                RaiseDryBelowSea(heights, res);
+            }
+            Lap("hydrology");
+            Log($"hydrology {sw.ElapsedMilliseconds} ms: {m_Out.m_Lakes.Count} lake sources");
+
+            m_Out.m_Resolution = res;
+            m_Out.m_Heights = heights;
+
+            LogCoasts();
+            BuildResources();
+            Lap("resources");
+            Log($"resources {sw.ElapsedMilliseconds} ms");
+
+            if (m_Req.m_WorldResolution > 0)
+            {
+                BuildWorld(heights, res);
+                Lap("world");
+                Log($"world map {sw.ElapsedMilliseconds} ms");
+            }
+            m_Layers = null;
+        }
+
+        private void LogCalibrateCpu()
+        {
+            System.Threading.ThreadPool.GetMinThreads(out int minW, out int minIo);
+            System.Threading.ThreadPool.GetMaxThreads(out int maxW, out int maxIo);
+            Log($"perf cpu: {Environment.ProcessorCount} logical processors; thread pool min {minW}/{minIo}, max {maxW}/{maxIo}; " +
+                $"runtime {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
+        }
+
+        private void RunCalibration(float lcell)
+        {
+            // Single-thread timing of a noise sample vs full FinalHeight vs layer-cached pixel.
+            var cal = Stopwatch.StartNew();
+            float sink = 0f;
+            for (int i = 0; i < 2000000; i++)
+            {
+                sink += m_NHills.Sample(i * 0.0137f, i * 0.0071f);
+            }
+            double nsSample = cal.Elapsed.TotalMilliseconds * 1e6 / 2000000;
+            cal.Restart();
+            for (int xi = 0; xi < 65536; xi++)
+            {
+                sink += FinalHeight(-kHalf + ((xi % 4096) + 0.5f) * 3.5f, -kHalf + ((xi / 4096) * 256 + 0.5f) * 3.5f);
+            }
+            double nsExact = cal.Elapsed.TotalMilliseconds * 1e6 / 65536;
+            cal.Restart();
+            var cb = new LayerBuffers();
+            for (int xi = 0; xi < 65536; xi++)
+            {
+                float x = -kHalf + ((xi % 4096) + 0.5f) * 3.5f, z = -kHalf + ((xi / 4096) * 256 + 0.5f) * 3.5f;
+                if (xi % 4096 == 0)
+                {
+                    LayerRow(-kHalf, lcell, z, cb.Row);
+                }
+                LayerPixel(cb.Row, -kHalf, lcell, x, cb.L);
+                sink += FinalHeight(x, z, cb.L);
+            }
+            Log($"perf calibration: Noise.Sample {nsSample:F1} ns, FinalHeight {nsExact:F0} ns/px, from the layer cache " +
+                $"{cal.Elapsed.TotalMilliseconds * 1e6 / 65536:F0} ns/px, on one thread [{sink:F0}]");
+        }
+
+        private float[] BuildPlayableHeights(int res, float lcell)
+        {
             var heights = new float[res * res];
             float sea = m_Req.m_SeaLevel;
             float lo = m_Req.m_MinHeight + 0.5f;
             float hi = m_Req.m_MaxHeight - 0.5f;
             float step = 2f * kHalf / res;
 
-            using (var buffers = new System.Threading.ThreadLocal<LayerBuffers>(() => new LayerBuffers()))
+            using var buffers = new System.Threading.ThreadLocal<LayerBuffers>(() => new LayerBuffers());
+            ParallelRows("playable heights", res, zi =>
             {
-                ParallelRows("playable heights", res, zi =>
+                LayerBuffers b = buffers.Value;
+                float z = -kHalf + (zi + 0.5f) * step;
+                LayerRow(-kHalf, lcell, z, b.Row);
+                int row = zi * res;
+                for (int xi = 0; xi < res; xi++)
                 {
-                    LayerBuffers b = buffers.Value;
-                    float z = -kHalf + (zi + 0.5f) * step;
-                    LayerRow(-kHalf, lcell, z, b.Row);
-                    int row = zi * res;
-                    for (int xi = 0; xi < res; xi++)
-                    {
-                        float x = -kHalf + (xi + 0.5f) * step;
-                        LayerPixel(b.Row, -kHalf, lcell, x, b.L);
-                        float h = FinalHeight(x, z, lod: false, b.L);
-                        h += sea;
-                        heights[row + xi] = h < lo ? lo : (h > hi ? hi : h);
-                    }
-                });
-            }
-            Log($"playable heights {sw.ElapsedMilliseconds} ms");
+                    float x = -kHalf + (xi + 0.5f) * step;
+                    LayerPixel(b.Row, -kHalf, lcell, x, b.L);
+                    float h = FinalHeight(x, z, b.L) + sea;
+                    heights[row + xi] = h < lo ? lo : (h > hi ? hi : h);
+                }
+            });
+            return heights;
+        }
 
+        private void LogRiverDiagnostics()
+        {
             // Diagnostics: where the ground under a creek moved after the creek was fitted to it.
-            if (DebugRiver && m_Creeks != null)
+            if (m_Creeks != null)
             {
                 for (int t = 0; t < m_Creeks.Count; t++)
                 {
@@ -240,56 +346,246 @@ namespace RandomMap.Generation
                     int wk = 0;
                     for (int k = 0; k < ck.N; k++)
                     {
-                        float d = FinalHeight(ck.X[k], ck.Z[k], false) - ck.Bed[k];
+                        float d = FinalHeight(ck.X[k], ck.Z[k]) - ck.Bed[k];
                         if (d < worst) { worst = d; wk = k; }
                     }
                     float ecx = (ck.X[wk] + kHalf) / kCtrlCell - 0.5f, ecz = (ck.Z[wk] + kHalf) / kCtrlCell - 0.5f;
                     {
                         float X = ck.X[wk], Z = ck.Z[wk];
                         RiverSample rv = SampleRiver(X, Z);
-                        float a = ShapeWith(X, Z, false, rv, true, null), b = TrendBesideRiver(X, Z, a, rv);
-                        float c = b - (m_Erosion != null ? Bilinear(m_Erosion, ecx, ecz) : 0f);
+                        float a = ShapeWith(X, Z, false, true, null), b = TrendBesideRiver(X, Z, a, rv);
+                        float c = b - (m_Erosion != null ? ErosionAt(ecx, ecz) : 0f);
                         float d = RiverCarve(c, rv), e = RavineCarve(X, Z, d), f = CreekCarve(X, Z, e);
-                        Log($"DBG   stages: shape {a:F1}, trend {b:F1}, eroded {c:F1}, river carve {d:F1}, ravine {e:F1}, creek {f:F1}, final {FinalHeight(X, Z, false):F1}; river d {rv.m_D:F0}");
+                        Log($"DBG   stages: shape {a:F1}, trend {b:F1}, eroded {c:F1}, river carve {d:F1}, ravine {e:F1}, creek {f:F1}, final {FinalHeight(X, Z):F1}; river d {rv.m_D:F0}");
                     }
                     Log($"DBG creek {t + 1}: final ground lowest {-worst:F1} m under its bed at ({ck.X[wk]:F0},{ck.Z[wk]:F0}), fitted to {ck.G[wk]:F1}, bed {ck.Bed[wk]:F1}");
                 }
             }
 
             // Diagnostics (Preview: DEBUG_RIVER=1 DBG_SEG="x0 z0 x1 z1"): the height pipeline's stages along a segment.
-            if (DebugRiver && Environment.GetEnvironmentVariable("DBG_SEG") is string seg)
+            if (Environment.GetEnvironmentVariable("DBG_SEG") is string seg)
             {
                 string[] q = seg.Split(' ');
                 var ci = System.Globalization.CultureInfo.InvariantCulture;
-                float ax = float.Parse(q[0], ci), az = float.Parse(q[1], ci), bx = float.Parse(q[2], ci), bz = float.Parse(q[3], ci);
-                for (int k = 0; k <= 16; k++)
+                if (q.Length < 4 || !float.TryParse(q[0], System.Globalization.NumberStyles.Float, ci, out float ax)
+                    || !float.TryParse(q[1], System.Globalization.NumberStyles.Float, ci, out float az)
+                    || !float.TryParse(q[2], System.Globalization.NumberStyles.Float, ci, out float bx)
+                    || !float.TryParse(q[3], System.Globalization.NumberStyles.Float, ci, out float bz))
                 {
-                    float x = ax + (bx - ax) * k / 16f, z = az + (bz - az) * k / 16f;
-                    RiverSample rv = SampleRiver(x, z);
-                    float shaped = ShapeWith(x, z, false, rv);
-                    float trended = TrendBesideRiver(x, z, shaped, rv);
-                    Log($"DBG seg {k}: natural {Shape(x, z, lod: false, river: false):F1}, with the river's valley {shaped:F1}, " +
-                        $"with road trends {trended:F1}, river cut {RiverCarve(trended, rv):F2}, final {FinalHeight(x, z, false):F2}; " +
-                        $"river d {rv.m_D:F1} w {rv.m_W:F1} surface {rv.m_Surface:F2} gorge {rv.m_Gorge:F2} head {rv.m_Head:F2}" +
-                        (m_HlMask != null ? $", head lake mask {HeadLakeField(m_HlMask, x, z):F2} deep {HeadLakeField(m_HlDeep, x, z):F2}" : ""));
+                    Log($"DBG_SEG ignored: want 'x0 z0 x1 z1' numbers, got '{seg}'");
+                }
+                else
+                {
+                    for (int k = 0; k <= 16; k++)
+                    {
+                        float x = ax + (bx - ax) * k / 16f, z = az + (bz - az) * k / 16f;
+                        RiverSample rv = SampleRiver(x, z);
+                        float shaped = ShapeWith(x, z, false);
+                        float trended = TrendBesideRiver(x, z, shaped, rv);
+                        Log($"DBG seg {k}: with the river's valley {shaped:F1}, " +
+                            $"with road trends {trended:F1}, river cut {RiverCarve(trended, rv):F2}, final {FinalHeight(x, z):F2}; " +
+                            $"river d {rv.m_D:F1} w {rv.m_W:F1} surface {rv.m_Surface:F2} gorge {rv.m_Gorge:F2} head {rv.m_Head:F2}" +
+                            (m_HlMask != null ? $", head lake mask {HeadLakeField(m_HlMask, x, z):F2} deep {HeadLakeField(m_HlDeep, x, z):F2}" : ""));
+                    }
                 }
             }
-            RunHydrology(heights, res);
-            Log($"hydrology {sw.ElapsedMilliseconds} ms: {m_Out.m_Lakes.Count} lake sources");
+        }
 
-            m_Out.m_Resolution = res;
-            m_Out.m_Heights = heights;
-
-            LogCoasts();
-            BuildResources(heights, res);
-            Log($"resources {sw.ElapsedMilliseconds} ms");
-
-            if (m_Req.m_WorldResolution > 0)
+        /// <summary>
+        /// One-pixel steps at the waterline alias on a 3.5 m grid: where the bank crosses the carve's profile on a
+        /// steep face (a cliff cut by the gorge), or where the nearest river segment changes under the profile (a
+        /// seam between pieces), the ground jumps 2-6 m in a single pixel — the sweep's river-bank-wall finding.
+        /// Spread each such step: the lower pixel rises by half the jump (the higher one is never lowered, so nothing
+        /// can end up under water). Same band and rule as that detector, except pixels beside a net (those are
+        /// net-cut-wall's) and the channel's own underwater walls. A step halved this way cannot fire the isolation
+        /// rule again and neither can its neighbours, so one pass is enough.
+        /// </summary>
+        private void DeStepRiverBanks(float[] heights, int res)
+        {
+            if (m_RvCount < 2 || m_RvSurf == null)
             {
-                BuildWorld(heights, res);
-                Log($"world map {sw.ElapsedMilliseconds} ms");
+                return;
             }
-            m_Layers = null;
+            float px = 2f * kHalf / res;
+            float sea = m_Req.m_SeaLevel;
+            var seen = new bool[res * res];
+            int spread = 0;
+            NetBuckets nets = BuildNetBuckets();
+            for (int i = 0; i < m_RvCount; i++)
+            {
+                float vx = m_RvX[i], vz = m_RvZ[i];
+                if (Math.Abs(vx) > kHalf - 100f || Math.Abs(vz) > kHalf - 100f)
+                {
+                    continue;
+                }
+                float reach = m_RvW[i] + 60f;
+                float waterTop = sea + m_RvSurf[i] + 0.3f;
+                int cx = (int)((vx + kHalf) / px), cz = (int)((vz + kHalf) / px), rr = (int)(reach / px) + 1;
+                for (int z = Math.Max(2, cz - rr); z <= Math.Min(res - 3, cz + rr); z++)
+                {
+                    for (int x = Math.Max(2, cx - rr); x <= Math.Min(res - 3, cx + rr); x++)
+                    {
+                        float qx = -kHalf + (x + 0.5f) * px, qz = -kHalf + (z + 0.5f) * px;
+                        float di = (qx - vx) * (qx - vx) + (qz - vz) * (qz - vz);
+                        float ex1 = qx - m_RvX[Math.Max(0, i - 1)], ez1 = qz - m_RvZ[Math.Max(0, i - 1)];
+                        float ex2 = qx - m_RvX[Math.Min(m_RvCount - 1, i + 1)], ez2 = qz - m_RvZ[Math.Min(m_RvCount - 1, i + 1)];
+                        if (i > 0 && ex1 * ex1 + ez1 * ez1 < di || i + 1 < m_RvCount && ex2 * ex2 + ez2 * ez2 < di)
+                        {
+                            continue;
+                        }
+                        int k = z * res + x;
+                        if (seen[k])
+                        {
+                            continue;
+                        }
+                        seen[k] = true;
+                        if (NearAnyNet(nets, qx, qz))
+                        {
+                            continue;
+                        }
+                        for (int axis = 0; axis < 2; axis++)
+                        {
+                            int s = axis == 0 ? 1 : res;
+                            float a = heights[k], b = heights[k + s];
+                            float d0 = Math.Abs(a - heights[k - s]), d1 = Math.Abs(b - a), d2 = Math.Abs(heights[k + 2 * s] - b);
+                            if (d1 <= 1.5f || d1 <= 3f * Math.Max(d0, d2) || Math.Max(a, b) <= waterTop)
+                            {
+                                continue;
+                            }
+                            float mid = 0.5f * (a + b);
+                            if (a < b)
+                            {
+                                heights[k] = mid;
+                            }
+                            else
+                            {
+                                heights[k + s] = mid;
+                            }
+                            spread++;
+                        }
+                    }
+                }
+            }
+            if (spread > 0)
+            {
+                Log($"bank anti-alias: {spread} one-pixel step(s) at the waterline spread over two pixels");
+            }
+        }
+
+        private const int kNetBuckets = 64;
+
+        /// <summary>Constraint indices per coarse cell, each constraint in every cell its box (grown by its footprint
+        /// radius HalfWidth + 40 m plus 1 m) touches; NearAnyNet then tests only the cell's list.</summary>
+        private sealed class NetBuckets
+        {
+            public List<int>[] m_Cells;
+            public float m_Size;
+        }
+
+        private sbyte m_RiverFlatCalm = -1;
+
+        /// <summary>
+        /// Flag river-flat-calm (opt-in): share of the fine noise (micro noise, dunes) kept in the river band on low-gradient
+        /// ground. The band is the smooth river field (m_SurfW, a few hundred m round the channel), the grade that of the river's
+        /// water level (m_SurfWL / m_SurfW over +-1 trace cell). Full noise off the band and on grade above ~1.2 %; below 0.5 %
+        /// fine noise is damped to zero inside full-weight cells. 1 when the flag is off or no river field exists yet.
+        /// </summary>
+        private float RiverFlatCalm(float x, float z)
+        {
+            float[] sw = m_SurfW;
+            if (sw == null)
+            {
+                return 1f;
+            }
+            sbyte cached = System.Threading.Volatile.Read(ref m_RiverFlatCalm);
+            if (cached < 0)
+            {
+                cached = (sbyte)(m_Req.Flag(Flags.RiverFlatCalm) ? 1 : 0);
+                System.Threading.Volatile.Write(ref m_RiverFlatCalm, cached);
+            }
+            if (cached == 0)
+            {
+                return 1f;
+            }
+            float fx = Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
+            float fz = Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
+            float w = BilinearN(sw, kTraceRes, fx, fz);
+            if (w < 1e-3f)
+            {
+                return 1f;
+            }
+            float[] lv = m_SurfWL;
+            float ax = Clamp(fx - 1f, 0f, kTraceRes - 1), bx = Clamp(fx + 1f, 0f, kTraceRes - 1);
+            float az = Clamp(fz - 1f, 0f, kTraceRes - 1), bz = Clamp(fz + 1f, 0f, kTraceRes - 1);
+            float wxa = BilinearN(sw, kTraceRes, ax, fz), wxb = BilinearN(sw, kTraceRes, bx, fz);
+            float wza = BilinearN(sw, kTraceRes, fx, az), wzb = BilinearN(sw, kTraceRes, fx, bz);
+            if (wxa < 1e-3f || wxb < 1e-3f || wza < 1e-3f || wzb < 1e-3f)
+            {
+                return 1f;
+            }
+            float gx = (BilinearN(lv, kTraceRes, bx, fz) / wxb - BilinearN(lv, kTraceRes, ax, fz) / wxa) / ((bx - ax) * kTraceCell);
+            float gz = (BilinearN(lv, kTraceRes, fx, bz) / wzb - BilinearN(lv, kTraceRes, fx, az) / wza) / ((bz - az) * kTraceCell);
+            float grade = (float)Math.Sqrt(gx * gx + gz * gz);
+            float calm = Math.Min(1f, w) * (1f - SmoothStep(0.005f, 0.012f, grade));
+            return 1f - calm;
+        }
+
+        private List<int>[] BuildConstraintBuckets(int bucketsPerSide, Func<Constraint, float> reachFor, out float bucketSize)
+        {
+            bucketSize = 2f * kHalf / bucketsPerSide;
+            var buckets = new List<int>[bucketsPerSide * bucketsPerSide];
+            List<Constraint> segs = m_Req.m_Constraints;
+            for (int s = 0; s < segs.Count; s++)
+            {
+                Constraint c = segs[s];
+                float r = reachFor(c);
+                int bx0 = Clamp((int)((Math.Min(c.m_X0, c.m_X1) - r + kHalf) / bucketSize), 0, bucketsPerSide - 1);
+                int bx1 = Clamp((int)((Math.Max(c.m_X0, c.m_X1) + r + kHalf) / bucketSize), 0, bucketsPerSide - 1);
+                int bz0 = Clamp((int)((Math.Min(c.m_Z0, c.m_Z1) - r + kHalf) / bucketSize), 0, bucketsPerSide - 1);
+                int bz1 = Clamp((int)((Math.Max(c.m_Z0, c.m_Z1) + r + kHalf) / bucketSize), 0, bucketsPerSide - 1);
+                for (int bz = bz0; bz <= bz1; bz++)
+                {
+                    for (int bx = bx0; bx <= bx1; bx++)
+                    {
+                        ref List<int> list = ref buckets[bz * bucketsPerSide + bx];
+                        (list ?? (list = new List<int>())).Add(s);
+                    }
+                }
+            }
+            return buckets;
+        }
+
+        private NetBuckets BuildNetBuckets()
+        {
+            List<int>[] cells = BuildConstraintBuckets(kNetBuckets, c => c.m_HalfWidth + 40f + 1f, out float size);
+            return new NetBuckets { m_Cells = cells, m_Size = size };
+        }
+
+        /// <summary>Whether a net's constraint runs within its footprint (mirrors the sweep's NearNet). Same boolean as
+        /// scanning every constraint: a constraint within its radius of the point has the point inside its grown box.</summary>
+        private bool NearAnyNet(NetBuckets nb, float x, float z)
+        {
+            List<int> list = nb.m_Cells[Clamp((int)((z + kHalf) / nb.m_Size), 0, kNetBuckets - 1) * kNetBuckets +
+                                        Clamp((int)((x + kHalf) / nb.m_Size), 0, kNetBuckets - 1)];
+            if (list == null)
+            {
+                return false;
+            }
+            List<Constraint> segs = m_Req.m_Constraints;
+            for (int k = 0; k < list.Count; k++)
+            {
+                Constraint c = segs[list[k]];
+                float dx = c.m_X1 - c.m_X0, dz = c.m_Z1 - c.m_Z0;
+                float len2 = dx * dx + dz * dz;
+                float t = len2 > 1e-6f ? Clamp(((x - c.m_X0) * dx + (z - c.m_Z0) * dz) / len2, 0f, 1f) : 0f;
+                float ex = c.m_X0 + t * dx - x, ez = c.m_Z0 + t * dz - z;
+                float r = c.m_HalfWidth + 40f;
+                if (ex * ex + ez * ez < r * r)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // ------------------------------------------------------------------ height function
@@ -320,15 +616,19 @@ namespace RandomMap.Generation
         }
 
         /// <summary>L: the layer cache's values at this point (ShapeWith), or null.</summary>
-        private float FinalHeight(float x, float z, bool lod, float[] L = null)
+        private float FinalHeight(float x, float z, float[] L = null)
         {
             RiverSample river = SampleRiver(x, z);
-            float h = TrendBesideRiver(x, z, ShapeWith(x, z, lod, river, true, L), river);
+            float h = TrendBesideRiver(x, z, ShapeWith(x, z, false, true, L), river);
             float cx = (x + kHalf) / kCtrlCell - 0.5f;
             float cz = (z + kHalf) / kCtrlCell - 0.5f;
             if (m_Erosion != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
             {
-                h -= Bilinear(m_Erosion, cx, cz);
+                h -= ErosionAt(cx, cz);
+            }
+            if (m_Sediment != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            {
+                h += BSplineN(m_Sediment, kCtrlRes, cx, cz);
             }
 
             float s = Bilinear(m_StartMask, cx, cz);
@@ -343,7 +643,7 @@ namespace RandomMap.Generation
             float gw = Bilinear(m_GroundW, cx, cz);
             if (gw > 0f)
             {
-                float t = Bilinear(m_GroundT, cx, cz);
+                float t = BilinearMasked(m_GroundT, m_GroundW, cx, cz);
                 h += (t - h) * gw;
             }
             // Bridge clearance and tunnel cover give way only on an at-grade road's own footprint, not its whole blend
@@ -363,7 +663,7 @@ namespace RandomMap.Generation
             float tw = Bilinear(m_TunnelW, cx, cz) * (1f - onRoad);
             if (tw > 0f)
             {
-                float floor = Bilinear(m_TunnelFloor, cx, cz);
+                float floor = BilinearMasked(m_TunnelFloor, m_TunnelW, cx, cz);
                 if (h < floor)
                 {
                     h += (floor - h) * tw;
@@ -371,14 +671,14 @@ namespace RandomMap.Generation
                     // profile bridges them).
                     if (m_P.m_River)
                     {
-                        h = Math.Min(h, Math.Max(RiverFillLimit(carved, river), carved));
+                        h += (Math.Min(h, Math.Max(RiverFillLimit(carved, river), carved)) - h) * (m_Req.Flag(Flags.NoTunnelClampFix) ? 1f : 1f - onRoad);
                     }
                 }
             }
             float ew = Bilinear(m_ElevW, cx, cz) * (1f - onRoad);
             if (ew > 0f)
             {
-                float cap = Bilinear(m_ElevCap, cx, cz);
+                float cap = BilinearMasked(m_ElevCap, m_ElevW, cx, cz);
                 if (h > cap)
                 {
                     h += (cap - h) * ew;
@@ -386,19 +686,15 @@ namespace RandomMap.Generation
             }
             // Likewise the ship-lane channel stops at a road's footprint (bridge ends at the shore).
             float ww = Bilinear(m_WaterW, cx, cz) * (1f - onRoad);
-            if (ww > 0f)
+            if (ww > 0f && h > kWaterCap)
             {
-                float cap = Bilinear(m_WaterCap, cx, cz);
-                if (h > cap)
-                {
-                    h += (cap - h) * ww;
-                }
+                h += (kWaterCap - h) * ww;
             }
             // Low bank along a flowing river: the land beside it stays at least 0.8 m above the water for 60 m, then
             // may fall at 1 in 4. Road pull, fitting and ship lanes could lower it below the water, and it spilled
             // sideways. Not on a road's footprint, in a ship lane, or on the sea-level stretch. Up the bank, no higher
             // than the bank's own slope (a one-pixel wall drew as a sawtooth on diagonal banks).
-            if (river.m_Has && river.m_Surface > 0.3f && river.m_D >= river.m_W && river.m_D < river.m_W + 260f)
+            if (river.m_Has && river.m_Surface > 0.3f && river.m_D >= river.m_W && river.m_D < river.m_W + kBankFade)
             {
                 float floor = Math.Min(river.m_Surface + 0.8f - 0.25f * Math.Max(0f, river.m_D - river.m_W - 60f),
                     RiverProfile(river.m_D, river.m_W, river.m_Surface, river.m_Head));
@@ -414,9 +710,9 @@ namespace RandomMap.Generation
             return h;
         }
 
-        /// <summary>The style's natural terrain, metres above sea level, before any fitting.</summary>
-        private float Shape(float x, float z, bool lod, bool river = true, bool bowls = true) =>
-            ShapeWith(x, z, lod, river ? SampleRiver(x, z) : default, bowls);
+        /// <summary>The style's terrain, metres above sea level, before any fitting. Has the river's valley once BuildValleyField has run.</summary>
+        private float Shape(float x, float z, bool lod, bool bowls = true) =>
+            ShapeWith(x, z, lod, bowls);
 
         /// <summary>
         /// ShapeWith's smooth noise layers one by one: the warped point (WarpX/Z), and the noise at it or at the plain
@@ -433,17 +729,29 @@ namespace RandomMap.Generation
                 case kLPlains: return m_NPlains.Fbm(px * 2.2f + 3.1f, pz * 2.2f - 1.3f, lod ? 3 : 4);
                 case kLHills: return m_NHills.FbmSum(qx * 4f + 1.7f, qz * 4f + 8.2f, 0, HillsCached(lod));
                 case kLMask: return m_NMask.Fbm(px * 0.9f + 9.1f, pz * 0.9f - 3.3f, 3);
-                case kLBody: return m_NRidge.Fbm(qx * 1.15f + 4.4f, qz * 1.15f - 6.6f, 3);
+                case kLBody: return m_FReliefRanges ? RangeBodyLayer(qx, qz) : m_NRidge.Fbm(qx * 1.15f + 4.4f, qz * 1.15f - 6.6f, 3);
                 case kLPlateau: return m_NPlateau.Fbm(qx * 0.8f - 13f, qz * 0.8f + 5f, 3);
                 case kLPlateauLevel: return m_NPlateau.Fbm(qx * 2.5f + 3f, qz * 2.5f - 8f, 2);
-                case kLRidge0: return m_NRidge.RidgedRaw(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, 0, 2.0f);
-                case kLRidge1: return m_NRidge.RidgedRaw(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, 1, 2.0f);
+                case kLRidge0:
+                {
+                    RidgeCoords(qx, qz, out float rx, out float rz);
+                    return m_NRidge.RidgedRaw(rx, rz, 0, 2.0f);
+                }
+                case kLRidge1:
+                {
+                    RidgeCoords(qx, qz, out float rx, out float rz);
+                    return m_NRidge.RidgedRaw(rx, rz, 1, 2.0f);
+                }
                 case kLBowl:
                 {
                     BowlCoords(qx, qz, out float bx, out float bz);
                     return m_NBowl.FbmSum(bx, bz, 0, BowlCached(lod));
                 }
                 case kLSeaMicro: return m_NMicro.Fbm(px * 6f, pz * 6f, 3);
+                case kLHard: return m_FNeedHardLayer ? HardnessAt(px * kHalf, pz * kHalf) : 0f;
+                case kLStructBelt: return m_FReliefStructure ? RangeBeltAt(qx, qz) : 0f;
+                case kLStructEscarp: return m_FReliefEscarpments ? EscarpmentLayer(qx, qz) : 0f;
+                case kLCoastDetail: return m_FNeedCoastDetail ? CoastDetailLayer(px, pz, qx, qz, lod) : 0f;
                 default: throw new ArgumentOutOfRangeException(nameof(k));
             }
         }
@@ -459,9 +767,6 @@ namespace RandomMap.Generation
             return (L[kLHills] + m_NHills.FbmSum(hx, hz, HillsCached(lod), lod ? 4 : 6)) / (lod ? kNorm4 : kNorm6);
         }
 
-        /// <summary>
-        /// Lake bowl noise (4 octaves); with L all of them (world map: the first two) from the cache.
-        /// </summary>
         /// <summary>
         /// Where the bowl noise is read. Glacial regions (Boreal, Subarctic, Fjords): stretched 1.9x along the ice's
         /// direction of flow, so the lakes lie long and parallel, as in Finland or Ontario; elsewhere as before.
@@ -481,6 +786,9 @@ namespace RandomMap.Generation
 
         private float m_BowlStretch = 1f, m_BowlCos = 1f, m_BowlSin;
 
+        /// <summary>
+        /// Lake bowl noise (4 octaves); with L all of them (world map: the first two) from the cache.
+        /// </summary>
         private float BowlNoise(float qx, float qz, bool lod, float[] L)
         {
             BowlCoords(qx, qz, out float bx, out float bz);
@@ -494,9 +802,12 @@ namespace RandomMap.Generation
         /// <summary>
         /// Ridged noise of the ranges (5 octaves, 4 on the world map); with L the first two from the cache.
         /// </summary>
-        private float RidgeNoise(float qx, float qz, bool lod, float[] L) =>
-            m_NRidge.RidgedFrom(qx * 1.7f + 17.3f, qz * 1.7f - 2.9f, lod ? 4 : 5, 2.0f, 0.38f,
+        private float RidgeNoise(float qx, float qz, bool lod, float[] L)
+        {
+            RidgeCoords(qx, qz, out float rx, out float rz);
+            return m_NRidge.RidgedFrom(rx, rz, lod ? 4 : 5, 2.0f, 0.38f,
                 L != null ? kRidgeCached : 0, L != null ? L[kLRidge0] : 0f, L != null ? L[kLRidge1] : 0f);
+        }
 
         /// <summary>
         /// Distance from the map centre (half-widths) on a rounded square (superellipse, power 3) through the
@@ -508,11 +819,18 @@ namespace RandomMap.Generation
             return MathF.Cbrt(ex * ex * ex + ez * ez * ez);
         }
 
+        // Rock-hardness relief shaping constants (opt-in hardness-erosion).
+        private const float kHardSummitFadeLo = 520f, kHardSummitFadeHi = 880f, kHardSummitFadeScale = 0.80f;
+        private const float kHardPivotLow = 0.46f, kHardPivotHigh = 0.62f;
+        private const float kHardOutcropHill = 0.14f, kHardOutcropBody = 0.08f;
+        private const float kHardResistBase = 0.84f, kHardResistSlope = 0.22f, kHardResistCrest = 0.06f;
+        private const float kHardScourGlacial = 3.5f, kHardPlainsFloor = 0.65f;
+
         /// <summary>
         /// bowls: false leaves out the lake bowls (the land a river crossing one is levelled from). L: the smooth
         /// layers here from the layer cache (the two big passes), or null to evaluate them.
         /// </summary>
-        private float ShapeWith(float x, float z, bool lod, in RiverSample river, bool bowls = true, float[] L = null)
+        private float ShapeWith(float x, float z, bool lod, bool bowls = true, float[] L = null)
         {
             StyleParams p = m_P;
             float px = x / kHalf;
@@ -522,11 +840,164 @@ namespace RandomMap.Generation
             float qz = L != null ? L[kLWarpZ] : Layer(kLWarpZ, px, pz, 0f, 0f, lod);
             float c = L != null ? L[kLCont] : Layer(kLCont, px, pz, qx, qz, lod);
 
+            float coastRock = 0f, coastDetail = 0f;
+            if (m_FNeedCoastDetail)
+            {
+                coastRock = Clamp(L != null ? L[kLHard] : Layer(kLHard, px, pz, qx, qz, lod), 0f, 1f);
+                coastDetail = L != null ? L[kLCoastDetail] : Layer(kLCoastDetail, px, pz, qx, qz, lod);
+            }
+            float land = BaseLand(x, z, px, pz, qx, qz, c, coastRock, coastDetail);
+
+            // The kind of shore near here (Coast.cs / CoastStructure.cs): cliffs rise from deep water, marsh stays a
+            // metre over the sea behind wide shallows, beaches are the gentle ramp between.
+            float cliff = 0f, marsh = 0f;
+            // Beyond -0.65 and 0.6 every kind gives the same height, so the band ends without a step.
+            if (p.m_Sea != SeaMode.None && land > -0.65f && land < 0.6f)
+            {
+                if (m_FCoastHeadlands)
+                {
+                    CoastKindFromGeology(x, z, coastRock, coastDetail, out cliff, out marsh);
+                }
+                else
+                {
+                    CoastKind(px, pz, out cliff, out marsh);
+                    if (m_FCoastMouths && m_HasSeaMouth)
+                    {
+                        float dm = Dist(x, z, m_MouthX, m_MouthZ);
+                        cliff *= SmoothStep(320f, 950f, dm);
+                        marsh = Math.Max(marsh, 0.65f * (1f - SmoothStep(180f, 720f, dm)));
+                    }
+                }
+            }
+
+            float h;
+            if (land >= 0f)
+            {
+                float e = SmoothStep(0f, 0.35f, land);
+                float rise = 1.5f * SmoothStep(0f, 0.02f, land);
+                if (cliff > 0f)
+                {
+                    float cliffRamp = m_FCoastHeadlands ? 0.036f : 0.008f;
+                    float cliffE = m_FCoastHeadlands ? 0.15f + 0.20f * SmoothStep(300f, 750f, p.m_MtnAmp) : 0.15f;
+                    e += (SmoothStep(0f, cliffE, land) - e) * cliff;
+                    // The cliff's height sinks back inland (between land 0.15 and 0.6), unseen behind the relief.
+                    // Do not stretch the fade with m_CliffH (caused terrain spikes on flat coasts and islands).
+                    rise += cliff * m_CliffH * SmoothStep(0f, cliffRamp, land) * (1f - SmoothStep(0.15f, 0.6f, land));
+                }
+                if (marsh > 0f)
+                {
+                    e += (SmoothStep(0.06f, 0.4f, land) - e) * marsh;
+                    rise -= 0.5f * marsh * SmoothStep(0f, 0.02f, land);
+                }
+                float plains = (0.5f + 0.5f * (L != null ? L[kLPlains] : Layer(kLPlains, px, pz, qx, qz, lod))) * p.m_PlainsAmp;
+                float hn = 0.5f + 0.5f * HillsNoise(qx, qz, lod, L);
+                float hills;
+                if (m_FHardnessErosion || m_FReliefStructure)
+                {
+                    // Broader rolling upland envelope (higher hypsometric mass like real dissected hills/valleys)
+                    // that branching dendritic erosion carves downward into spurs and V-valleys instead of isolated mounds.
+                    float up = SmoothStep(0.10f, 0.84f, hn);
+                    hills = (0.30f * (float)Math.Pow(hn, 1.6) + 0.70f * up * (1.14f - 0.14f * up)) * p.m_HillAmp;
+                }
+                else
+                {
+                    hills = (float)Math.Pow(hn, 1.6) * p.m_HillAmp;
+                }
+
+                float maskNoise = L != null ? L[kLMask] : Layer(kLMask, px, pz, qx, qz, lod);
+                float mm = 0.5f + 0.5f * maskNoise + p.m_MtnBias;
+                float structBelt = 0f;
+                if (m_FReliefStructure)
+                {
+                    structBelt = Clamp(L != null ? L[kLStructBelt] : Layer(kLStructBelt, px, pz, qx, qz, lod), 0f, 1f);
+                    if (m_FReliefRanges && m_RangeStrength > 0.001f)
+                    {
+                        // Match default mm's mean/spread so Coast/RiverValley/Hilly don't inflate into extra alpine peaks.
+                        float rangeMm = 0.24f + 0.50f * structBelt + 0.24f * maskNoise + p.m_MtnBias;
+                        mm += (rangeMm - mm) * (kRangeMaskBlend * m_RangeStrength);
+                    }
+                }
+                float mask = SmoothStep(p.m_MtnLo, p.m_MtnHi, mm);
+                float startKeep = StartClearFactor(px, pz);
+                mask *= startKeep;
+                float mtn = 0f, mtnBody = 0f;
+                if (mask > 0.001f)
+                {
+                    mtn = MountainHeight(qx, qz, lod, L, out mtnBody) * p.m_MtnAmp * mask;
+                }
+                float totalRelief;
+                if (m_FReliefStructure)
+                {
+                    float escarpH = m_FReliefEscarpments ? Math.Max(0f, L != null ? L[kLStructEscarp] : Layer(kLStructEscarp, px, pz, qx, qz, lod)) : 0f;
+                    totalRelief = ApplyReliefStructure(qx, qz, structBelt, escarpH, hn, startKeep, plains, hills, mtn);
+                }
+                else
+                {
+                    totalRelief = plains + hills + mtn;
+                }
+                if (m_FHardnessErosion)
+                {
+                    float rock = Clamp(L != null ? L[kLHard] : Layer(kLHard, px, pz, qx, qz, lod), 0f, 1f);
+                    totalRelief = ApplyHardnessRelief(rock, plains, mtnBody, hn, mask, startKeep, totalRelief);
+                }
+                h = rise + e * Clamp(m_Req.m_Hilliness, 0.5f, 2f) * totalRelief;
+
+                if (p.m_Bowls && bowls)
+                {
+                    float b = BowlNoise(qx, qz, lod, L);
+                    if (b > p.m_BowlThreshold)
+                    {
+                        h -= (b - p.m_BowlThreshold) * p.m_BowlDepth * e;
+                    }
+                }
+                if (m_LandShape != null)
+                {
+                    // Drainage-shaped land delta (StreamPower.cs), <= 0. Faded out over the first 0.05 of land (~330 m)
+                    // at the shore so coastal cells drained to sea do not step against the sea branch.
+                    h += SmoothStep(0f, 0.05f, land) * BSplineN(m_LandShape, kTraceRes,
+                        Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1),
+                        Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1));
+                }
+                if (m_HydroBase != null)
+                {
+                    // Steady-state stream-power land minus noise land (HydroBase.cs), same fade at the shore.
+                    h += SmoothStep(0f, 0.05f, land) * BSplineN(m_HydroBase, kTraceRes,
+                        Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1),
+                        Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1));
+                }
+                if (!lod)
+                {
+                    // Finest octave 46 m across (was 39 m at *45).
+                    float calmKeep = RiverFlatCalm(x, z);
+                    h += m_NMicro.Fbm(px * 38f, pz * 38f, 3) * 1.6f * SmoothStep(0f, 4f, h) * calmKeep;
+                    if (m_Landform != 0)
+                    {
+                        // Dunes or drumlins on the open low land, fading out on hills and mountains and at the water.
+                        h += Landform(x, z) * e * (1f - mask) * (1f - SmoothStep(0.45f, 0.75f, hn)) * SmoothStep(0f, 4f, h) * calmKeep;
+                    }
+                }
+            }
+            else
+            {
+                h = SeaBedHeight(-land, cliff, marsh, px, pz, qx, qz, lod, L);
+            }
+
+            return ApplyRiverValleyAndLakes(x, z, h, bowls);
+        }
+
+        private float BaseLand(float x, float z, float px, float pz, float qx, float qz, float c, float coastRock = 0f, float coastDetail = 0f)
+        {
+            StyleParams p = m_P;
             float land;
             switch (p.m_Sea)
             {
                 case SeaMode.Island when p.m_Archipelago:
                 {
+                    if (m_FCoastArchipelago)
+                    {
+                        land = ArchipelagoLand(px, pz, qx, qz, c, coastRock, coastDetail);
+                        break;
+                    }
                     // Distance inside the nearest island's shore in quarter half-widths (1.8 km), the same for every
                     // island, so the sea between islands is as shallow as the gap is narrow. Only a third of the domain
                     // warp: the full warp pushed islands apart and widened channels.
@@ -540,11 +1011,7 @@ namespace RandomMap.Generation
                         float rz = (-dx * p.m_IsleSin[i] + dz * p.m_IsleCos[i]) * p.m_IsleAspect[i];
                         land = Math.Max(land, (p.m_IsleR[i] - (float)Math.Sqrt(rx * rx + rz * rz)) / 0.25f);
                     }
-                    land += p.m_ContAmp * c;
-                    float far = Math.Max(Math.Abs(px), Math.Abs(pz));
-                    land -= SmoothStep(1.6f, 3f, far) * 1.5f;
-                    land -= SmoothStep(0.74f, 0.98f, RoundedFar(px, pz, qx, qz)) * 1.5f;
-                    land -= SmoothStep(0.9f, 0.99f, far) * 1.5f;
+                    land = FadeIslandEdges(land + p.m_ContAmp * c, px, pz, qx, qz);
                     break;
                 }
                 case SeaMode.Island:
@@ -554,19 +1021,24 @@ namespace RandomMap.Generation
                     float rx = (dx * p.m_RotCos + dz * p.m_RotSin) / p.m_AspectX;
                     float rz = (-dx * p.m_RotSin + dz * p.m_RotCos) / p.m_AspectZ;
                     float d = (float)Math.Sqrt(rx * rx + rz * rz);
-                    land = 1f - d / p.m_IslandRadius + p.m_ContAmp * c;
-                    float far = Math.Max(Math.Abs(px), Math.Abs(pz));
-                    land -= SmoothStep(1.6f, 3f, far) * 1.5f;
                     // A real island: open sea all round inside the map, never land running off the edge. Faded by a
                     // rounded, warped distance so a big island keeps an irregular shore instead of the map's square.
-                    land -= SmoothStep(0.74f, 0.98f, RoundedFar(px, pz, qx, qz)) * 1.5f;
-                    land -= SmoothStep(0.9f, 0.99f, far) * 1.5f;
+                    float baseIsland = 1f - d / p.m_IslandRadius + p.m_ContAmp * c;
+                    if (m_FCoastHeadlands)
+                    {
+                        baseIsland = ApplyCoastHeadlands(baseIsland, px, pz, coastRock, coastDetail);
+                    }
+                    land = FadeIslandEdges(baseIsland, px, pz, qx, qz);
                     break;
                 }
                 case SeaMode.Coast:
                 {
                     float s = qx * p.m_SeaDirX + qz * p.m_SeaDirZ;
                     land = (p.m_CoastShift - s) * 1.1f + p.m_ContAmp * c;
+                    if (m_FCoastHeadlands)
+                    {
+                        land = ApplyCoastHeadlands(land, px, pz, coastRock, coastDetail);
+                    }
                     break;
                 }
                 default:
@@ -574,84 +1046,50 @@ namespace RandomMap.Generation
                     break;
             }
 
-            if (m_Inlets != null)
-            {
-                land = InletLand(x, z, land);
-            }
+            return m_Inlets != null ? InletLand(x, z, land) : land;
+        }
 
-            // The kind of shore near here (Coast.cs): cliffs rise straight from deep water, marsh stays a metre over the
-            // sea for a few hundred metres behind wide shallows, beaches are the gentle ramp between.
-            float cliff = 0f, marsh = 0f;
-            // Beyond -0.65 and 0.6 every kind gives the same height, so the band ends without a step.
-            if (p.m_Sea != SeaMode.None && land > -0.65f && land < 0.6f)
-            {
-                CoastKind(px, pz, out cliff, out marsh);
-            }
+        private static float FadeIslandEdges(float land, float px, float pz, float qx, float qz)
+        {
+            float far = Math.Max(Math.Abs(px), Math.Abs(pz));
+            land -= SmoothStep(1.6f, 3f, far) * 1.5f;
+            land -= SmoothStep(0.74f, 0.98f, RoundedFar(px, pz, qx, qz)) * 1.5f;
+            land -= SmoothStep(0.9f, 0.99f, far) * 1.5f;
+            return land;
+        }
 
-            float h;
-            if (land >= 0f)
-            {
-                float e = SmoothStep(0f, 0.35f, land);
-                float rise = 1.5f * SmoothStep(0f, 0.02f, land);
-                if (cliff > 0f)
-                {
-                    e += (SmoothStep(0f, 0.15f, land) - e) * cliff;
-                    // The cliff's height sinks back over ~3 km inland (1 %), unseen behind the relief.
-                    rise += cliff * m_CliffH * SmoothStep(0f, 0.008f, land) * (1f - SmoothStep(0.15f, 0.6f, land));
-                }
-                if (marsh > 0f)
-                {
-                    e += (SmoothStep(0.06f, 0.4f, land) - e) * marsh;
-                    rise -= 0.5f * marsh * SmoothStep(0f, 0.02f, land);
-                }
-                float plains = (0.5f + 0.5f * (L != null ? L[kLPlains] : Layer(kLPlains, px, pz, qx, qz, lod))) * p.m_PlainsAmp;
-                float hn = 0.5f + 0.5f * HillsNoise(qx, qz, lod, L);
-                float hills = (float)Math.Pow(hn, 1.6) * p.m_HillAmp;
+        private float ApplyHardnessRelief(float rock, float plains, float mtnBody, float hn, float mask, float startKeep, float totalRelief)
+        {
+            // Operate on totalRelief - plains so Phase 7 structural relief (ranges, foothills, basins, escarpments) is preserved.
+            float upland = Math.Max(0f, totalRelief - plains);
+            float bodyEnv = mtnBody * m_P.m_MtnAmp * mask;
+            float hillEnv = m_P.m_HillAmp * (0.28f + 0.72f * SmoothStep(0.16f, 0.68f, hn));
+            // Taper upward crest boost on high summits so 900+ m peaks never clip against m_MaxHeight.
+            float highDamp = 1f - kHardSummitFadeScale * SmoothStep(kHardSummitFadeLo, kHardSummitFadeHi, upland);
+            float pivot = kHardPivotLow * highDamp + kHardPivotHigh * (1f - highDamp);
+            float outcrop = (kHardOutcropHill * hillEnv + kHardOutcropBody * bodyEnv) * (rock - pivot);
+            float resist = (kHardResistBase + kHardResistSlope * rock) + kHardResistCrest * rock * highDamp;
+            float shapedUpland = Math.Max(0f, upland * resist + outcrop);
+            // Gentle broad glacial scour only on glaciated shield lowlands; zero grooves on normal plains.
+            float glacialScour = m_BowlStretch > 1f
+                ? kHardScourGlacial * SmoothStep(5f, 22f, totalRelief) * (1f - rock) * (1f - SmoothStep(40f, 140f, upland))
+                : 0f;
+            float shapedTotal = Math.Max(kHardPlainsFloor * plains, plains - glacialScour + shapedUpland);
+            return totalRelief + (shapedTotal - totalRelief) * startKeep;
+        }
 
-                float mm = 0.5f + 0.5f * (L != null ? L[kLMask] : Layer(kLMask, px, pz, qx, qz, lod)) + p.m_MtnBias;
-                float mask = SmoothStep(p.m_MtnLo, p.m_MtnHi, mm);
-                if (p.m_StartRadius > 0f)
-                {
-                    float sdx = px - p.m_StartX;
-                    float sdz = pz - p.m_StartZ;
-                    float ds = (float)Math.Sqrt(sdx * sdx + sdz * sdz) - p.m_StartRadius;
-                    mask *= SmoothStep(p.m_StartClearIn, p.m_StartClearOut, ds);
-                }
-                float mtn = 0f;
-                if (mask > 0.001f)
-                {
-                    mtn = MountainHeight(qx, qz, lod, L) * p.m_MtnAmp * mask;
-                }
-                h = rise + e * m_Req.m_Hilliness * (plains + hills + mtn);
+        private float SeaBedHeight(float dl, float cliff, float marsh, float px, float pz, float qx, float qz, bool lod, float[] L)
+        {
+            // Shallows 0.03 wide (200 m); 0.1 off a marsh (tidal flats), 0.01 under a cliff with deep water close in.
+            float shelf = 0.03f + 0.07f * marsh - 0.02f * cliff;
+            float h = -2.5f * SmoothStep(0f, shelf, dl) - 68f * SmoothStep(shelf, 0.6f - 0.3f * cliff, dl);
+            // Sea-floor bumps only past the shallows, so a marsh's tidal flats hold no enclosed pockets.
+            h += 5f * (L != null ? L[kLSeaMicro] : Layer(kLSeaMicro, px, pz, qx, qz, lod)) * SmoothStep(shelf, shelf + 0.17f, dl);
+            return h;
+        }
 
-                if (p.m_Bowls && bowls)
-                {
-                    float b = BowlNoise(qx, qz, lod, L);
-                    if (b > p.m_BowlThreshold)
-                    {
-                        h -= (b - p.m_BowlThreshold) * p.m_BowlDepth * e;
-                    }
-                }
-                if (!lod)
-                {
-                    h += m_NMicro.Fbm(px * 45f, pz * 45f, 3) * 1.6f * SmoothStep(0f, 4f, h);
-                    if (m_Landform != 0)
-                    {
-                        // Dunes or drumlins on the open low land, fading out on hills and mountains and at the water.
-                        h += Landform(x, z) * e * (1f - mask) * (1f - SmoothStep(0.45f, 0.75f, hn)) * SmoothStep(0f, 4f, h);
-                    }
-                }
-            }
-            else
-            {
-                float dl = -land;
-                // Shallows 0.03 wide (200 m); 0.1 off a marsh (tidal flats), 0.01 under a cliff with deep water close in.
-                float shelf = 0.03f + 0.07f * marsh - 0.02f * cliff;
-                h = -2.5f * SmoothStep(0f, shelf, dl) - 68f * SmoothStep(shelf, 0.6f - 0.3f * cliff, dl);
-                // Sea-floor bumps only past the shallows, so a marsh's tidal flats hold no enclosed pockets.
-                h += 5f * (L != null ? L[kLSeaMicro] : Layer(kLSeaMicro, px, pz, qx, qz, lod)) * SmoothStep(shelf, shelf + 0.17f, dl);
-            }
-
+        private float ApplyRiverValleyAndLakes(float x, float z, float h, bool bowls)
+        {
             if (m_ValleyF != null)
             {
                 // The valley: relief flattens towards the river down to a floodplain a little above its water: flat out
@@ -684,7 +1122,7 @@ namespace RandomMap.Generation
             if (bowls && m_TlMask != null)
             {
                 // The lake a river flowing in ends in, and the ridge that holds it (TryTerminalLake).
-                h = TerminalLake(x, z, h);
+                h = ApplyTerminalLake(x, z, h);
             }
             return h;
         }
@@ -695,10 +1133,10 @@ namespace RandomMap.Generation
         /// plateau (heights above a level squeezed into a rolling table top). Plain ridged fBm packed the ranges with
         /// needles.
         /// </summary>
-        private float MountainHeight(float qx, float qz, bool lod, float[] L)
+        private float MountainHeight(float qx, float qz, bool lod, float[] L, out float body)
         {
             StyleParams p = m_P;
-            float body = SmoothStep(-0.35f + p.m_MtnCover, 0.55f + p.m_MtnCover, L != null ? L[kLBody] : Layer(kLBody, 0f, 0f, qx, qz, lod));
+            body = SmoothStep(-0.35f + p.m_MtnCover, 0.55f + p.m_MtnCover, L != null ? L[kLBody] : Layer(kLBody, 0f, 0f, qx, qz, lod));
             if (body <= 0f)
             {
                 return 0f;
@@ -726,12 +1164,6 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// The river's channel. Below the mouth it sits under sea level, so the sea fills it from the map edge; above
-        /// the mouth it follows the river's rising surface.
-        /// </summary>
-        private float RiverCarve(float x, float z, float h) => RiverCarve(h, SampleRiver(x, z));
-
-        /// <summary>
         /// Channel and bank profile at a sample. Beyond 60-100 m of the channel, level, width and head factor come from
         /// the smooth fields (m_SurfW); the nearest piece's values stepped at bends and left cliffs. w and head: values
         /// used.
@@ -757,6 +1189,8 @@ namespace RandomMap.Generation
             return RiverProfile(d, w, surface, head, gorge, rough);
         }
 
+        private const float kLongFadeFrom = 270f, kLongFadeTo = 340f;
+
         private float RiverCarve(float h, in RiverSample river)
         {
             float d = river.m_D;
@@ -776,8 +1210,11 @@ namespace RandomMap.Generation
             // a spring the bluffs come in over the first kilometre (m_Head), and none behind it, or they cut a
             // horseshoe into the hillside. The bank at the water stays. Uses the straight distance from the spring,
             // which has no seams.
-            float fromSpring = m_RvSpring ? Dist(river.m_X, river.m_Z, m_RvX[0], m_RvZ[0]) : float.MaxValue;
-            float bluff = 1f + (SmoothStep(0f, 1000f, fromSpring) - 1f) * SmoothStep(w + 10f, w + 60f, d);
+            float fromSpring = m_RvSpring && m_RvCount > 0 ? Dist(river.m_X, river.m_Z, m_RvX[0], m_RvZ[0]) : float.MaxValue;
+            bool longFade = !m_Req.Flag(Flags.NoBluffFadeLong);
+            // Apply the long fade only beyond kLongFadeFrom..kLongFadeTo of the spring; near it keep the short fade (no head slot).
+            float lf = longFade ? SmoothStep(kLongFadeFrom, kLongFadeTo, fromSpring) : 0f;
+            float bluff = 1f + (SmoothStep(0f, 1000f, fromSpring) - 1f) * SmoothStep(w + 10f + 50f * lf, w + 60f + 100f * lf, d);
             // A gorge's walls reach further up (a 300 m ridge is cut 400 m out from the floor).
             return h + (cut - h) * (1f - SmoothStep(w + kBankFade + 0.8f * kGorgeReach * gorge, w + kBankReach + kGorgeReach * gorge, d)) * bluff;
         }
@@ -875,469 +1312,6 @@ namespace RandomMap.Generation
         {
             float h = Math.Max(k - Math.Abs(a - b), 0f) / k;
             return Math.Min(a, b) - h * h * k * 0.25f;
-        }
-
-        // ------------------------------------------------------------------ control fields
-
-        private void BuildStartFields()
-        {
-            int n = kCtrlRes;
-            var inside = new bool[n * n];
-            foreach (float[] poly in m_Req.m_StartAreas)
-            {
-                float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
-                for (int i = 0; i < poly.Length; i += 2)
-                {
-                    minX = Math.Min(minX, poly[i]);
-                    maxX = Math.Max(maxX, poly[i]);
-                    minZ = Math.Min(minZ, poly[i + 1]);
-                    maxZ = Math.Max(maxZ, poly[i + 1]);
-                }
-                int x0 = Math.Max(0, (int)((minX + kHalf) / kCtrlCell) - 1);
-                int x1 = Math.Min(n - 1, (int)((maxX + kHalf) / kCtrlCell) + 1);
-                int z0 = Math.Max(0, (int)((minZ + kHalf) / kCtrlCell) - 1);
-                int z1 = Math.Min(n - 1, (int)((maxZ + kHalf) / kCtrlCell) + 1);
-                for (int zi = z0; zi <= z1; zi++)
-                {
-                    float z = -kHalf + (zi + 0.5f) * kCtrlCell;
-                    for (int xi = x0; xi <= x1; xi++)
-                    {
-                        float x = -kHalf + (xi + 0.5f) * kCtrlCell;
-                        if (PointInPolygon(poly, x, z))
-                        {
-                            inside[zi * n + xi] = true;
-                        }
-                    }
-                }
-            }
-
-            m_StartDist = ChamferDistance(inside, n, kCtrlCell);
-            m_StartMask = new float[n * n];
-            for (int i = 0; i < m_StartMask.Length; i++)
-            {
-                m_StartMask[i] = 1f - SmoothStep(0f, 450f, m_StartDist[i]);
-            }
-
-            // The starting area keeps its natural altitude (not sunk into a bowl) with the relief flattened round it,
-            // and always stays a few metres above the sea.
-            double sum = 0;
-            int count = 0;
-            for (int i = 0; i < inside.Length; i += 3)
-            {
-                if (inside[i])
-                {
-                    float sx = -kHalf + (i % n + 0.5f) * kCtrlCell, sz = -kHalf + (i / n + 0.5f) * kCtrlCell;
-                    sum += ApplyTrend(sx, sz, Shape(sx, sz, lod: true));
-                    count++;
-                }
-            }
-            m_StartLevel = Math.Max(6f, count > 0 ? (float)(sum / count) : 6f);
-            Log($"starting area: {count * 3} control cells, level {m_StartLevel:F1} m above sea");
-        }
-
-        private float m_StartLevel = 6f;
-
-        private float StartTarget(float h) => Math.Max(4f, m_StartLevel + (h - m_StartLevel) * 0.3f);
-
-        private void BuildConstraintFields()
-        {
-            int n = kCtrlRes;
-            m_GroundW = new float[n * n];
-            m_GroundT = new float[n * n];
-            m_ElevW = new float[n * n];
-            m_ElevCap = new float[n * n];
-            m_TunnelW = new float[n * n];
-            m_TunnelFloor = new float[n * n];
-            m_WaterW = new float[n * n];
-            m_WaterCap = new float[n * n];
-            m_RoadMask = new float[n * n];
-            m_CutFloor = new float[n * n];
-            for (int i = 0; i < m_CutFloor.Length; i++)
-            {
-                m_CutFloor[i] = float.MaxValue;
-            }
-
-            List<Constraint> segs = m_Req.m_Constraints;
-            if (segs.Count == 0)
-            {
-                return;
-            }
-
-            const float kReach = 1100f;
-            const int kBuckets = 64;
-            float bucketSize = 2f * kHalf / kBuckets;
-            var buckets = new List<int>[kBuckets * kBuckets];
-            for (int s = 0; s < segs.Count; s++)
-            {
-                Constraint c = segs[s];
-                int bx0 = Clamp((int)((Math.Min(c.m_X0, c.m_X1) - kReach + kHalf) / bucketSize), 0, kBuckets - 1);
-                int bx1 = Clamp((int)((Math.Max(c.m_X0, c.m_X1) + kReach + kHalf) / bucketSize), 0, kBuckets - 1);
-                int bz0 = Clamp((int)((Math.Min(c.m_Z0, c.m_Z1) - kReach + kHalf) / bucketSize), 0, kBuckets - 1);
-                int bz1 = Clamp((int)((Math.Max(c.m_Z0, c.m_Z1) + kReach + kHalf) / bucketSize), 0, kBuckets - 1);
-                for (int bz = bz0; bz <= bz1; bz++)
-                {
-                    for (int bx = bx0; bx <= bx1; bx++)
-                    {
-                        ref List<int> list = ref buckets[bz * kBuckets + bx];
-                        (list ?? (list = new List<int>())).Add(s);
-                    }
-                }
-            }
-
-            bool island = m_P.m_Sea == SeaMode.Island;
-            Parallel.For(0, n, zi =>
-            {
-                float z = -kHalf + (zi + 0.5f) * kCtrlCell;
-                for (int xi = 0; xi < n; xi++)
-                {
-                    float x = -kHalf + (xi + 0.5f) * kCtrlCell;
-                    List<int> list = buckets[Clamp((int)((z + kHalf) / bucketSize), 0, kBuckets - 1) * kBuckets +
-                                             Clamp((int)((x + kHalf) / bucketSize), 0, kBuckets - 1)];
-                    if (list == null)
-                    {
-                        continue;
-                    }
-
-                    float natural = float.NaN;
-                    float gMax = 0f, gSumW = 0f, gSumWT = 0f, roadMask = 0f;
-                    float eW = 0f, eCap = 0f, tW = 0f, tFloor = 0f, wW = 0f, cutFloor = float.MaxValue;
-                    for (int k = 0; k < list.Count; k++)
-                    {
-                        Constraint c = segs[list[k]];
-                        float d = SegmentDistance(c, x, z, out float t);
-                        if (d > kReach)
-                        {
-                            continue;
-                        }
-                        float y = c.m_Y0 + (c.m_Y1 - c.m_Y0) * t;
-                        switch (c.m_Kind)
-                        {
-                            case ConstraintKind.Ground:
-                            {
-                                if (d < c.m_HalfWidth + 30f)
-                                {
-                                    roadMask = 1f;
-                                }
-                                if (float.IsNaN(natural))
-                                {
-                                    natural = NaturalCtrlHeight(x, z) + m_Req.m_SeaLevel;
-                                }
-                                // Over open water (islands) the fill stays a narrow causeway.
-                                bool causeway = island && natural < m_Req.m_SeaLevel;
-                                float inner = c.m_HalfWidth + (causeway ? 6f : 15f);
-                                float diff = Math.Abs(natural - y);
-                                // A cut (land above the road) gets wider, gentler sides than a fill: steep cut walls
-                                // render as bare rock.
-                                float blend = causeway ? Clamp(diff * 1.0f, 40f, 150f)
-                                    : natural > y ? Clamp(diff * 6f, 200f, 1000f)
-                                    : Clamp(diff * 3.5f, 150f, 800f);
-                                float w = 1f - SmoothStep(inner, inner + blend, d);
-                                if (w > 0f)
-                                {
-                                    gMax = Math.Max(gMax, w);
-                                    // Inverse-distance weighting: on a road its own height wins, even with another road
-                                    // at a different height nearby.
-                                    float dd = Math.Max(0f, d - c.m_HalfWidth) + 10f;
-                                    float wi = w * w / (dd * dd);
-                                    gSumW += wi;
-                                    gSumWT += wi * y;
-                                }
-                                break;
-                            }
-                            case ConstraintKind.Elevated:
-                            {
-                                float w = 1f - SmoothStep(c.m_HalfWidth + 20f, c.m_HalfWidth + 170f, d);
-                                float cap = y - 8f;
-                                if (w > eW || (w == eW && cap < eCap))
-                                {
-                                    eW = w;
-                                    eCap = cap;
-                                }
-                                break;
-                            }
-                            case ConstraintKind.Tunnel:
-                            {
-                                float w = 1f - SmoothStep(c.m_HalfWidth + 30f, c.m_HalfWidth + 230f, d);
-                                float floor = y + (c.m_Cover > 0f ? c.m_Cover : 15f);
-                                if (w > tW || (w == tW && floor > tFloor))
-                                {
-                                    tW = w;
-                                    tFloor = floor;
-                                }
-                                break;
-                            }
-                            case ConstraintKind.Cut:
-                            {
-                                if (d < c.m_HalfWidth + 20f)
-                                {
-                                    cutFloor = Math.Min(cutFloor, y);
-                                }
-                                break;
-                            }
-                            case ConstraintKind.Water:
-                            {
-                                float w = 1f - SmoothStep(110f, 360f, d);
-                                wW = Math.Max(wW, w);
-                                break;
-                            }
-                        }
-                    }
-
-                    int idx = zi * n + xi;
-                    if (gSumW > 0f)
-                    {
-                        m_GroundW[idx] = gMax;
-                        m_GroundT[idx] = gSumWT / gSumW - m_Req.m_SeaLevel;
-                    }
-                    m_RoadMask[idx] = roadMask;
-                    m_CutFloor[idx] = cutFloor < float.MaxValue ? cutFloor - m_Req.m_SeaLevel : float.MaxValue;
-                    m_ElevW[idx] = eW;
-                    m_ElevCap[idx] = eCap - m_Req.m_SeaLevel;
-                    m_TunnelW[idx] = tW;
-                    m_TunnelFloor[idx] = tFloor - m_Req.m_SeaLevel;
-                    m_WaterW[idx] = wW;
-                    m_WaterCap[idx] = -10f;
-                }
-            });
-        }
-
-        /// <summary>Shape plus start-area and river adjustments, without fitting; used to size blends.</summary>
-        private float NaturalCtrlHeight(float x, float z)
-        {
-            RiverSample river = SampleRiver(x, z);
-            float h = TrendBesideRiver(x, z, ShapeWith(x, z, true, river), river);
-            float cx = (x + kHalf) / kCtrlCell - 0.5f;
-            float cz = (z + kHalf) / kCtrlCell - 0.5f;
-            float s = Bilinear(m_StartMask, cx, cz);
-            if (s > 0f)
-            {
-                h += (StartTarget(h) - h) * s;
-            }
-            return RavineCarve(x, z, RiverCarve(h, river));
-        }
-
-        // ------------------------------------------------------------------ world map
-
-        private void BuildWorld(float[] heights, int res)
-        {
-            int wres = m_Req.m_WorldResolution;
-            var world = new float[wres * wres];
-            float wstep = 2f * GenRequest.kWorldHalf / wres;
-            float sea = m_Req.m_SeaLevel;
-            float lo = m_Req.m_MinHeight + 0.5f;
-            float hi = m_Req.m_MaxHeight - 0.5f;
-
-            // World pixels inside the playable square copy the playable result, so both maps agree.
-            float ratio = (float)res / (2f * kHalf);
-            // The layer cache again, over the world at 56 m with the world map's octaves; nodes well inside the
-            // playable square are skipped (they copy the playable heights).
-            const float wcell = 2f * GenRequest.kWorldHalf / kLNodes;
-            BuildLayers(-GenRequest.kWorldHalf, wcell, lod: true, skipInside: kHalf - 3f * wcell);
-            using var buffers = new System.Threading.ThreadLocal<LayerBuffers>(() => new LayerBuffers());
-            ParallelRows("world map", wres, zi =>
-            {
-                LayerBuffers b = buffers.Value;
-                float z = -GenRequest.kWorldHalf + (zi + 0.5f) * wstep;
-                LayerRow(-GenRequest.kWorldHalf, wcell, z, b.Row);
-                for (int xi = 0; xi < wres; xi++)
-                {
-                    float x = -GenRequest.kWorldHalf + (xi + 0.5f) * wstep;
-                    float h;
-                    if (Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
-                    {
-                        h = AverageBlock(heights, res, (x - wstep * 0.5f + kHalf) * ratio, (z - wstep * 0.5f + kHalf) * ratio, wstep * ratio);
-                    }
-                    else
-                    {
-                        RiverSample river = SampleRiver(x, z);
-                        LayerPixel(b.Row, -GenRequest.kWorldHalf, wcell, x, b.L);
-                        h = RiverCarve(TrendBesideRiver(x, z, ShapeWith(x, z, true, river, true, b.L), river), river) + sea;
-                        h = h < lo ? lo : (h > hi ? hi : h);
-                    }
-                    world[zi * wres + xi] = h;
-                }
-            });
-            m_Out.m_WorldResolution = wres;
-            m_Out.m_WorldHeights = world;
-            if (m_Req.m_BackdropWaterResolution > 0)
-            {
-                BuildBackdropWater(m_Req.m_BackdropWaterResolution);
-            }
-        }
-
-        /// <summary>
-        /// The river beyond the map edge, for the game's coarse water layer outside the map: without it an inflowing
-        /// river starts at the border in a dry bed. (Below the mouth the sea fills it anyway.)
-        /// </summary>
-        private void BuildBackdropWater(int bres)
-        {
-            var water = new float[bres * bres];
-            float cell = 2f * GenRequest.kWorldHalf / bres;
-            float sea = m_Req.m_SeaLevel;
-            int wet = 0;
-            for (int i = 0; i < water.Length; i++)
-            {
-                water[i] = float.MinValue;
-            }
-            if (m_P.m_River)
-            {
-                Parallel.For(0, bres, zi =>
-                {
-                    float z = -GenRequest.kWorldHalf + (zi + 0.5f) * cell;
-                    for (int xi = 0; xi < bres; xi++)
-                    {
-                        float x = -GenRequest.kWorldHalf + (xi + 0.5f) * cell;
-                        if (Math.Abs(x) < kHalf - cell && Math.Abs(z) < kHalf - cell)
-                        {
-                            continue;
-                        }
-                        // Half a cell wider than the channel, so even a narrow river is a line of cells.
-                        float rs = RiverSurfaceAt(x, z, 0.5f * cell);
-                        if (!float.IsNaN(rs) && rs > 0.3f)
-                        {
-                            water[zi * bres + xi] = sea + rs;
-                        }
-                    }
-                });
-                foreach (float w in water)
-                {
-                    if (w > float.MinValue)
-                    {
-                        wet++;
-                    }
-                }
-            }
-            m_Out.m_BackdropWaterResolution = bres;
-            m_Out.m_BackdropWater = water;
-            Log($"river outside the map: {wet} water cells of {cell:F0} m");
-        }
-
-        private static float AverageBlock(float[] heights, int res, float fx, float fz, float size)
-        {
-            int x0 = Clamp((int)fx, 0, res - 1);
-            int z0 = Clamp((int)fz, 0, res - 1);
-            int s = Math.Max(1, (int)size);
-            float sum = 0f;
-            int count = 0;
-            for (int z = z0; z < Math.Min(res, z0 + s); z++)
-            {
-                for (int x = x0; x < Math.Min(res, x0 + s); x++)
-                {
-                    sum += heights[z * res + x];
-                    count++;
-                }
-            }
-            return count > 0 ? sum / count : heights[z0 * res + x0];
-        }
-
-        // ------------------------------------------------------------------ helpers
-
-        internal static float SmoothStep(float a, float b, float x)
-        {
-            float t = (x - a) / (b - a);
-            t = t < 0f ? 0f : (t > 1f ? 1f : t);
-            return t * t * (3f - 2f * t);
-        }
-
-        internal static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-
-        internal static float Clamp(float v, float lo, float hi) => v < lo ? lo : (v > hi ? hi : v);
-
-        internal static float Bilinear(float[] grid, float fx, float fz)
-        {
-            int n = kCtrlRes;
-            if (fx < 0f) fx = 0f;
-            if (fz < 0f) fz = 0f;
-            if (fx > n - 1) fx = n - 1;
-            if (fz > n - 1) fz = n - 1;
-            int x0 = (int)fx;
-            int z0 = (int)fz;
-            int x1 = x0 + 1 < n ? x0 + 1 : x0;
-            int z1 = z0 + 1 < n ? z0 + 1 : z0;
-            float tx = fx - x0;
-            float tz = fz - z0;
-            float a = grid[z0 * n + x0] + (grid[z0 * n + x1] - grid[z0 * n + x0]) * tx;
-            float b = grid[z1 * n + x0] + (grid[z1 * n + x1] - grid[z1 * n + x0]) * tx;
-            return a + (b - a) * tz;
-        }
-
-        private static float SegmentDistance(in Constraint c, float x, float z, out float t)
-        {
-            float dx = c.m_X1 - c.m_X0;
-            float dz = c.m_Z1 - c.m_Z0;
-            float len2 = dx * dx + dz * dz;
-            t = len2 > 1e-4f ? ((x - c.m_X0) * dx + (z - c.m_Z0) * dz) / len2 : 0f;
-            t = t < 0f ? 0f : (t > 1f ? 1f : t);
-            float px = c.m_X0 + dx * t - x;
-            float pz = c.m_Z0 + dz * t - z;
-            return (float)Math.Sqrt(px * px + pz * pz);
-        }
-
-        private static bool PointInPolygon(float[] poly, float x, float z)
-        {
-            bool inside = false;
-            int count = poly.Length / 2;
-            for (int i = 0, j = count - 1; i < count; j = i++)
-            {
-                float xi = poly[2 * i], zi = poly[2 * i + 1];
-                float xj = poly[2 * j], zj = poly[2 * j + 1];
-                if ((zi > z) != (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi)
-                {
-                    inside = !inside;
-                }
-            }
-            return inside;
-        }
-
-        /// <summary>Two-pass 3-4 chamfer distance (metres) to the nearest true cell.</summary>
-        internal static float[] ChamferDistance(bool[] inside, int n, float cell)
-        {
-            const float kBig = 1e9f;
-            var d = new float[n * n];
-            bool any = false;
-            for (int i = 0; i < d.Length; i++)
-            {
-                d[i] = inside[i] ? 0f : kBig;
-                any |= inside[i];
-            }
-            if (!any)
-            {
-                return d;
-            }
-            float a = cell, b = cell * 1.4142f;
-            for (int z = 0; z < n; z++)
-            {
-                for (int x = 0; x < n; x++)
-                {
-                    int i = z * n + x;
-                    float v = d[i];
-                    if (x > 0) v = Math.Min(v, d[i - 1] + a);
-                    if (z > 0)
-                    {
-                        v = Math.Min(v, d[i - n] + a);
-                        if (x > 0) v = Math.Min(v, d[i - n - 1] + b);
-                        if (x < n - 1) v = Math.Min(v, d[i - n + 1] + b);
-                    }
-                    d[i] = v;
-                }
-            }
-            for (int z = n - 1; z >= 0; z--)
-            {
-                for (int x = n - 1; x >= 0; x--)
-                {
-                    int i = z * n + x;
-                    float v = d[i];
-                    if (x < n - 1) v = Math.Min(v, d[i + 1] + a);
-                    if (z < n - 1)
-                    {
-                        v = Math.Min(v, d[i + n] + a);
-                        if (x < n - 1) v = Math.Min(v, d[i + n + 1] + b);
-                        if (x > 0) v = Math.Min(v, d[i + n - 1] + b);
-                    }
-                    d[i] = v;
-                }
-            }
-            return d;
         }
     }
 }

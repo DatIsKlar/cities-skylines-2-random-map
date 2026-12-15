@@ -1,5 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- Optional, untracked: machine-local settings such as GameDir. Imported first, so it wins over the default below. -->
+  <Import Project="$(MSBuildThisFileDirectory)Local.props" Condition="Exists('$(MSBuildThisFileDirectory)Local.props')" />
+
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>RandomMap</AssemblyName>
@@ -9,8 +12,8 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <!-- Game assemblies come straight from the install (the official toolchain is Windows-only).
-         Override with: dotnet build -p:GameDir="/path/to/Cities Skylines II" -->
-    <GameDir Condition="'$(GameDir)' == ''">/NEW-DRIVE/SteamLibrary/steamapps/common/Cities Skylines II</GameDir>
+         Override with: dotnet build -p:GameDir="/path/to/Cities Skylines II", or set GameDir in an untracked Local.props. -->
+    <GameDir Condition="'$(GameDir)' == ''">/path/to/Cities Skylines II</GameDir>
     <HarmonyDll Condition="'$(HarmonyDll)' == ''">$(GameDir)/BepInEx/core/0Harmony.dll</HarmonyDll>
     <GameManagedDir>$(GameDir)/Cities2_Data/Managed</GameManagedDir>
   </PropertyGroup>
@@ -22,6 +25,7 @@
   <ItemGroup Condition="'$(DevBuild)' != 'true'">
     <Compile Remove="Systems/RandomMapAutoTestSystem.cs" />
     <Compile Remove="Systems/RandomMapAutoTestMenu.cs" />
+    <Compile Remove="Systems/RandomMapAutoTestReload.cs" />
   </ItemGroup>
 
   <ItemGroup>

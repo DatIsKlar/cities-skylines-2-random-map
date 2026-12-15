@@ -11,84 +11,6 @@ using RandomMap.Generation;
 
 namespace RandomMap
 {
-    /// <summary>A random map the player has asked for, waiting for its base map to finish loading.</summary>
-    public sealed class PendingMap
-    {
-        public MapStyle m_Style;
-        public int m_Seed;
-        public string m_TemplateName;
-        /// <summary>Custom style only: the mix's parts, as set when the game was started.</summary>
-        public SeaChoice m_Sea;
-        public LandChoice m_Land;
-        public RiverChoice m_River;
-        public LakeChoice m_Lakes;
-        /// <summary>Region (climate, trees, terrain tendencies) as set when the game was started; Random rolled by the generator.</summary>
-        public RegionChoice m_Region;
-        public StreamChoice m_Streams;
-        /// <summary>Also the new city's map name, which is how the load system recognises it.</summary>
-        public string m_DisplayName;
-    }
-
-    public static class RandomMapState
-    {
-        public static PendingMap Pending;
-
-        /// <summary>Stage 2 test switch, set only by the dev-build self-test.</summary>
-        public static bool ExperimentRebuildConnections;
-
-        /// <summary>Stage 2: build the mod's own connections (self-test keyword "own" for now).</summary>
-        public static bool OwnConnections;
-
-        /// <summary>Points the self-test re-measures in game once the map is running.</summary>
-        public static readonly List<CheckPoint> LastChecks = new List<CheckPoint>();
-
-        /// <summary>Where the last random map's river enters the map or rises (x, z), or null.</summary>
-        public static float[] LastRiverInflow;
-
-        /// <summary>
-        /// Deepest point of the last map's head or end lake and its level above sea (x, z, level), or null.
-        /// </summary>
-        public static float[] LastRiverLake;
-        /// <summary>A point on the first tributary (x, z, water height), or null without one.</summary>
-        public static float[] LastCreek;
-
-        /// <summary>
-        /// The last map's planned water for the self-test table: (kind 0 = lake/river source, 1 = river line point
-        /// every 500 m; x; z; planned absolute surface).
-        /// </summary>
-        public static readonly List<float[]> LastWaterPlan = new List<float[]>();
-
-        /// <summary>Where the last random map's railway crosses over the avenue (x, z), or null.</summary>
-        public static float[] LastRailCrossing;
-
-        /// <summary>Centre of the last random map's chosen starting tiles (x, z), or null when the base map's were kept.</summary>
-        public static float[] LastStartCentre;
-    }
-
-    public enum CheckKind
-    {
-        Sea,
-        Lake,
-        Dry,
-        Road,
-        /// <summary>On the river channel between sources: should hold water.</summary>
-        River,
-        /// <summary>150 m beside the river: should stay dry (no flooding).</summary>
-        Bank,
-        /// <summary>On a tributary's channel: should hold some water.</summary>
-        Creek,
-        /// <summary>50 m beside a tributary: should stay dry.</summary>
-        CreekBank,
-    }
-
-    public struct CheckPoint
-    {
-        public CheckKind m_Kind;
-        public float m_X, m_Z;
-        /// <summary>Road: the road's ground height; Sea/Lake: the expected water surface.</summary>
-        public float m_Y;
-    }
-
     /// <summary>
     /// Adds the random entry to the new-game map list (default maps tab). It is a copy of a default map's info, so
     /// starting it loads that map as the base; the load system then swaps the terrain before the city starts.
@@ -98,19 +20,13 @@ namespace RandomMap
         public const string kIdPrefix = "RandomMap.";
 
         /// <summary>
-        /// The one "Random Map" entry; what it makes is the generator panel's choice (RandomMapSetting.Preset and the
-        /// custom parts).
+        /// The one "Random Map" entry; what it makes is the generator panel's choice (RandomMapSetting.Preset — synonym
+        /// for MapStyle in settings/UI/locale, kept as "Preset" for .coc and UI binding compatibility — and the custom parts).
         /// </summary>
         public const string kGeneratorId = kIdPrefix + "Generator";
 
         /// <summary>Set by the self-test's "own" keyword so the option cannot switch it off for that run.</summary>
         public static bool s_ForcedOwn;
-
-        public static readonly MapStyle[] kStyles =
-        {
-            MapStyle.Surprise, MapStyle.Island, MapStyle.Archipelago, MapStyle.Coast, MapStyle.RiverValley, MapStyle.Mountains, MapStyle.Lakes,
-            MapStyle.Custom,
-        };
 
         private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<List<MapInfo>>> s_MapsBinding =
             AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<List<MapInfo>>>("m_MapsBinding");
@@ -125,7 +41,7 @@ namespace RandomMap
             {
                 case MapStyle.RiverValley: return "River Valley";
                 case MapStyle.Surprise: return "Surprise Me";
-                case MapStyle.Custom: return "Custom Mix";
+                case MapStyle.Custom: return "Custom";
                 default: return style.ToString();
             }
         }
@@ -284,6 +200,13 @@ namespace RandomMap
                 return;
             }
 
+            List<MapInfo> templates = GetTemplates();
+            if (templates.Count == 0)
+            {
+                Mod.Log.Warn("No default maps available as a base; starting the listed map unchanged.");
+                return;
+            }
+
             int seed;
             if (Mod.Settings == null)
             {
@@ -295,13 +218,6 @@ namespace RandomMap
                 seed = Mod.Settings.UpcomingSeed();
                 Mod.Settings.NextSeed = RandomMapSetting.RollSeed();
                 Mod.Settings.ApplyAndSave();
-            }
-
-            List<MapInfo> templates = GetTemplates();
-            if (templates.Count == 0)
-            {
-                Mod.Log.Warn("No default maps available as a base; starting the listed map unchanged.");
-                return;
             }
             MapInfo t = PickTemplate(templates, seed, forDisplay: false);
             MapInfo chosen = MakeEntry(args.mapId, entry.displayName, t);

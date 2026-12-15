@@ -19,6 +19,7 @@ namespace RandomMap.Systems
     /// NetCourse, which GenerateNodesSystem / GenerateEdgesSystem turn into nodes and edges next frame. Nodes on the
     /// map edge get Game.Net.OutsideConnection automatically, and the prefab's RequireOutsideConnection sub-objects
     /// add the markers. Deleting works like ApplyNetSystem for a bulldozed net: Deleted on the edge and its nodes.
+    /// Nothing is deleted before every replacement has been ordered, so an error on the way leaves the base map's nets.
     /// </summary>
     public partial class RandomMapLoadSystem
     {
@@ -30,11 +31,19 @@ namespace RandomMap.Systems
             public string m_Kind;
         }
 
+        /// <summary>What <see cref="ReplaceBaseConnections"/> will delete, and what to log once it has.</summary>
+        private struct BaseRemoval
+        {
+            public List<NetRecord> m_Records;
+            public NativeList<Entity> m_Delete;
+            public string m_PylonReport, m_Report;
+        }
+
         /// <summary>
-        /// Deletes every road, track, ship lane and power line of the base map (edges and the nodes only they use) and
-        /// returns what they were, for rebuilding or logging.
+        /// Finds every road, track, ship lane and power line of the base map (edges and the nodes only they use) and
+        /// what goes with them, and records what they were, for rebuilding or logging. Changes nothing.
         /// </summary>
-        private List<NetRecord> RemoveBaseConnections()
+        private BaseRemoval FindBaseConnections()
         {
             var records = new List<NetRecord>();
             var edgesToDelete = new HashSet<Entity>();
@@ -144,17 +153,62 @@ namespace RandomMap.Systems
                     }
                 }
             }
-            EntityManager.AddComponent<Deleted>(deleteList.AsArray());
-            deleteList.Dispose();
-
+            // Objects owned by a removed base net (power-line pylons are sub-objects of the line's nodes and edges,
+            // lamps and signs likewise) are removed with it so none is left standing where the new connections run.
+            // Only owners from deletedNets qualify; this query excludes Edge/Node so entries are disjoint from deleteList.
+            int owned = 0, pylons = 0;
+            using (EntityQuery q = EntityManager.CreateEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<Owner>(), ComponentType.ReadOnly<Game.Objects.Transform>(), ComponentType.ReadOnly<PrefabRef>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Edge>(), ComponentType.ReadOnly<Node>() },
+            }))
+            using (NativeArray<Entity> objects = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity o in objects)
+                {
+                    if (!deletedNets.Contains(EntityManager.GetComponentData<Owner>(o).m_Owner))
+                    {
+                        continue;
+                    }
+                    deleteList.Add(o);
+                    owned++;
+                    string pn = m_PrefabSystem.GetPrefabName(EntityManager.GetComponentData<PrefabRef>(o).m_Prefab);
+                    if (pn != null && pn.IndexOf("pylon", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        pylons++;
+                    }
+                }
+            }
             var parts = new List<string>();
             foreach (var kv in kinds)
             {
                 parts.Add($"{kv.Key} x{kv.Value}");
             }
-            Mod.Log.Info($"  connections removed: {edgesToDelete.Count} edges, {nodes.Count - keptNodes} nodes ({keptNodes} shared nodes kept), {attached} objects on them: " +
-                         string.Join(", ", parts));
-            return records;
+            return new BaseRemoval
+            {
+                m_Records = records,
+                m_Delete = deleteList,
+                m_PylonReport = $"  removed {pylons} base pylons ({owned} objects owned by the removed base nets in all)",
+                m_Report = $"  connections removed: {edgesToDelete.Count} edges, {nodes.Count - keptNodes} nodes ({keptNodes} shared nodes kept), {attached} objects on them: " +
+                           string.Join(", ", parts),
+            };
+        }
+
+        /// <summary>
+        /// Orders the nets recorded in <paramref name="ecb"/>, then deletes the base map's. Call it only with every
+        /// order recorded. Both take effect before the game next updates, so the new nets are built with the old ones
+        /// already gone.
+        /// </summary>
+        private void ReplaceBaseConnections(EntityCommandBuffer ecb, BaseRemoval removal)
+        {
+#if DEV_BUILD
+            ForcedFailure("nets-replace");
+#endif
+            ecb.Playback(EntityManager);
+            RandomMapCleanupSystem.ArmCleanup();
+            EntityManager.AddComponent<Deleted>(removal.m_Delete.AsArray());
+            Mod.Log.Info(removal.m_PylonReport);
+            Mod.Log.Info(removal.m_Report);
         }
 
         private float2 Elevation2(Entity e)
@@ -204,76 +258,88 @@ namespace RandomMap.Systems
         /// </summary>
         private void BuildPlannedConnections(GenResult res)
         {
-            List<NetRecord> removed = RemoveBaseConnections();
-            // A four-lane highway to the map edge, like the vanilla maps' connections; city roads only as a fallback.
-            Entity road = FindPrefab("RoadPrefab", "Highway Twoway - 4 lanes", "Large Road Divided", "Large Road", "Medium Road Divided", "Medium Road");
-            Entity rail = FindPrefab("TrackPrefab", "Double Train Track");
-            Entity ship = FindPrefab("WaterwayPrefab", "Wide Seaway", "Medium Seaway");
-            Entity power = FindPrefab("PowerLinePrefab", "High-voltage Line");
-            // Fall back on whatever the base map used.
-            foreach (NetRecord r in removed)
-            {
-                if (rail == Entity.Null && r.m_Kind == "track") rail = r.m_Prefab;
-                if (ship == Entity.Null && r.m_Kind == "ship lane") ship = r.m_Prefab;
-                if (power == Entity.Null && r.m_Kind == "power line") power = r.m_Prefab;
-                if (road == Entity.Null && r.m_Kind == "road") road = r.m_Prefab;
-            }
-
+            BaseRemoval removal = FindBaseConnections();
             var ecb = new EntityCommandBuffer(Allocator.Temp);
-            int seed = 1;
-            var built = new List<string>();
-            foreach (PlannedNet net in res.m_Planned)
+            try
             {
-                Entity prefab = net.m_Kind == PlannedKind.Road ? road
-                    : net.m_Kind == PlannedKind.Rail ? rail
-                    : net.m_Kind == PlannedKind.Ship ? ship
-                    : power;
-                if (prefab == Entity.Null || net.Count < 2)
+                // A four-lane highway to the map edge, like the vanilla maps' connections; city roads only as a fallback.
+                Entity road = FindPrefab("RoadPrefab", "Highway Twoway - 4 lanes", "Large Road Divided", "Large Road", "Medium Road Divided", "Medium Road");
+                Entity rail = FindPrefab("TrackPrefab", "Double Train Track");
+                Entity ship = FindPrefab("WaterwayPrefab", "Wide Seaway", "Medium Seaway");
+                Entity power = FindPrefab("PowerLinePrefab", "High-voltage Line");
+                // Fall back on whatever the base map used.
+                foreach (NetRecord r in removal.m_Records)
                 {
-                    Mod.Log.Warn($"  no prefab for planned {net.m_Kind}; not built");
-                    continue;
+                    if (rail == Entity.Null && r.m_Kind == "track") rail = r.m_Prefab;
+                    if (ship == Entity.Null && r.m_Kind == "ship lane") ship = r.m_Prefab;
+                    if (power == Entity.Null && r.m_Kind == "power line") power = r.m_Prefab;
+                    if (road == Entity.Null && r.m_Kind == "road") road = r.m_Prefab;
                 }
-                int count = net.Count;
-                var pos = new float3[count];
-                var elev = new float[count];
-                int bridges = 0, tunnels = 0;
-                for (int i = 0; i < count; i++)
+
+                int seed = 1;
+                var built = new List<string>();
+                foreach (PlannedNet net in res.m_Planned)
                 {
-                    float ground = SampleHeights(res, net.m_X[i], net.m_Z[i]);
-                    float y = net.m_Y[i];
-                    float e;
-                    if (net.m_Kind == PlannedKind.Ship)
+                    Entity prefab = net.m_Kind == PlannedKind.Road ? road
+                        : net.m_Kind == PlannedKind.Rail ? rail
+                        : net.m_Kind == PlannedKind.Ship ? ship
+                        : power;
+                    if (prefab == Entity.Null || net.Count < 2)
                     {
-                        e = 0f;
+                        Mod.Log.Error($"  planned {net.m_Kind} connection NOT built ({(prefab == Entity.Null ? "no prefab for it" : "too few points")}); " +
+                                      "that outside connection is missing on this map");
+                        continue;
                     }
-                    else if (net.m_Kind == PlannedKind.Power || net.m_Mode[i] == 0)
+                    int count = net.Count;
+                    var pos = new float3[count];
+                    var elev = new float[count];
+                    int bridges = 0, tunnels = 0;
+                    for (int i = 0; i < count; i++)
                     {
-                        y = ground;
-                        e = 0f;
+                        float ground = SampleHeights(res, net.m_X[i], net.m_Z[i]);
+                        float y = net.m_Y[i];
+                        float e;
+                        if (net.m_Kind == PlannedKind.Ship)
+                        {
+                            e = 0f;
+                        }
+                        else if (net.m_Kind == PlannedKind.Power || net.m_Mode[i] == 0)
+                        {
+                            y = ground;
+                            e = 0f;
+                        }
+                        else
+                        {
+                            // Bridge or tunnel by the planned mode, measured against the final ground.
+                            e = y - ground;
+                            if (net.m_Mode[i] > 0) bridges++; else tunnels++;
+                        }
+                        pos[i] = new float3(net.m_X[i], y, net.m_Z[i]);
+                        elev[i] = e;
                     }
-                    else
+                    for (int i = 0; i + 1 < count; i++)
                     {
-                        // Bridge or tunnel by the planned mode, measured against the final ground.
-                        e = y - ground;
-                        if (net.m_Mode[i] > 0) bridges++; else tunnels++;
+                        float3 t0 = (pos[Math.Min(i + 1, count - 1)] - pos[Math.Max(i - 1, 0)]) * (i == 0 ? 1f : 0.5f);
+                        float3 t1 = (pos[Math.Min(i + 2, count - 1)] - pos[i]) * (i + 2 >= count ? 1f : 0.5f);
+                        var curve = new Bezier4x3(pos[i], pos[i] + t0 / 3f, pos[i + 1] - t1 / 3f, pos[i + 1]);
+                        float em = 0.5f * (elev[i] + elev[i + 1]);
+                        BuildNet(ecb, prefab, curve, new float2(elev[i]), new float2(elev[i + 1]), new float2(em), seed++);
                     }
-                    pos[i] = new float3(net.m_X[i], y, net.m_Z[i]);
-                    elev[i] = e;
+                    built.Add($"{net.m_Kind} {m_PrefabSystem.GetPrefabName(prefab)}: {count - 1} pieces, {bridges} bridge / {tunnels} tunnel points");
                 }
-                for (int i = 0; i + 1 < count; i++)
+                if (res.m_Planned.Count > 0 && built.Count == 0)
                 {
-                    float3 t0 = (pos[Math.Min(i + 1, count - 1)] - pos[Math.Max(i - 1, 0)]) * (i == 0 ? 1f : 0.5f);
-                    float3 t1 = (pos[Math.Min(i + 2, count - 1)] - pos[i]) * (i + 2 >= count ? 1f : 0.5f);
-                    var curve = new Bezier4x3(pos[i], pos[i] + t0 / 3f, pos[i + 1] - t1 / 3f, pos[i + 1]);
-                    float em = 0.5f * (elev[i] + elev[i + 1]);
-                    BuildNet(ecb, prefab, curve, new float2(elev[i]), new float2(elev[i + 1]), new float2(em), seed++);
+                    Mod.Log.Error("  no planned connections could be built; keeping the base map's connections");
+                    return;
                 }
-                built.Add($"{net.m_Kind} {m_PrefabSystem.GetPrefabName(prefab)}: {count - 1} pieces, {bridges} bridge / {tunnels} tunnel points");
+                ReplaceBaseConnections(ecb, removal);
+                Mod.Log.Info("  own connections ordered: " + (built.Count == 0 ? "(none)" : string.Join("; ", built)));
             }
-            ecb.Playback(EntityManager);
-            ecb.Dispose();
-            RandomMapCleanupSystem.s_FramesToWait = 5;
-            Mod.Log.Info("  own connections ordered: " + (built.Count == 0 ? "(none)" : string.Join("; ", built)));
+            finally
+            {
+                ecb.Dispose();
+                if (removal.m_Delete.IsCreated) removal.m_Delete.Dispose();
+            }
         }
 
         private Entity FindPrefab(string type, params string[] names)
@@ -289,20 +355,28 @@ namespace RandomMap.Systems
             return Entity.Null;
         }
 
+#if DEV_BUILD
         /// <summary>Test: delete the base map's connections and order identical ones from code.</summary>
         private void RebuildBaseConnectionsExperiment()
         {
-            List<NetRecord> records = RemoveBaseConnections();
+            BaseRemoval removal = FindBaseConnections();
             var ecb = new EntityCommandBuffer(Allocator.Temp);
-            int seed = 12345;
-            foreach (NetRecord r in records)
+            try
             {
-                BuildNet(ecb, r.m_Prefab, r.m_Curve, r.m_StartElevation, r.m_EndElevation, r.m_Elevation, seed++);
+                int seed = 12345;
+                foreach (NetRecord r in removal.m_Records)
+                {
+                    BuildNet(ecb, r.m_Prefab, r.m_Curve, r.m_StartElevation, r.m_EndElevation, r.m_Elevation, seed++);
+                }
+                ReplaceBaseConnections(ecb, removal);
+                Mod.Log.Info($"  connections re-ordered from code: {removal.m_Records.Count} net pieces (experiment)");
             }
-            ecb.Playback(EntityManager);
-            ecb.Dispose();
-            RandomMapCleanupSystem.s_FramesToWait = 5;
-            Mod.Log.Info($"  connections re-ordered from code: {records.Count} net pieces (experiment)");
+            finally
+            {
+                ecb.Dispose();
+                if (removal.m_Delete.IsCreated) removal.m_Delete.Dispose();
+            }
         }
+#endif
     }
 }

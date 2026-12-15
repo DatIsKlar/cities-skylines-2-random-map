@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using RandomMap.Generation;
 
@@ -14,14 +15,19 @@ using RandomMap.Generation;
 ///                 [--constraints file.tsv] [--out file.tsv]
 ///   (--styles Custom with MIX="sea=None land=Hilly river=FromALake lakes=Random" sweeps a custom mix)
 ///   --regress: the maps with findings in an earlier sweep, plus the Style:seed lines of regress.txt if present.
+///   --list file: the maps of a regress.txt-style file (smoke.txt: the smoke set, see tools/pick_smoke.py).
 ///   <out>.maps.tsv gets one row per map: time, height and water-plan hashes, land, sources, river points,
 ///   findings, to compare two sweeps map by map.
 /// Prints a summary per detector and style with example seeds, and writes every finding to a TSV. Replay a finding
-/// with: Preview <outDir> <style> <seed> --own [MIX="..."], or `Preview nets synthetic <style> <seed>`.
-internal static class Sweep
+/// with: Preview <outDir> <style> <seed> --own [MIX="..."].
+internal static partial class Sweep
 {
-    private const float kHalf = 7168f;
+    private const float kHalf = GenRequest.kPlayableHalf;
+    // Intentional twin of Systems/RandomMapAutoTestSystem.cs (simulated depth > 0.1f vs planned water > g + 0.3f).
+    // Do not unify the thresholds or dry-river algorithms across the two modules.
+    private const float kWetPlanned = 0.3f;
 
+    // Cross-module note: Preview TSV calls these "findings" (kind/detail); Systems autotest logs "CheckKind"/"checks_ok"; Program probe calls them "problems". Wire formats are load-bearing.
     private sealed class Finding
     {
         public MapStyle Style;
@@ -36,19 +42,25 @@ internal static class Sweep
         var ci = CultureInfo.InvariantCulture;
         int perStyle = int.Parse(args[1], ci);
         int from = 1;
-        string constraints = null, outFile = "sweep.tsv";
+        string constraints = null, outFile = "sweep.tsv", planFile = null;
         List<(MapStyle, int)> only = null;
         // A custom mix per map (Custom:seed:sea=...,land=...,river=...,lakes=... in --only), over MIX.
         var jobMix = new Dictionary<(MapStyle, int), string>();
         (MapStyle, int)? ParseMap(string spec)
         {
-            string[] f = spec.Split('#')[0].Trim().Split(':');
-            if (f.Length < 2 || !Enum.TryParse(f[0], true, out MapStyle st) || !int.TryParse(f[1], NumberStyles.Integer, ci, out int sd))
+            string trimmed = spec.Split('#')[0].Trim();
+            if (trimmed.Length == 0)
             {
                 return null;
             }
+            string[] f = trimmed.Split(':');
+            if (f.Length < 2 || !Enum.TryParse(f[0], true, out MapStyle st) || !int.TryParse(f[1], NumberStyles.Integer, ci, out int sd))
+            {
+                throw new ArgumentException($"bad map spec '{trimmed}' (want Style:seed[:mix])");
+            }
             if (f.Length > 2)
             {
+                MapSpec.Parse(trimmed, false); // unknown keys or values are an error here, not a silent default
                 jobMix[(st, sd)] = f[2].Replace(',', ' ');
             }
             return (st, sd);
@@ -64,10 +76,23 @@ internal static class Sweep
                 case "--from": from = int.Parse(args[++i], ci); break;
                 case "--constraints": constraints = args[++i]; break;
                 case "--out": outFile = args[++i]; break;
+                case "--plan": planFile = args[++i]; break;
                 case "--only":
                     // --only Coast:681584028,Surprise:242769517 (a custom mix's parts after a second colon, joined by
                     // '+': Custom:1:sea=None+land=Hilly+river=FromALake+lakes=Random)
                     only = args[++i].Split(',').Select(x => ParseMap(x.Replace('+', ','))).Where(x => x.HasValue).Select(x => x.Value).ToList();
+                    break;
+                case "--list":
+                    // --list smoke.txt: the maps of a regress.txt-style file (Style:seed[:mix,parts]  # comment).
+                    only = only ?? new List<(MapStyle, int)>();
+                    foreach (string line in File.ReadLines(args[++i]))
+                    {
+                        if (ParseMap(line) is (MapStyle, int) lm)
+                        {
+                            only.Add(lm);
+                        }
+                    }
+                    only = only.Distinct().ToList();
                     break;
                 case "--styles":
                     styles = args[++i].Split(',').Select(x => Enum.Parse<MapStyle>(x, true)).ToList();
@@ -116,20 +141,67 @@ internal static class Sweep
             }
         }
 
+        // Style, seed and mix come from the one parser (MapSpec.cs), which the other Preview commands share.
+        // MIX env first, then the map's own mix after the second colon.
+        MapSpec SpecFor((MapStyle style, int seed) job)
+        {
+            string ownMix = jobMix.TryGetValue((job.style, job.seed), out string own) ? own : "";
+            // SWEEP_BASE=<base map name>: run on the request the game builds for that base map (MapSpec base=), unless the map's own mix says base=.
+            string sweepBase = Environment.GetEnvironmentVariable("SWEEP_BASE");
+            bool hasOwnBase = ownMix.StartsWith("base=", StringComparison.Ordinal)
+                || ownMix.Contains(",base=", StringComparison.Ordinal)
+                || ownMix.Contains(" base=", StringComparison.Ordinal);
+            if (!string.IsNullOrEmpty(sweepBase) && !hasOwnBase)
+            {
+                ownMix = (ownMix.Length > 0 ? ownMix + "," : "") + "base=" + sweepBase.Replace(' ', '_');
+            }
+            return MapSpec.Create(job.style.ToString(), job.seed.ToString(ci), ownMix);
+        }
+        // Result cache (SweepCache.cs): a map whose code, mix and base files are unchanged is replayed, not generated.
+        SweepCache cache = SweepCache.Open(constraints);
+        // SWEEP_GENSUMMARY=file: per map only the generator-log lines tools/bigsweep_analyse.py reads (same line format as
+        // SWEEP_GENLOG), taken from the cache entry on a hit; written once at the end of a completed sweep. Does not bypass the cache.
+        string genSummary = Environment.GetEnvironmentVariable("SWEEP_GENSUMMARY");
+        bool needSummary = !string.IsNullOrEmpty(genSummary);
+        // --plan file (tools/split-sweep.sh, REMOTE=1): no generation. Writes "# codehash <hash>" (empty = cache off), then per job in
+        // order: <Style:seed[:mix]> TAB <1 = already in the result cache, 0 = would be generated>. Same cache test as the run below.
+        if (planFile != null)
+        {
+            var plan = new StringBuilder("# codehash " + (cache.CodeHash ?? "") + "\n");
+            foreach (var pj in jobs)
+            {
+                MapSpec ps = SpecFor(pj);
+                bool hit = cache.Enabled && cache.TryGet(cache.Key(ps, out string pb, out string[] pf), pb, pf, needSummary) != null;
+                plan.Append($"{pj.style}:{pj.seed}").Append(jobMix.TryGetValue(pj, out string pm) && pm.Length > 0 ? ":" + pm.Replace(' ', ',') : "")
+                    .Append('\t').Append(hit ? '1' : '0').Append('\n');
+            }
+            File.WriteAllText(planFile, plan.ToString());
+            Console.WriteLine($"plan: {jobs.Count} maps, {(cache.Enabled ? "cache " + cache.CodeHash : "cache off")} -> {planFile}");
+            return 0;
+        }
+
         var findings = new ConcurrentBag<Finding>();
-        var stats = new ConcurrentBag<(MapStyle style, NetStat stat)>();
+        var stats = new ConcurrentBag<(MapStyle style, int seed, NetStat stat)>();
         // Findings are written as they come, so an interrupted sweep keeps what it found.
         var log = new StreamWriter(outFile + ".partial") { AutoFlush = true };
         log.WriteLine("style\tseed\trecipe\tkind\tdetail");
+        if (Environment.GetEnvironmentVariable("RANDOMMAP_ROUTEDIAG") == "1" && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("RANDOMMAP_ROUTEDIAG_OUT")))
+        {
+            RouteDiagHeaders(Environment.GetEnvironmentVariable("RANDOMMAP_ROUTEDIAG_OUT"));
+        }
         // One row per map, so two sweeps can be compared map by map: same output or not, what changed, how fast.
-        var mapsLog = new StreamWriter(Path.ChangeExtension(outFile, null) + ".maps.tsv") { AutoFlush = true };
-        mapsLog.WriteLine("style\tseed\trecipe\tgen_ms\theights_hash\twater_hash\tland\tlake_sources\triver_points\tfindings");
+        // Rows stream out as maps finish (an interrupted sweep keeps them); a completed sweep rewrites the file in job order.
+        string mapsPath = Path.ChangeExtension(outFile, null) + ".maps.tsv";
+        string mapsHeader = "style\tseed\trecipe\tgen_ms\theights_hash\twater_hash\tland\tlake_sources\triver_points\tfindings\t" + string.Join("\t", kMetricCols);
+        var mapsLog = new StreamWriter(mapsPath) { AutoFlush = true };
+        mapsLog.WriteLine(mapsHeader);
+        var mapRows = new ConcurrentDictionary<long, string>();
         var genTimes = new ConcurrentBag<(MapStyle style, int seed, string recipe, long ms)>();
         object logLock = new object();
         var mapsDone = new ConcurrentDictionary<MapStyle, int>();
-        var recipes = new ConcurrentDictionary<int, string>();
         var sw = Stopwatch.StartNew();
         int done = 0;
+        var summaries = new ConcurrentDictionary<long, string[]>();
         // Memory watchdog: a map whose generation runs away with memory is named and the sweep stops, instead of eating
         // the machine. Run under a memory cap as well.
         var active = new ConcurrentDictionary<int, string>();
@@ -152,87 +224,105 @@ internal static class Sweep
         watchdog.Start();
         // Two maps at a time: each already uses all cores. Run with nice and DOTNET_PROCESSOR_COUNT below the core
         // count; three at once on all cores froze the desktop.
-        Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2 }, job =>
+        Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2 }, (job, loopState, jobIndex) =>
         {
-            GenRequest req = constraints != null ? Program.LoadRequestPublic(constraints) : Program.SyntheticRequestPublic();
-            req.m_Style = job.style;
-            req.m_Seed = job.seed;
-            // The Custom style takes its mix from MIX="sea=... land=... river=... lakes=..." (--styles Custom), or the map's own.
-            string mixText = (Environment.GetEnvironmentVariable("MIX") ?? "") + " " + (jobMix.TryGetValue((job.style, job.seed), out string own) ? own : "");
-            foreach (string part in mixText.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string[] kv = part.Split('=');
-                if (kv.Length != 2) continue;
-                if (kv[0] == "sea") req.m_Sea = Enum.Parse<SeaChoice>(kv[1], true);
-                if (kv[0] == "land") req.m_Land = Enum.Parse<LandChoice>(kv[1], true);
-                if (kv[0] == "river") req.m_River = Enum.Parse<RiverChoice>(kv[1], true);
-                if (kv[0] == "lakes") req.m_Lakes = Enum.Parse<LakeChoice>(kv[1], true);
-                if (kv[0] == "region") req.m_Region = Enum.Parse<RegionChoice>(kv[1], true);
-                if (kv[0] == "streams") req.m_Streams = float.Parse(kv[1], System.Globalization.CultureInfo.InvariantCulture);
-                if (kv[0] == "erosion") req.m_Erosion = float.Parse(kv[1], System.Globalization.CultureInfo.InvariantCulture);
-            }
-            req.m_WorldResolution = 0;
-            req.m_OwnConnections = true;
-            req.m_ChooseStart = true;
-            req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
-            req.m_Constraints.Clear();
-            req.m_TreeTarget = 0;
-            GenResult res;
-            long g0 = Stopwatch.GetTimestamp();
+            MapSpec mapSpec = SpecFor(job);
+            string cacheKey = null, baseKey = null;
+            string[] flagsOn = null;
+            if (cache.Enabled) { cacheKey = cache.Key(mapSpec, out baseKey, out flagsOn); }
+            SweepCache.Entry entry = cacheKey != null ? cache.TryGet(cacheKey, baseKey, flagsOn, needSummary) : null;
+            GenRequest req = null;
+            GenResult res = null;
             int slot = System.Threading.Thread.CurrentThread.ManagedThreadId;
-            active[slot] = $"{job.style} {job.seed}";
-            try
+            bool crashed = false;
+            if (entry == null)
             {
-                res = TerrainGenerator.Generate(req);
-            }
-            catch (Exception e)
-            {
-                findings.Add(new Finding { Style = job.style, Seed = job.seed, Recipe = "?", Kind = "crash", Detail = e.GetType().Name + ": " + e.Message });
-                return;
-            }
-            long genMs = (Stopwatch.GetTimestamp() - g0) * 1000 / Stopwatch.Frequency;
-            genTimes.Add((job.style, job.seed, res.m_Recipe, genMs));
-            recipes[job.seed] = res.m_Recipe;
-            foreach (NetStat st in Stats(req, res))
-            {
-                stats.Add((job.style, st));
-            }
-            int found = 0;
-            foreach ((string kind, string detail) in Detect(req, res))
-            {
-                found++;
-                findings.Add(new Finding { Style = job.style, Seed = job.seed, Recipe = res.m_Recipe, Kind = kind, Detail = detail });
-                lock (logLock)
+                long g0 = Stopwatch.GetTimestamp();
+                active[slot] = $"{job.style} {job.seed}";
+                // Everything that can throw for one map is inside: an exception becomes that map's crash entry, the sweep goes on.
+                try
                 {
-                    log.WriteLine($"{job.style}\t{job.seed}\t{res.m_Recipe}\t{kind}\t{detail}");
+                    req = mapSpec.BuildRequest(MapSpecOptions.Sweep(constraints));
+                    g0 = Stopwatch.GetTimestamp(); // gen_ms is the generation alone
+                    res = TerrainGenerator.Generate(req);
+                    long genMs = (Stopwatch.GetTimestamp() - g0) * 1000 / Stopwatch.Frequency;
+                    var metrics = new Dictionary<string, double>();
+                    HeadCut(mapSpec, constraints, req, res, metrics); // generates the map a second time
+                    entry = new SweepCache.Entry { GenMs = genMs, Recipe = res.m_Recipe, Nets = Stats(res), Summary = SummaryLines(res, req.m_SeaLevel) };
+                    // Metric only (never a finding): the worst creek head step, % fall over 50 m within 300 m of a spring; empty without creeks.
+                    if (!float.IsNaN(res.m_CreekHeadStep)) { metrics["creek_head_step"] = res.m_CreekHeadStep * 100.0; }
+                    foreach ((string kind, string detail) in Detect(req, res, metrics))
+                    {
+                        entry.Findings.Add((kind, detail));
+                    }
+                    RealismMetrics.Add(req, res, metrics);
+                    RouteDiagRun(req, res, job.style.ToString(), job.seed, entry.Findings); // RANDOMMAP_ROUTEDIAG=1 only: writes rows to a side file, changes nothing
+                    entry.Row = string.Join("\t", job.style, job.seed, res.m_Recipe, genMs, Hash(res.m_Heights).ToString("x16"),
+                        Hash(res.m_WaterSurface).ToString("x16"), res.m_LandFraction.ToString("F4", ci), res.m_Lakes.Count,
+                        res.m_RiverLineX?.Length ?? 0, entry.Findings.Count) + "\t"
+                        + string.Join("\t", kMetricCols.Select(c => metrics.TryGetValue(c, out double mv) ? mv.ToString("0.###", ci) : ""));
+                    if (cacheKey != null)
+                    {
+                        entry.BaseKey = baseKey;
+                        entry.FlagsOn = flagsOn;
+                        entry.FlagsRead = req.FlagsRead(); // after Detect and HeadCut: everything this map's output depended on
+                        cache.Add(cacheKey, entry); // last: a map that threw is never cached
+                    }
                 }
+                catch (Exception e)
+                {
+                    string crash = (e.GetType().Name + ": " + e.Message).Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
+                    crashed = true;
+                    res = null; // nothing of this map is dumped
+                    entry = CrashEntry(job.style, job.seed, (Stopwatch.GetTimestamp() - g0) * 1000 / Stopwatch.Frequency, crash);
+                }
+            }
+            // Generated, replayed and crashed maps leave through the same code.
+            if (!crashed) { genTimes.Add((job.style, job.seed, entry.Recipe, entry.GenMs)); }
+            foreach (NetStat st in entry.Nets)
+            {
+                stats.Add((job.style, job.seed, st));
+            }
+            foreach ((string kind, string detail) in entry.Findings)
+            {
+                findings.Add(new Finding { Style = job.style, Seed = job.seed, Recipe = entry.Recipe, Kind = kind, Detail = detail });
+            }
+            if (needSummary && entry.Summary != null)
+            {
+                summaries[jobIndex] = entry.Summary.Select(l => $"{job.style}\t{job.seed}\t{l}").ToArray();
             }
             lock (logLock)
             {
-                mapsLog.WriteLine(string.Join("\t", job.style, job.seed, res.m_Recipe, genMs, Hash(res.m_Heights).ToString("x16"),
-                    Hash(res.m_WaterSurface).ToString("x16"), res.m_LandFraction.ToString("F4", ci), res.m_Lakes.Count,
-                    res.m_RiverLineX?.Length ?? 0, found));
-                // SWEEP_DUMP=dir: heights, water and the river line of every map (float32), to look at one closely.
-                string dumpDir = Environment.GetEnvironmentVariable("SWEEP_DUMP");
-                if (!string.IsNullOrEmpty(dumpDir))
+                foreach ((string kind, string detail) in entry.Findings)
                 {
-                    Directory.CreateDirectory(dumpDir);
-                    string stem = Path.Combine(dumpDir, $"{job.style}_{job.seed}");
-                    void W(string path, float[] a) { if (a == null) return; var b = new byte[a.Length * 4]; Buffer.BlockCopy(a, 0, b, 0, b.Length); File.WriteAllBytes(path, b); }
-                    W(stem + ".h", res.m_Heights);
-                    W(stem + ".water", res.m_WaterSurface);
-                    W(stem + ".rx", res.m_RiverLineX);
-                    W(stem + ".rz", res.m_RiverLineZ);
-                    W(stem + ".rs", res.m_RiverLineSurface);
-                    W(stem + ".rw", res.m_RiverLineHalfWidth);
-                    File.WriteAllText(stem + ".info", $"{res.m_Resolution} {res.m_HydroResolution} {req.m_SeaLevel}");
+                    log.WriteLine($"{job.style}\t{job.seed}\t{entry.Recipe}\t{kind}\t{detail}");
                 }
-                // SWEEP_GENLOG=file: every map's generator log, for statistics over a sweep (region, coasts, streams...).
-                string genLog = Environment.GetEnvironmentVariable("SWEEP_GENLOG");
-                if (!string.IsNullOrEmpty(genLog))
+                mapsLog.WriteLine(entry.Row);
+                mapRows[jobIndex] = entry.Row;
+                if (res != null)
                 {
-                    File.AppendAllLines(genLog, res.m_Log.Append(LandStats(res, req.m_SeaLevel)).Append($"region {res.m_Region}")
-                        .Select(l => $"{job.style}\t{job.seed}\t{l}"));
+                    // SWEEP_DUMP=dir: heights, water and the river line of every map (float32), to look at one closely.
+                    string dumpDir = Environment.GetEnvironmentVariable("SWEEP_DUMP");
+                    if (!string.IsNullOrEmpty(dumpDir))
+                    {
+                        Directory.CreateDirectory(dumpDir);
+                        string stem = Path.Combine(dumpDir, $"{job.style}_{job.seed}");
+                        void W(string path, float[] a) { if (a == null) return; var b = new byte[a.Length * 4]; Buffer.BlockCopy(a, 0, b, 0, b.Length); File.WriteAllBytes(path, b); }
+                        W(stem + ".h", res.m_Heights);
+                        W(stem + ".water", res.m_WaterSurface);
+                        W(stem + ".rx", res.m_RiverLineX);
+                        W(stem + ".rz", res.m_RiverLineZ);
+                        W(stem + ".rs", res.m_RiverLineSurface);
+                        W(stem + ".rw", res.m_RiverLineHalfWidth);
+                        File.WriteAllText(stem + ".info", $"{res.m_Resolution} {res.m_HydroResolution} {req.m_SeaLevel}");
+                    }
+                    // SWEEP_GENLOG=file: every map's generator log, for statistics over a sweep (region, coasts, streams...).
+                    string genLog = Environment.GetEnvironmentVariable("SWEEP_GENLOG");
+                    if (!string.IsNullOrEmpty(genLog))
+                    {
+                        File.AppendAllLines(genLog, res.m_Log.Append(LandStats(res, req.m_SeaLevel)).Append($"region {res.m_Region}")
+                            .Select(l => $"{job.style}\t{job.seed}\t{l}"));
+                    }
                 }
             }
             active.TryRemove(slot, out _);
@@ -262,11 +352,13 @@ internal static class Sweep
         }
         log.Dispose();
         mapsLog.Dispose();
+        // Rows in job order (rows streamed above in completion order): the same map list gives the same file.
+        File.WriteAllLines(mapsPath, new[] { mapsHeader }.Concat(mapRows.OrderBy(r => r.Key).Select(r => r.Value)));
         File.Delete(outFile + ".partial");
         using (var w = new StreamWriter(outFile))
         {
             w.WriteLine("style\tseed\trecipe\tkind\tdetail");
-            foreach (Finding f in findings.OrderBy(f => f.Kind).ThenBy(f => f.Style).ThenBy(f => f.Seed))
+            foreach (Finding f in findings.OrderBy(f => f.Kind).ThenBy(f => f.Style).ThenBy(f => f.Seed).ThenBy(f => f.Detail, StringComparer.Ordinal))
             {
                 w.WriteLine($"{f.Style}\t{f.Seed}\t{f.Recipe}\t{f.Kind}\t{f.Detail}");
             }
@@ -289,7 +381,7 @@ internal static class Sweep
         }
         // How the lines are built, per kind and style: to compare planners, not to judge single maps.
         Console.WriteLine("nets (mean over maps): length, on bridges, in tunnels or cuttings, tallest bridge (median / worst)");
-        foreach (var g in stats.GroupBy(x => (x.stat.Kind, x.style)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.style))
+        foreach (var g in stats.OrderBy(x => x.seed).ThenBy(x => x.stat.Length).GroupBy(x => (x.stat.Kind, x.style)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.style))
         {
             var list = g.Select(x => x.stat).ToList();
             var tall = list.Select(t => t.MaxBridge).OrderBy(v => v).ToList();
@@ -297,27 +389,35 @@ internal static class Sweep
                               $"tunnel {list.Average(t => t.Tunnel / Math.Max(1f, t.Length)),4:P0}  tallest {tall[tall.Count / 2],4:F0} / {tall[tall.Count - 1],4:F0} m");
         }
         Console.WriteLine($"all findings: {Path.GetFullPath(outFile)}");
+        cache.Finish();
+        if (needSummary)
+        {
+            // One batched append, in job order; a map without a summary (crashed) has no lines.
+            var lines = summaries.OrderBy(k => k.Key).SelectMany(k => k.Value).ToList();
+            File.AppendAllLines(genSummary, lines);
+            long bytes = lines.Sum(l => (long)l.Length + 1);
+            Console.WriteLine($"gensummary: {lines.Count} lines, {bytes} bytes ({(summaries.IsEmpty ? 0 : bytes / summaries.Count)} bytes/map) in {genSummary}");
+        }
+        Console.WriteLine(cache.Enabled ? $"cache: {cache.Hits} hits ({cache.FlagHits} by flag skip), {jobs.Count - cache.Hits} generated" : $"cache: {cache.Note}, {jobs.Count} generated");
         return 0;
     }
 
     /// <summary>FNV-1a over the raw bits (two floats at a time): equal hashes mean bit-identical output.</summary>
-    private static ulong Hash(float[] a)
+    internal static ulong Hash(float[] a) => FnvHash.HashFloats(a);
+
+    /// <summary>What a map that threw (while being built, generated or judged) leaves behind: a "crash" finding (matched by
+    /// check.sh's no_crashes awk) and a .maps.tsv row with empty heights_hash (matched by compare.py) and no recipe or metrics
+    /// (gen_ms = time until the exception), so both tools agree on crashed maps. Never cached.</summary>
+    private static SweepCache.Entry CrashEntry(MapStyle style, int seed, long ms, string detail)
     {
-        if (a == null)
-        {
-            return 0;
-        }
-        ulong h = 14695981039346656037UL;
-        ReadOnlySpan<ulong> words = System.Runtime.InteropServices.MemoryMarshal.Cast<float, ulong>(a.AsSpan());
-        foreach (ulong v in words)
-        {
-            h ^= v;
-            h *= 1099511628211UL;
-        }
-        return h;
+        var entry = new SweepCache.Entry { GenMs = ms, Recipe = "?" };
+        entry.Findings.Add(("crash", detail));
+        // style, seed, recipe, gen_ms, heights_hash, water_hash, land, lake_sources, river_points, findings, metrics...
+        entry.Row = string.Join("\t", style, seed, entry.Recipe, ms, "", "", "", "", "", entry.Findings.Count) + new string('\t', kMetricCols.Length);
+        return entry;
     }
 
-    private sealed class NetStat
+    internal sealed class NetStat
     {
         public string Kind;
         public float Length, Bridge, Tunnel, MaxBridge;
@@ -327,7 +427,7 @@ internal static class Sweep
     /// Length on bridges and in tunnels or cuttings (not undersea island tunnels), and the tallest bridge over the
     /// final ground.
     /// </summary>
-    private static List<NetStat> Stats(GenRequest req, GenResult res)
+    private static List<NetStat> Stats(GenResult res)
     {
         var list = new List<NetStat>();
         foreach (PlannedNet net in res.m_Planned)
@@ -356,20 +456,88 @@ internal static class Sweep
         return list;
     }
 
+    /// <summary>Head-cut metric (metric only, never a finding): C1b (long bluff fade) is the default since 2026-12-09, so the same map
+    /// is generated once more with flag no-bluff-fade-long (the old behaviour, everything else as in the map) and the extra cut within
+    /// 300 m of the spring is measured on a 50 m grid: head_cut_m = deepest (old-behaviour height minus current height), head_cut_m3 = the
+    /// summed extra cut as volume. Same numbers as the pre-default metric (which compared flag on against flag off). 0 / 0 when the map
+    /// itself already has no-bluff-fade-long set (nothing to compare), empty on a map without a spring inside the map. Costs one more
+    /// generation per map with a spring.</summary>
+    private static void HeadCut(MapSpec mapSpec, string constraints, GenRequest req, GenResult res, Dictionary<string, double> metrics)
+    {
+        bool springHere = res.m_RiverLineX != null && res.m_RiverLineX.Length > 1 && Math.Abs(res.m_RiverLineX[0]) < kHalf - 500f && Math.Abs(res.m_RiverLineZ[0]) < kHalf - 500f;
+        if (!springHere) { return; }
+        if (req.Flag(Flags.NoBluffFadeLong)) { metrics["head_cut_m"] = 0; metrics["head_cut_m3"] = 0; return; }
+        GenRequest plain = mapSpec.BuildRequest(MapSpecOptions.Sweep(constraints));
+        plain.SetFlag(Flags.NoBluffFadeLong);
+        GenResult ref0 = TerrainGenerator.Generate(plain);
+        req.MergeFlagsRead(plain); // this second generation belongs to the map's output: its flag reads count for the cache's flag skip
+        float sx = res.m_RiverLineX[0], sz = res.m_RiverLineZ[0], deepest = 0f, vol = 0f;
+        for (float gx = -300f; gx <= 300f; gx += 50f)
+        {
+            for (float gz = -300f; gz <= 300f; gz += 50f)
+            {
+                if (gx * gx + gz * gz > 300f * 300f) { continue; }
+                float extra = Program.SamplePublic(ref0, sx + gx, sz + gz) - Program.SamplePublic(res, sx + gx, sz + gz);
+                if (extra > 0f) { vol += extra * 2500f; }
+                deepest = Math.Max(deepest, extra);
+            }
+        }
+        metrics["head_cut_m"] = deepest;
+        metrics["head_cut_m3"] = vol;
+    }
+
     // ------------------------------------------------------------------ detectors
 
-    private static IEnumerable<(string, string)> Detect(GenRequest req, GenResult res)
+    private static readonly string[] kSweepMetricCols =
+    {
+        "spike_n", "spike_max", "bankwall_n", "bankwall_max", "cutwall_n", "cutwall_max", "spill_n", "spill_depth",
+        "canyon_max", "crease4", "crease16", "pit_n", "pit_depth", "pond_n", "river_len", "river_sinu", "bend_max",
+        "rail_bridge_max", "rail_bridge_share", "road_bridge_max", "road_bridge_share", "head_cut_m", "head_cut_m3", "creek_head_step",
+        "rail_tunnel_max_depth", "rail_tunnel_max_len", "rail_tunnel_share", "road_tunnel_max_depth", "road_tunnel_max_len", "road_tunnel_share",
+    };
+
+    /// <summary>Raw continuous quantities the detectors compute, in the order the .maps.tsv writes them (appended after
+    /// "findings"; a quantity a map lacks, such as river ones on a map without a river, is written empty). Tail built from
+    /// <see cref="RealismMetrics.Columns"/> (XFL10; Python compare.py mirrors this list).</summary>
+    internal static readonly string[] kMetricCols = kSweepMetricCols.Concat(RealismMetrics.Columns).ToArray();
+
+    /// <summary>Detect, with the raw quantities behind the thresholds written to <paramref name="metrics"/> (null: not collected).</summary>
+    internal static IEnumerable<(string, string)> Detect(GenRequest req, GenResult res, Dictionary<string, double> metrics = null)
     {
         var list = new List<(string, string)>();
         float sea = req.m_SeaLevel;
         int n = res.m_HydroResolution;
         float cell = 2f * kHalf / n;
 
-        bool Wet(float x, float z)
+        DetectCreasesAndHeights(req, res, metrics, list);
+        float[] toLand = BuildDistanceToLand(res, sea, n, cell);
+        DetectNets(req, res, sea, n, cell, toLand, metrics, list, out PlannedNet road);
+        DetectStartArea(res, road, list);
+        DetectRiver(req, res, sea, n, cell, metrics, list);
+        DetectWaterBodies(res, sea, n, cell, metrics, list);
+        DetectSpikes(res, metrics, list);
+        DetectResources(res, list);
+        return list;
+    }
+
+    private static bool IsWet(GenResult res, float sea, int n, float cell, float x, float z)
+    {
+        int cx = Math.Clamp((int)((x + kHalf) / cell), 0, n - 1), cz = Math.Clamp((int)((z + kHalf) / cell), 0, n - 1);
+        float g = Program.SamplePublic(res, x, z);
+        return res.m_WaterSurface[cz * n + cx] > g + kWetPlanned || g < sea - kWetPlanned;
+    }
+
+    private static void DetectCreasesAndHeights(GenRequest req, GenResult res, Dictionary<string, double> metrics, List<(string, string)> list)
+    {
+        // --- coarse-grid creases in the heights
         {
-            int cx = Math.Clamp((int)((x + kHalf) / cell), 0, n - 1), cz = Math.Clamp((int)((z + kHalf) / cell), 0, n - 1);
-            float g = Program.SamplePublic(res, x, z);
-            return res.m_WaterSurface[cz * n + cx] > g + 0.3f || g < sea - 0.3f;
+            var cr = new double[2];
+            string crease = GridCrease(res.m_Heights, res.m_Resolution, cr);
+            if (metrics != null) { metrics["crease4"] = cr[0]; metrics["crease16"] = cr[1]; }
+            if (crease != null)
+            {
+                list.Add(("grid-crease", crease));
+            }
         }
 
         // --- heights sane
@@ -381,7 +549,10 @@ internal static class Sweep
                 break;
             }
         }
+    }
 
+    private static float[] BuildDistanceToLand(GenResult res, float sea, int n, float cell)
+    {
         // Distance from each wet cell to the nearest dry one (chamfer), to tell a line hugging a shore from one
         // crossing water.
         var toLand = new float[n * n];
@@ -411,9 +582,14 @@ internal static class Sweep
                 }
             }
         }
+        return toLand;
+    }
 
+    private static void DetectNets(GenRequest req, GenResult res, float sea, int n, float cell, float[] toLand,
+        Dictionary<string, double> metrics, List<(string, string)> list, out PlannedNet road)
+    {
         // --- nets
-        PlannedNet road = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
+        road = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
         if (req.m_WantRail && !res.m_Recipe.StartsWith("island") && !res.m_Recipe.StartsWith("archipelago") && res.m_Planned.Find(p => p.m_Kind == PlannedKind.Rail) == null)
         {
             list.Add(("no-railway", "no railway planned"));
@@ -484,7 +660,7 @@ internal static class Sweep
                     // A real tunnel (kept covered by AddConstraints: undersea, deeper than 15 m, or below sea level by
                     // the shore) passes under water unharmed.
                     bool tunnel = net.m_UnderSea[at] || (net.m_Covered != null && net.m_Covered[at]);
-                    if (Wet(x, z) && !tunnel)
+                    if (IsWet(res, sea, n, cell, x, z) && !tunnel)
                     {
                         // At grade the game lays the track on the ground; a shallow cut is built against the final
                         // ground, so where that ended lower the track stands on pillars and only counts when below the
@@ -533,25 +709,14 @@ internal static class Sweep
                 }
                 // Just inside the edge, where the game's water and ground are.
                 float ix = Math.Clamp(x, -kHalf + 40f, kHalf - 40f), iz = Math.Clamp(z, -kHalf + 40f, kHalf - 40f);
-                if (Wet(ix, iz))
+                if (IsWet(res, sea, n, cell, ix, iz))
                 {
                     list.Add((name + "-edge-in-water", $"outside connection at ({x:F0},{z:F0})"));
                 }
             }
 
             // Tall bridges (over the final ground) and lines that are mostly bridge and tunnel.
-            foreach (NetStat st in Stats(req, res))
-            {
-                if (st.Kind == name && st.MaxBridge > 60f)
-                {
-                    list.Add((name + "-tall-bridge", $"{st.MaxBridge:F0} m above the ground"));
-                }
-                // Viaducts are what shows; long tunnels out of a mountain basin are what real railways build.
-                if (st.Kind == name && st.Length > 1000f && st.Bridge / st.Length > 0.4f)
-                {
-                    list.Add((name + "-mostly-bridge", $"{st.Bridge / st.Length:P0} on bridges, {st.Tunnel / st.Length:P0} in tunnels or cuttings"));
-                }
-            }
+            // (Emitted once per NetStat after the net loop below, so multiple nets of one kind never duplicate findings.)
 
             // Tight curves (circumradius of three points ~100 m apart).
             float minR = float.MaxValue, cxm = 0f, czm = 0f;
@@ -587,6 +752,74 @@ internal static class Sweep
             if (maxGrade > gLimit)
             {
                 list.Add((name + "-steep", $"{maxGrade:P1} at grade at ({gx:F0},{gz:F0})"));
+            }
+        }
+
+        List<NetStat> netStats = Stats(res);
+        foreach (NetStat st in netStats)
+        {
+            string name = st.Kind;
+            if (st.MaxBridge > 60f)
+            {
+                list.Add((name + "-tall-bridge", $"{st.MaxBridge:F0} m above the ground"));
+            }
+            // Viaducts are what shows; long tunnels out of a mountain basin are what real railways build.
+            if (st.Length > 1000f && st.Bridge / st.Length > 0.4f)
+            {
+                list.Add((name + "-mostly-bridge", $"{st.Bridge / st.Length:P0} on bridges, {st.Tunnel / st.Length:P0} in tunnels or cuttings"));
+            }
+        }
+
+        if (metrics != null)
+        {
+            foreach (string kind in new[] { "rail", "road" })
+            {
+                float maxBridge = 0f, bridgeLen = 0f, totalLen = 0f;
+                bool any = false;
+                foreach (NetStat st in netStats)
+                {
+                    if (st.Kind != kind) continue;
+                    any = true;
+                    maxBridge = Math.Max(maxBridge, st.MaxBridge);
+                    bridgeLen += st.Bridge;
+                    totalLen += st.Length;
+                }
+                if (any)
+                {
+                    metrics[kind + "_bridge_max"] = maxBridge;
+                    metrics[kind + "_bridge_share"] = bridgeLen / Math.Max(1f, totalLen);
+                }
+            }
+            // Tunnel metrics (metric only, no finding): deepest point below the final ground and longest continuous run of
+            // tunnel or cutting (not undersea), and the share of the line; maximum over the nets of one kind (share: of all of them).
+            foreach (string kind in new[] { "rail", "road" })
+            {
+                float depth = 0, longest = 0, tunnelLen = 0, totalLen = 0;
+                foreach (PlannedNet net in res.m_Planned)
+                {
+                    if ((net.m_Kind == PlannedKind.Rail ? "rail" : net.m_Kind == PlannedKind.Road ? "road" : "") != kind) continue;
+                    float run = 0;
+                    for (int i = 0; i + 1 < net.Count; i++)
+                    {
+                        float len = D(net.m_X[i], net.m_Z[i], net.m_X[i + 1], net.m_Z[i + 1]);
+                        totalLen += len;
+                        bool tun = net.m_Mode[i] == -1 && net.m_Mode[i + 1] == -1 && !net.m_UnderSea[i] && !net.m_UnderSea[i + 1];
+                        if (tun) { tunnelLen += len; run += len; longest = Math.Max(longest, run); } else run = 0;
+                    }
+                    for (int i = 0; i < net.Count; i++)
+                    {
+                        if (net.m_Mode[i] == -1 && !net.m_UnderSea[i])
+                        {
+                            depth = Math.Max(depth, Program.SamplePublic(res, net.m_X[i], net.m_Z[i]) - net.m_Y[i]);
+                        }
+                    }
+                }
+                if (totalLen > 0)
+                {
+                    metrics[kind + "_tunnel_max_depth"] = depth;
+                    metrics[kind + "_tunnel_max_len"] = longest;
+                    metrics[kind + "_tunnel_share"] = tunnelLen / totalLen;
+                }
             }
         }
 
@@ -632,7 +865,10 @@ internal static class Sweep
                 }
             }
         }
+    }
 
+    private static void DetectStartArea(GenResult res, PlannedNet road, List<(string, string)> list)
+    {
         // --- start area
         if (res.m_StartAreaLandFraction < 0.95f)
         {
@@ -646,7 +882,11 @@ internal static class Sweep
                 list.Add(("road-misses-start", $"avenue starts {d:F0} m from the start centre"));
             }
         }
+    }
 
+    private static void DetectRiver(GenRequest req, GenResult res, float sea, int n, float cell,
+        Dictionary<string, double> metrics, List<(string, string)> list)
+    {
         // --- river
         if (res.m_RiverLineX != null)
         {
@@ -660,7 +900,7 @@ internal static class Sweep
                     gap = 0f;
                     continue;
                 }
-                if (Wet(x, z))
+                if (IsWet(res, sea, n, cell, x, z))
                 {
                     gap = 0f;
                 }
@@ -723,6 +963,21 @@ internal static class Sweep
                             list.Add(("river-lake-head-dry", $"the river is to come out of a lake at ({hx:F0},{hz:F0}), but only {lakeCells * hcell * hcell / 1e4f:F1} ha of lake lies within 400 m"));
                         }
                     }
+                    // Plan side (GenResult.m_HeadLake, set where TryHeadLake commits): the lake planned there must be
+                    // wet in the final water plan, and sit 0-1 m over the river's water at its head.
+                    if (res.m_HeadLake != null && res.m_HeadLakeCells != null)
+                    {
+                        (int cells, int wetCells) = HeadLakeWet(res);
+                        if (cells > 0 && wetCells < cells * kHeadLakeMinWet)
+                        {
+                            list.Add(("river-lake-head-lost", $"a head lake of {res.m_HeadLake[3] / 1e4f:F0} ha was planned round ({res.m_HeadLake[0]:F0},{res.m_HeadLake[1]:F0}), but only {100f * wetCells / cells:F0}% of it is wet in the final water plan"));
+                        }
+                        float above = res.m_HeadLake[2] - res.m_RiverLineSurface[0];
+                        if (above < kHeadLakeBelow || above > kHeadLakeAbove)
+                        {
+                            list.Add(("river-lake-level", $"the head lake's planned water ({res.m_HeadLake[2]:F1} m) is {above:F1} m {(above < 0f ? "below" : "above")} the river's at its head ({res.m_RiverLineSurface[0]:F1} m)"));
+                        }
+                    }
                     int k1 = 0;
                     float run = 0f;
                     while (k1 + 1 < m && run < 1000f)
@@ -778,7 +1033,7 @@ internal static class Sweep
                 // them under ~29).
                 {
                     int bends = 0;
-                    float worstTurn = 0f, bx = 0f, bz = 0f;
+                    float maxTurn = 0f, worstTurn = 0f, bx = 0f, bz = 0f;
                     for (int i = 1; i + 1 < m; i++)
                     {
                         float ax = res.m_RiverLineX[i] - res.m_RiverLineX[i - 1], az = res.m_RiverLineZ[i] - res.m_RiverLineZ[i - 1];
@@ -789,6 +1044,10 @@ internal static class Sweep
                             continue;
                         }
                         float turn = MathF.Acos(Math.Clamp((ax * cx + az * cz) / (la * lc), -1f, 1f)) * 180f / MathF.PI;
+                        if (turn > maxTurn)
+                        {
+                            maxTurn = turn;
+                        }
                         if (turn > 60f)
                         {
                             bends++;
@@ -800,6 +1059,7 @@ internal static class Sweep
                             }
                         }
                     }
+                    if (metrics != null) { metrics["bend_max"] = maxTurn; }
                     if (bends > 0)
                     {
                         list.Add(("river-bend", $"{bends} points of the river turn more than 60 degrees, the sharpest {worstTurn:F0} at ({bx:F0},{bz:F0})"));
@@ -887,6 +1147,11 @@ internal static class Sweep
                             }
                         }
                     }
+                    if (metrics != null)
+                    {
+                        metrics["bankwall_n"] = walls; metrics["bankwall_max"] = tallest;
+                        metrics["cutwall_n"] = cutWalls; metrics["cutwall_max"] = cutTallest;
+                    }
                     if (walls > 20)
                     {
                         list.Add(("river-bank-wall", $"{walls} one-pixel steps near the river, the tallest {tallest:F1} m at ({wx:F0},{wz:F0})"));
@@ -939,10 +1204,22 @@ internal static class Sweep
                     float depth = lowSide - (sea + res.m_RiverLineSurface[i]);
                     if (depth > deepest) { deepest = depth; cxk = x; czk = z; }
                 }
+                if (metrics != null) { metrics["canyon_max"] = deepest; }
                 if (deepest > 20f)
                 {
                     list.Add(("river-canyon", $"both banks stand over {deepest:F0} m above the water 60 m from the channel at ({cxk:F0},{czk:F0})"));
                 }
+            }
+            if (metrics != null)
+            {
+                float len = 0f;
+                for (int i = 1; i < m; i++)
+                {
+                    len += D(res.m_RiverLineX[i - 1], res.m_RiverLineZ[i - 1], res.m_RiverLineX[i], res.m_RiverLineZ[i]);
+                }
+                float straight = D(res.m_RiverLineX[0], res.m_RiverLineZ[0], res.m_RiverLineX[m - 1], res.m_RiverLineZ[m - 1]);
+                metrics["river_len"] = len;
+                if (straight > 1f) { metrics["river_sinu"] = len / straight; }
             }
             if (worstGap > 100f)
             {
@@ -997,7 +1274,7 @@ internal static class Sweep
                             {
                                 break;
                             }
-                            if (g < sea + surf - 0.3f && !Wet(px, pz))
+                            if (g < sea + surf - 0.3f && !IsWet(res, sea, n, cell, px, pz))
                             {
                                 // The water's edge lies up the bank slope: not a spill. Nor the first 200 m below a
                                 // head lake, whose soft edge lowers the ground round the outlet.
@@ -1015,6 +1292,7 @@ internal static class Sweep
                         }
                     }
                 }
+                if (metrics != null) { metrics["spill_n"] = spill; metrics["spill_depth"] = depth; }
                 if (spill > 3)
                 {
                     list.Add(("river-spills", $"{spill} points beside the river below its water (up to {depth:F1} m), first at ({sx0:F0},{sz0:F0})"));
@@ -1022,7 +1300,7 @@ internal static class Sweep
             }
             // The river must end in the sea or off the map, not on land inside it.
             float ex = res.m_RiverLineX[m - 1], ez = res.m_RiverLineZ[m - 1];
-            if (Math.Abs(ex) < kHalf - 250f && Math.Abs(ez) < kHalf - 250f && !Wet(ex, ez))
+            if (Math.Abs(ex) < kHalf - 250f && Math.Abs(ez) < kHalf - 250f && !IsWet(res, sea, n, cell, ex, ez))
             {
                 list.Add(("river-ends-on-land", $"line ends dry at ({ex:F0},{ez:F0})"));
             }
@@ -1043,7 +1321,11 @@ internal static class Sweep
                 list.Add(("river-runs-uphill", $"water rises {rise:F2} m downstream at ({res.m_RiverLineX[riseAt]:F0},{res.m_RiverLineZ[riseAt]:F0})"));
             }
         }
+    }
 
+    private static void DetectWaterBodies(GenResult res, float sea, int n, float cell,
+        Dictionary<string, double> metrics, List<(string, string)> list)
+    {
         // --- water bodies: ponds (small closed water not sea/river), stray flooding, dry pits below sea
         {
             var seen = new bool[n * n];
@@ -1124,6 +1406,7 @@ internal static class Sweep
                     ponds++;
                 }
             }
+            if (metrics != null) { metrics["pond_n"] = ponds; }
             if (ponds > 0)
             {
                 list.Add(("pond", $"{ponds} water bodies under 0.04 km2, first at ({px0:F0},{pz0:F0}): {pondInfo}"));
@@ -1148,20 +1431,25 @@ internal static class Sweep
                     if (g < pitLow) { pitLow = g; pitX = x; pitZ = z; }
                 }
             }
+            if (metrics != null) { metrics["pit_n"] = pits; metrics["pit_depth"] = pits > 0 ? sea - pitLow : 0f; }
             if (pits > 30)
             {
                 list.Add(("dry-below-sea", $"{pits} dry cells below sea level (the sea may flood them), lowest {pitLow - sea:F1} m at ({pitX:F0},{pitZ:F0})"));
             }
         }
+    }
 
+    private static void DetectSpikes(GenResult res, Dictionary<string, double> metrics, List<(string, string)> list)
+    {
         // --- terrain spikes: single 3.5 m cells far off their neighbours
         {
             int r = res.m_Resolution;
             int spikes = 0;
             float spX = 0f, spZ = 0f, spOff = 0f;
-            for (int z = 1; z < r - 1; z += 2)
+            // Every pixel: a spike moves its neighbours' offsets by only a quarter of its height, so skipping pixels hides it.
+            for (int z = 1; z < r - 1; z++)
             {
-                for (int x = 1; x < r - 1; x += 2)
+                for (int x = 1; x < r - 1; x++)
                 {
                     int i = z * r + x;
                     float avg = 0.25f * (res.m_Heights[i - 1] + res.m_Heights[i + 1] + res.m_Heights[i - r] + res.m_Heights[i + r]);
@@ -1178,12 +1466,16 @@ internal static class Sweep
                     }
                 }
             }
+            if (metrics != null) { metrics["spike_n"] = spikes; metrics["spike_max"] = Math.Abs(spOff); }
             if (spikes > 0)
             {
                 list.Add(("terrain-spike", $"{spikes} cells over 12 m off their neighbours, worst {spOff:F1} m at ({spX:F0},{spZ:F0})"));
             }
         }
+    }
 
+    private static void DetectResources(GenResult res, List<(string, string)> list)
+    {
         // --- resources
         foreach ((string name, float[] f) in new[] { ("fertile", res.m_Fertility), ("ore", res.m_Ore), ("oil", res.m_Oil), ("groundwater", res.m_GroundWater) })
         {
@@ -1192,17 +1484,30 @@ internal static class Sweep
                 list.Add(("resource-missing", name));
             }
         }
-        return list;
     }
 
-    /// <summary>
-    /// Within 15 m beyond the river's half-width: the bank slope, which rises from 2-3 m under the water at the
-    /// half-width, so the water's edge lies a few metres up it.
-    /// </summary>
-    /// <summary>
-    /// Within two cells of the sea's water: a shore cell at the foot of a cliff, whose sample point lies under sea
-    /// level while the cell's average (what the plan sees) is dry. The sea wets it; not an enclosed pit.
-    /// </summary>
+    /// <summary>Line prefixes tools/bigsweep_analyse.py reads out of the generator log (it matches on the stripped line).
+    /// Keep in step with that script: a prefix missing here silently empties a column of its report.</summary>
+    private static readonly string[] kSummaryPrefixes =
+    {
+        "region ", "landstats:", "coast:", "erosion:", "geology:", "resources:", "hydrology:", "river course:", "river: flows",
+        "river: no stream", "streams:", "tributaries: none fit", "starting tiles:", "style ", "creek head step:", "repairstats:", "hydrobase stats:", "perf hydrobase:",
+        "railway: no second", "no railway:", "dropped ", "railway: cut out",
+    };
+
+    /// <summary>The lines of the full SWEEP_GENLOG output (generator log, land statistics, region) that the analyse script uses, in order.</summary>
+    internal static List<string> SummaryLines(GenResult res, float sea)
+    {
+        var all = res.m_Log.Append(LandStats(res, sea)).Append($"region {res.m_Region}");
+        var keep = new List<string>();
+        foreach (string l in all)
+        {
+            string t = l.Trim();
+            if (kSummaryPrefixes.Any(p => t.StartsWith(p, StringComparison.Ordinal))) { keep.Add(l); }
+        }
+        return keep;
+    }
+
     /// <summary>
     /// One line of land statistics on a 256 grid over the playable map: dry land, of it flat (slope under 5 %),
     /// buildable (under 12 %) and steep (over 35 %), and the dry ground's 5th-95th percentile height above sea.
@@ -1263,6 +1568,95 @@ internal static class Sweep
         return false;
     }
 
+    // Thresholds (measured on regress 12 + quick 70, see NOTES.md): the head lake must be at least half wet; its planned
+    // level may be at most 0.05 m under and 1 m over the river's water at its head.
+    private const float kHeadLakeMinWet = 0.5f;
+    private const float kHeadLakeBelow = -0.05f, kHeadLakeAbove = 1f;
+    // A pixel class (x mod P or z mod P, P = 4 and 16) whose mean |second difference| is this much above the mean of
+    // the other classes. The generator's own terrain shows up to ~14% on classes 1 and 2 of 4 (the inner pixels of each 4-pixel cell), so 20% is the line.
+    private const float kCreaseRatio = 1.20f;
+
+    /// <summary>Head lake cells planned, and how many are wet (water over the ground by 0.3 m) in the final plan.</summary>
+    internal static (int cells, int wet) HeadLakeWet(GenResult res)
+    {
+        int hn = res.m_HydroResolution;
+        float hcell = 2f * kHalf / hn;
+        int cells = 0, wet = 0;
+        for (int i = 0; i + 1 < res.m_HeadLakeCells.Length; i += 2)
+        {
+            float x = res.m_HeadLakeCells[i], z = res.m_HeadLakeCells[i + 1];
+            if (Math.Abs(x) >= kHalf || Math.Abs(z) >= kHalf)
+            {
+                continue;
+            }
+            cells++;
+            int ci = Math.Clamp((int)((z + kHalf) / hcell), 0, hn - 1) * hn + Math.Clamp((int)((x + kHalf) / hcell), 0, hn - 1);
+            if (res.m_WaterSurface[ci] > Program.SamplePublic(res, x, z) + 0.3f)
+            {
+                wet++;
+            }
+        }
+        return (cells, wet);
+    }
+
+    /// <summary>
+    /// Mean |h[i-1] - 2h[i] + h[i+1]| along x and along z, per pixel class (index mod 4, mod 16: the 56 m layer-cache
+    /// grid at 3.5 m pixels). Null if every class is within kCreaseRatio of the mean of the others, else a description.
+    /// </summary>
+    internal static string GridCrease(float[] h, int r, double[] ratios = null)
+    {
+        var sum = new double[2, 16];
+        var cnt = new long[2, 16];
+        Parallel.For(0, 2, axis =>
+        {
+            int s1 = axis == 0 ? 1 : r;
+            for (int a = 2; a < r - 2; a++)
+            {
+                for (int b = 2; b < r - 2; b++)
+                {
+                    int x = axis == 0 ? b : a, z = axis == 0 ? a : b;
+                    int i = z * r + x;
+                    float d = h[i - s1] - 2f * h[i] + h[i + s1];
+                    int c = (axis == 0 ? x : z) & 15;
+                    sum[axis, c] += Math.Abs(d);
+                    cnt[axis, c]++;
+                }
+            }
+        });
+        string worst = null;
+        float worstRatio = 0f;
+        for (int axis = 0; axis < 2; axis++)
+        {
+            foreach (int period in new[] { 4, 16 })
+            {
+                var cs = new double[period];
+                var cc = new long[period];
+                for (int c = 0; c < 16; c++)
+                {
+                    cs[c % period] += sum[axis, c];
+                    cc[c % period] += cnt[axis, c];
+                }
+                double all = 0, allN = 0;
+                for (int c = 0; c < period; c++) { all += cs[c]; allN += cc[c]; }
+                for (int c = 0; c < period; c++)
+                {
+                    double others = (all - cs[c]) / (allN - cc[c]);
+                    float ratio = others > 1e-9 ? (float)(cs[c] / cc[c] / others) : 1f;
+                    if (ratios != null && ratio > ratios[period == 4 ? 0 : 1])
+                    {
+                        ratios[period == 4 ? 0 : 1] = ratio;
+                    }
+                    if (ratio > worstRatio)
+                    {
+                        worstRatio = ratio;
+                        worst = $"|d2h| of pixels with {(axis == 0 ? "x" : "z")} mod {period} = {c} is {100f * (ratio - 1f):F0}% above the other classes";
+                    }
+                }
+            }
+        }
+        return worstRatio > kCreaseRatio ? worst : null;
+    }
+
     private static bool OnRiverBank(GenResult res, float x, float z)
     {
         if (res.m_RiverLineX == null)
@@ -1283,7 +1677,7 @@ internal static class Sweep
         return false;
     }
 
-    private static float D(float x0, float z0, float x1, float z1) => (float)Math.Sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0));
+    private static float D(float x0, float z0, float x1, float z1) => Program.Dist2D(x0, z0, x1, z1);
 
     private static float SegDist(float px, float pz, float ax, float az, float bx, float bz)
     {
@@ -1293,20 +1687,8 @@ internal static class Sweep
         return D(px, pz, ax + dx * t, az + dz * t);
     }
 
-    private static bool Cross(float ax, float az, float bx, float bz, float cx, float cz, float dx, float dz)
-    {
-        // Proper crossings only: collinear pieces never count (the cross-product sign test misfired on long straights).
-        float rX = bx - ax, rZ = bz - az, sX = dx - cx, sZ = dz - cz;
-        float den = rX * sZ - rZ * sX;
-        float lens = (float)Math.Sqrt((rX * rX + rZ * rZ) * (sX * sX + sZ * sZ));
-        if (Math.Abs(den) < 1e-4f * lens)
-        {
-            return false;
-        }
-        float t = ((cx - ax) * sZ - (cz - az) * sX) / den;
-        float u = ((cx - ax) * rZ - (cz - az) * rX) / den;
-        return t > 0f && t < 1f && u > 0f && u < 1f;
-    }
+    private static bool Cross(float ax, float az, float bx, float bz, float cx, float cz, float dx, float dz) =>
+        Program.SegmentsCross(ax, az, bx, bz, cx, cz, dx, dz);
 
 
     private static float Circumradius(float ax, float az, float bx, float bz, float cx, float cz)

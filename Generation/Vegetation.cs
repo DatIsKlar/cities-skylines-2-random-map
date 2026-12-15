@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace RandomMap.Generation
@@ -37,21 +38,11 @@ namespace RandomMap.Generation
             {
                 for (int x = 0; x < n; x++)
                 {
-                    int i = z * n + x;
-                    float h = m_Hydro[i];
-                    if (m_Surface[i] > h - 0.5f)
+                    if (!SampleForestCell(x, z, n, sea, out float a, out float slope, out float gz, out float noise))
                     {
                         continue;
                     }
-                    int x0 = Math.Max(0, x - 1), x1 = Math.Min(n - 1, x + 1);
-                    int z0 = Math.Max(0, z - 1), z1 = Math.Min(n - 1, z + 1);
-                    float gx = (m_Hydro[z * n + x1] - m_Hydro[z * n + x0]) / ((x1 - x0) * kCtrlCell);
-                    float gz = (m_Hydro[z1 * n + x] - m_Hydro[z0 * n + x]) / ((z1 - z0) * kCtrlCell);
-                    float slope = (float)Math.Sqrt(gx * gx + gz * gz);
-                    float a = h - sea;
-                    float px = (-kHalf + (x + 0.5f) * kCtrlCell) / kHalf;
-                    float pz = (-kHalf + (z + 0.5f) * kCtrlCell) / kHalf;
-                    float noise = m_NForest.Fbm(px * 3.7f + 300f, pz * 3.7f - 80f, 5);
+                    int i = z * n + x;
                     // Woods up to the region's density, and a fringe of scattered trees fading out around them.
                     float woods = Math.Max(Math.Min(SmoothStep(t0, t0 + 0.26f, noise), b.m_WoodsMax),
                                            b.m_Fringe * SmoothStep(t0 - 0.35f, t0, noise));
@@ -97,39 +88,13 @@ namespace RandomMap.Generation
         /// <summary>Two-pass chamfer distance (metres) in place: 0 at sources, float.MaxValue elsewhere.</summary>
         private static void Chamfer(float[] d, int n, float cell)
         {
-            float a = cell, b = cell * 1.41421356f;
-            for (int z = 0; z < n; z++)
+            bool any = false;
+            for (int i = 0; i < d.Length; i++)
             {
-                for (int x = 0; x < n; x++)
-                {
-                    int i = z * n + x;
-                    float v = d[i];
-                    if (x > 0) v = Math.Min(v, d[i - 1] + a);
-                    if (z > 0)
-                    {
-                        v = Math.Min(v, d[i - n] + a);
-                        if (x > 0) v = Math.Min(v, d[i - n - 1] + b);
-                        if (x < n - 1) v = Math.Min(v, d[i - n + 1] + b);
-                    }
-                    d[i] = v;
-                }
+                if (d[i] == 0f) { any = true; break; }
             }
-            for (int z = n - 1; z >= 0; z--)
-            {
-                for (int x = n - 1; x >= 0; x--)
-                {
-                    int i = z * n + x;
-                    float v = d[i];
-                    if (x < n - 1) v = Math.Min(v, d[i + 1] + a);
-                    if (z < n - 1)
-                    {
-                        v = Math.Min(v, d[i + n] + a);
-                        if (x < n - 1) v = Math.Min(v, d[i + n + 1] + b);
-                        if (x > 0) v = Math.Min(v, d[i + n - 1] + b);
-                    }
-                    d[i] = v;
-                }
-            }
+            if (!any) { return; }
+            ChamferCore(d, n, cell, cell * kDiag);
         }
 
         /// <summary>
@@ -155,12 +120,11 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            const float spacing = 9f;
-            float keepFactor = (float)Math.Min(1.0, target / (weight * cellArea / (spacing * spacing)));
-            int steps = (int)(2f * kHalf / spacing);
-            var rng = new Rng(m_Req.m_Seed ^ 0x7EE5);
-            var pick = new Rng(m_Req.m_Seed ^ 0x51EC);
-            var clusters = new Noise(m_Req.m_Seed ^ 0x5BEC);
+            float keepFactor = (float)Math.Min(1.0, target / (weight * cellArea / (kTreeSpacing * kTreeSpacing)));
+            int steps = (int)(2f * kHalf / kTreeSpacing);
+            var rng = new Rng(m_Req.m_Seed ^ kTreeRngSalt);
+            var pick = new Rng(m_Req.m_Seed ^ kTreePickSalt);
+            var clusters = new Noise(m_Req.m_Seed ^ kTreeSpeciesNoiseSalt);
             Species[] pal = b.m_Palette;
             var w = new float[pal.Length];
             var counts = new int[pal.Length];
@@ -169,15 +133,15 @@ namespace RandomMap.Generation
             {
                 for (int gx = 0; gx < steps; gx++)
                 {
-                    float x = -kHalf + (gx + rng.NextFloat()) * spacing;
-                    float z = -kHalf + (gz + rng.NextFloat()) * spacing;
+                    float x = -kHalf + (gx + rng.NextFloat()) * kTreeSpacing;
+                    float z = -kHalf + (gz + rng.NextFloat()) * kTreeSpacing;
                     float keepRoll = rng.NextFloat();
-                    float age = rng.Range(0.15f, 0.9f);
-                    float rot = rng.Range(0f, 6.2831853f);
+                    float age = rng.Range(kTreeAgeMin, kTreeAgeMax);
+                    float rot = rng.Range(0f, kTwoPi);
                     int cx = Clamp((int)((x + kHalf) / kCtrlCell), 0, n - 1);
                     int cz = Clamp((int)((z + kHalf) / kCtrlCell), 0, n - 1);
                     int c = cz * n + cx;
-                    if (m_Surface[c] > m_Hydro[c] - 0.5f || m_RoadMask[c] > 0.2f || m_GroundW[c] > 0.7f || m_WaterW[c] > 0.3f)
+                    if (IsTreeSiteBlocked(c))
                     {
                         continue;
                     }
@@ -198,6 +162,7 @@ namespace RandomMap.Generation
                     float coast = 1f - SmoothStep(80f, 400f, dSea[c]);
                     float wet = wetland[c] > forest[c] ? Math.Min(1f, wetland[c] / Math.Max(0.05f, b.m_Wetland)) : 0f;
                     float sum = 0f;
+                    int lastNonZero = 0;
                     for (int j = 0; j < pal.Length; j++)
                     {
                         Species s = pal[j];
@@ -207,6 +172,7 @@ namespace RandomMap.Generation
                         {
                             float cl = Noise.Clamp01(0.5f + 0.9f * clusters.Fbm(x / kHalf * 2.2f + 17.3f * j, z / kHalf * 2.2f - 9.1f * j, 2));
                             v *= 0.3f + 1.4f * cl;
+                            lastNonZero = j;
                         }
                         sum += v;
                         w[j] = sum;
@@ -217,7 +183,7 @@ namespace RandomMap.Generation
                     }
                     float roll = pick.NextFloat() * sum;
                     int k = 0;
-                    while (k < pal.Length - 1 && w[k] <= roll)
+                    while (k < lastNonZero && w[k] <= roll)
                     {
                         k++;
                     }
@@ -230,7 +196,7 @@ namespace RandomMap.Generation
                     m_Out.m_TreeRotation.Add(rot);
                 }
             }
-            var parts = new System.Collections.Generic.List<string>();
+            var parts = new List<string>();
             for (int j = 0; j < pal.Length; j++)
             {
                 if (counts[j] > 0)

@@ -11,7 +11,8 @@ namespace RandomMap.Generation
     public sealed partial class TerrainGenerator
     {
         private const int kLWarpX = 0, kLWarpZ = 1, kLCont = 2, kLPlains = 3, kLHills = 4, kLMask = 5, kLBody = 6,
-            kLPlateau = 7, kLPlateauLevel = 8, kLRidge0 = 9, kLRidge1 = 10, kLBowl = 11, kLSeaMicro = 12, kLayers = 13;
+            kLPlateau = 7, kLPlateauLevel = 8, kLRidge0 = 9, kLRidge1 = 10, kLBowl = 11, kLSeaMicro = 12, kLHard = 13,
+            kLStructBelt = 14, kLStructEscarp = 15, kLCoastDetail = 16, kLayers = 17;
         private const int kLNodes = 1024;
         // One node more before the square and two after, for the cubic: node i sits at origin + (i - 1) * cell.
         private const int kLSide = kLNodes + 3;
@@ -22,7 +23,7 @@ namespace RandomMap.Generation
         private static int BowlCached(bool lod) => lod ? 2 : 4;
         private static readonly float kNorm4 = Noise.FbmNorm(4), kNorm6 = Noise.FbmNorm(6);
 
-        // One 55 MB array, filled for the playable pass, again for the world map, then dropped.
+        // One ~67 MB array (1027 x 1027 x 16 floats), filled for the playable pass, again for the world map, then dropped.
         private float[] m_Layers;
 
         private sealed class LayerBuffers
@@ -60,7 +61,12 @@ namespace RandomMap.Generation
                     cache[o + kLWarpZ] = qz;
                     for (int k = kLCont; k < kLayers; k++)
                     {
-                        cache[o + k] = k == kLBowl && !m_P.m_Bowls ? 0f : Layer(k, px, pz, qx, qz, lod);
+                        cache[o + k] = (k == kLBowl && !m_P.m_Bowls)
+                            || (k == kLHard && !m_FNeedHardLayer)
+                            || (k == kLStructBelt && !m_FReliefStructure)
+                            || (k == kLStructEscarp && !m_FReliefEscarpments)
+                            || (k == kLCoastDetail && !m_FNeedCoastDetail)
+                            ? 0f : Layer(k, px, pz, qx, qz, lod);
                     }
                 }
             });

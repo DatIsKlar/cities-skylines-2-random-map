@@ -111,6 +111,12 @@ namespace RandomMap
                     "species: 100% plants about as many trees as the base map had (80,000 to 250,000), " +
                     "0% leaves the map without trees." },
 
+#if DEV_BUILD
+                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.ExperimentalFlags)), "Experimental flags" },
+                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.ExperimentalFlags)),
+                    "Development build only: names of generator flags (Generation/Flags.cs, e.g. no-bank-cap-line no-bluff-fade-long), " +
+                    "separated by spaces or commas, switched on for every generated map. Unknown names are logged and ignored." },
+#endif
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.VerboseLogging)), "Detailed log" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.VerboseLogging)),
                     "Write every water source to Logs/RandomMap.log." },

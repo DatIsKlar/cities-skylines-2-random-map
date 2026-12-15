@@ -15,11 +15,13 @@ namespace RandomMap.Generation
         private float[] m_TrendT;
         private float[] m_TrendW;
 
+        /// <summary>
         /// Real roads run through valleys and plains. The base map's roads keep their heights, so new land standing
         /// high above one would get a deep trench cut to it. This field holds, within kTrendReach of an at-grade road,
         /// the nearby roads' height (inverse-distance weighted) and a fading weight; <see cref="ApplyTrend"/> lowers
         /// land above that height towards it. Only lowers, so sea floors and causeways are untouched. Reaches past the
         /// map edge so the world map joins up.
+        /// </summary>
         private void BuildTrendField()
         {
             var px = new List<float>();
@@ -37,13 +39,15 @@ namespace RandomMap.Generation
                 py.Add(0.5f * (c.m_Y0 + c.m_Y1) - m_Req.m_SeaLevel);
             }
 
+            if (px.Count == 0)
+            {
+                m_TrendT = null;
+                m_TrendW = null;
+                return;
+            }
             int n = kTrendRes;
             m_TrendT = new float[n * n];
             m_TrendW = new float[n * n];
-            if (px.Count == 0)
-            {
-                return;
-            }
             float[] ax = px.ToArray(), az = pz.ToArray(), ay = py.ToArray();
             const float reach2 = kTrendReach * kTrendReach;
             Parallel.For(0, n, zi =>

@@ -21,7 +21,17 @@ namespace RandomMap.Systems
             MapStyle.Lakes, MapStyle.Custom,
         };
 
+        private static readonly string[] kPresetNames = Array.ConvertAll(kPresets, p => p.ToString());
+        private static readonly string[] kSeaNames = Enum.GetNames(typeof(SeaChoice));
+        private static readonly string[] kLandNames = Enum.GetNames(typeof(LandChoice));
+        private static readonly string[] kRiverNames = Enum.GetNames(typeof(RiverChoice));
+        private static readonly string[] kLakeNames = Enum.GetNames(typeof(LakeChoice));
+        private static readonly string[] kStreamNames = Enum.GetNames(typeof(StreamChoice));
+        private static readonly RegionChoice[] kRegions = (RegionChoice[])Enum.GetValues(typeof(RegionChoice));
+
         private List<string> m_BaseMaps;
+        private string m_CachedKey;
+        private string m_CachedState;
 
         protected override void OnCreate()
         {
@@ -99,16 +109,16 @@ namespace RandomMap.Systems
 
         private static string Label(string id)
         {
+            if (Enum.TryParse(id, out MapStyle style))
+            {
+                return RandomMapMenu.StyleName(style);
+            }
             switch (id)
             {
-                case "RiverValley": return "River Valley";
-                case "Surprise": return "Surprise Me";
-                case "Custom": return "Custom";
                 case "FlowingThrough": return "Flowing through";
                 case "FromTheHills": return "From the hills";
                 case "FromALake": return "From a lake";
                 case "IntoALake": return "Into a lake";
-                case "None": return "None";
                 default: return id;
             }
         }
@@ -130,6 +140,18 @@ namespace RandomMap.Systems
             {
                 return string.Empty;
             }
+            List<string> baseMaps = BaseMaps();
+            int seed = s.UpcomingSeed();
+            bool fixedSeed = s.TryGetFixedSeed(out _);
+            int hills = (int)Math.Round(s.Hilliness * 100f);
+            int water = (int)Math.Round(s.WaterAmount * 100f);
+            int resources = (int)Math.Round(s.ResourceAmount * 100f);
+            int forest = (int)Math.Round(s.ForestAmount * 100f);
+            string key = $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{resources}|{forest}|{seed}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{s.OwnConnections}|{baseMaps.Count}";
+            if (key == m_CachedKey && m_CachedState != null)
+            {
+                return m_CachedState;
+            }
             var sb = new StringBuilder(2048);
             sb.Append('{');
             Prop(sb, "preset", s.Preset.ToString());
@@ -146,36 +168,35 @@ namespace RandomMap.Systems
             Prop(sb, "land", land.ToString());
             Prop(sb, "river", river.ToString());
             Prop(sb, "lakes", lakes.ToString());
-            Options(sb, "presets", Array.ConvertAll(kPresets, p => p.ToString()));
-            Options(sb, "seas", Enum.GetNames(typeof(SeaChoice)));
-            Options(sb, "lands", Enum.GetNames(typeof(LandChoice)));
-            Options(sb, "rivers", Enum.GetNames(typeof(RiverChoice)));
-            Options(sb, "lakeOptions", Enum.GetNames(typeof(LakeChoice)));
+            Options(sb, "presets", kPresetNames);
+            Options(sb, "seas", kSeaNames);
+            Options(sb, "lands", kLandNames);
+            Options(sb, "rivers", kRiverNames);
+            Options(sb, "lakeOptions", kLakeNames);
             Prop(sb, "region", s.Region.ToString());
             Prop(sb, "streams", s.Streams.ToString());
-            Options(sb, "streamOptions", new[] { "None", "Few", "Normal", "Many" });
+            Options(sb, "streamOptions", kStreamNames);
             sb.Append("\"regions\":[");
-            var regions = (RegionChoice[])Enum.GetValues(typeof(RegionChoice));
-            for (int i = 0; i < regions.Length; i++)
+            for (int i = 0; i < kRegions.Length; i++)
             {
                 if (i > 0) sb.Append(',');
                 sb.Append("{\"id\":");
-                Str(sb, regions[i].ToString());
+                Str(sb, kRegions[i].ToString());
                 sb.Append(",\"name\":");
-                Str(sb, Biomes.DisplayName(regions[i]));
+                Str(sb, Biomes.DisplayName(kRegions[i]));
                 sb.Append('}');
             }
             sb.Append("],");
-            Num(sb, "hills", (int)Math.Round(s.Hilliness * 100f));
-            Num(sb, "water", (int)Math.Round(s.WaterAmount * 100f));
-            Num(sb, "resources", (int)Math.Round(s.ResourceAmount * 100f));
-            Num(sb, "forest", (int)Math.Round(s.ForestAmount * 100f));
-            Num(sb, "seed", s.UpcomingSeed());
-            sb.Append("\"fixedSeed\":").Append(s.TryGetFixedSeed(out _) ? "true" : "false").Append(',');
+            Num(sb, "hills", hills);
+            Num(sb, "water", water);
+            Num(sb, "resources", resources);
+            Num(sb, "forest", forest);
+            Num(sb, "seed", seed);
+            sb.Append("\"fixedSeed\":").Append(fixedSeed ? "true" : "false").Append(',');
             Num(sb, "lastSeed", s.LastSeed);
             Prop(sb, "baseMap", s.BaseMap);
-            var maps = new List<string> { RandomMapSetting.kAnyBaseMap };
-            maps.AddRange(BaseMaps());
+            var maps = new List<string>(baseMaps.Count + 1) { RandomMapSetting.kAnyBaseMap };
+            maps.AddRange(baseMaps);
             sb.Append("\"baseMaps\":[");
             for (int i = 0; i < maps.Count; i++)
             {
@@ -187,9 +208,16 @@ namespace RandomMap.Systems
                 sb.Append('}');
             }
             sb.Append("],");
-            sb.Append("\"own\":").Append(s.OwnConnections ? "true" : "false");
+            sb.Append("\"own\":").Append(s.OwnConnections ? "true" : "false").Append(',');
+#if DEV_BUILD
+            sb.Append("\"devBuild\":true");
+#else
+            sb.Append("\"devBuild\":false");
+#endif
             sb.Append('}');
-            return sb.ToString();
+            m_CachedKey = key;
+            m_CachedState = sb.ToString();
+            return m_CachedState;
         }
 
         private static void Prop(StringBuilder sb, string key, string value)
@@ -259,12 +287,7 @@ namespace RandomMap.Systems
                         {
                             if (preset == MapStyle.Custom && s.Preset != MapStyle.Custom)
                             {
-                                // Start the custom mix from what the preset was.
-                                PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out RiverChoice river, out LakeChoice lakes);
-                                s.Sea = sea;
-                                s.Land = land;
-                                s.River = river;
-                                s.Lakes = lakes;
+                                CopyPresetToCustom(s);
                             }
                             s.Preset = preset;
                         }
@@ -275,11 +298,7 @@ namespace RandomMap.Systems
                     case "lakes":
                         if (s.Preset != MapStyle.Custom)
                         {
-                            PresetParts(s.Preset, out SeaChoice sea0, out LandChoice land0, out RiverChoice river0, out LakeChoice lakes0);
-                            s.Sea = sea0;
-                            s.Land = land0;
-                            s.River = river0;
-                            s.Lakes = lakes0;
+                            CopyPresetToCustom(s);
                             s.Preset = MapStyle.Custom;
                         }
                         if (key == "sea" && Enum.TryParse(value, out SeaChoice sc)) s.Sea = sc;
@@ -350,6 +369,15 @@ namespace RandomMap.Systems
             {
                 Mod.Log.Warn(e, $"map generator panel: setting {key} = '{value}' failed");
             }
+        }
+
+        private static void CopyPresetToCustom(RandomMapSetting s)
+        {
+            PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out RiverChoice river, out LakeChoice lakes);
+            s.Sea = sea;
+            s.Land = land;
+            s.River = river;
+            s.Lakes = lakes;
         }
     }
 }

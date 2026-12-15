@@ -31,7 +31,7 @@ namespace RandomMap
         public void OnLoad(UpdateSystem updateSystem)
         {
             Log.effectivenessLevel = Level.Info;
-            Log.Info("RandomMap loading (target: Cities: Skylines II 1.6.2f1).");
+            Log.Info("RandomMap loading (target: Cities: Skylines II 1.7.0f1).");
 
             Settings = new RandomMapSetting(this);
             Settings.RegisterInOptionsUI();

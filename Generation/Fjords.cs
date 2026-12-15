@@ -14,6 +14,7 @@ namespace RandomMap.Generation
         }
 
         private List<Inlet> m_Inlets;
+        private bool m_InletsAreRias;
 
         /// <summary>Land rises from the inlet's shore at this rate (land units per metre): full relief ~450 m back.</summary>
         private const float kInletRise = 0.35f / 450f;
@@ -29,11 +30,15 @@ namespace RandomMap.Generation
         private void BuildInlets()
         {
             m_Inlets = null;
-            if (m_P.m_Sea == SeaMode.None || m_Out.m_Region != RegionChoice.Fjords)
+            m_InletsAreRias = false;
+            bool isFjord = m_P.m_Sea != SeaMode.None && m_Out.m_Region == RegionChoice.Fjords;
+            bool isRia = !isFjord && m_FCoastRias && m_P.m_Sea != SeaMode.None && !m_P.m_Archipelago && m_P.m_HillAmp >= 50f;
+            if (!isFjord && !isRia)
             {
                 return;
             }
-            var rng = new Rng(m_Req.m_Seed ^ 0xF10D);
+            m_InletsAreRias = isRia;
+            var rng = new Rng(m_Req.m_Seed ^ (isRia ? 0x8C1A0 : 0xF10D));
             const int g = 128;
             float cell = 2f * kHalf / g;
             var h = new float[g * g];
@@ -41,7 +46,7 @@ namespace RandomMap.Generation
             {
                 for (int x = 0; x < g; x++)
                 {
-                    h[z * g + x] = Shape(-kHalf + (x + 0.5f) * cell, -kHalf + (z + 0.5f) * cell, true, false);
+                    h[z * g + x] = Shape(-kHalf + (x + 0.5f) * cell, -kHalf + (z + 0.5f) * cell, true);
                 }
             });
 
@@ -64,7 +69,9 @@ namespace RandomMap.Generation
                 }
             }
             float shoreKm = shore.Count * cell / 1000f;
-            int want = Clamp((int)Math.Round(shoreKm / 6f * rng.Range(0.7f, 1.3f)), shore.Count > 0 ? 1 : 0, 5);
+            int maxWant = isRia ? 4 : 5;
+            float kmPerInlet = isRia ? 8.5f : 6f;
+            int want = Clamp((int)Math.Round(shoreKm / kmPerInlet * rng.Range(0.7f, 1.3f)), shore.Count > 0 ? 1 : 0, maxWant);
             var inlets = new List<Inlet>();
             int tries = 0, rejected = 0;
             while (inlets.Count < want && tries++ < 60 && shore.Count > 0)
@@ -111,13 +118,13 @@ namespace RandomMap.Generation
                 }
                 parts.Add($"{len / 1000f:F1} km x {2f * a.m_HW[0]:F0} m at ({a.m_X[0]:F0},{a.m_Z[0]:F0})");
             }
-            Log($"fjords: {inlets.Count} inlets (wanted {want} for {shoreKm:F0} km of shore): {string.Join("; ", parts)}");
+            Log($"{(isRia ? "rias" : "fjords")}: {inlets.Count} inlets (wanted {want} for {shoreKm:F0} km of shore): {string.Join("; ", parts)}");
         }
 
-        private Inlet WalkInlet(ref Rng rng, List<Inlet> others, float sx, float sz, float dx, float dz, int inlets0)
+        private Inlet WalkInlet(ref Rng rng, List<Inlet> others, float sx, float sz, float dx, float dz, int inletSeed)
         {
-            float length = rng.Range(2000f, 6000f);
-            float hw0 = rng.Range(150f, 300f);
+            float length = m_InletsAreRias ? rng.Range(1600f, 4400f) : rng.Range(2000f, 6000f);
+            float hw0 = m_InletsAreRias ? rng.Range(130f, 270f) : rng.Range(150f, 300f);
             const float step = 150f;
             var xs = new List<float>();
             var zs = new List<float>();
@@ -143,7 +150,7 @@ namespace RandomMap.Generation
                     {
                         continue;
                     }
-                    float ah = Shape(x + ux * 400f, z + uz * 400f, true, false) + Math.Abs(a) * 4f + rng.Range(0f, 6f);
+                    float ah = Shape(x + ux * 400f, z + uz * 400f, true) + Math.Abs(a) * 4f + rng.Range(0f, 6f);
                     if (ah < bestH)
                     {
                         bestH = ah;
@@ -160,8 +167,8 @@ namespace RandomMap.Generation
                 // Inland on both sides too, so it never runs along the coast cutting off a strip of land.
                 float sideX = -bz * (hw + 400f), sideZ = bx * (hw + 400f);
                 if (InletBlocked(nx, nz, 1200f, hw + 700f) || TooCloseToInlets(others, nx, nz, 1500f) ||
-                    (along > 600f && (Shape(nx, nz, true, false) < 0f || Shape(nx + sideX, nz + sideZ, true, false) < 0f ||
-                                      Shape(nx - sideX, nz - sideZ, true, false) < 0f)))
+                    (along > 600f && (Shape(nx, nz, true) < 0f || Shape(nx + sideX, nz + sideZ, true) < 0f ||
+                                      Shape(nx - sideX, nz - sideZ, true) < 0f)))
                 {
                     break;
                 }
@@ -193,8 +200,10 @@ namespace RandomMap.Generation
             for (int k = 0; k < xs.Count; k++)
             {
                 float t = Math.Max(0, k - sea) * step / Math.Max(step, along);
-                // Narrows to the head, with wider basins and narrower sills along the way.
-                inlet.m_HW[k] = hw0 * (1f - 0.4f * t) * (1f + 0.3f * m_NCoast.Fbm(k * step / 1800f + 91f, 17f * inlets0, 2));
+                // Narrows to a tapered glacial valley head (avoiding blunt semicircular capsule end-caps), with wider
+                // basins and narrower sills along the way.
+                float headTaper = 1f - 0.58f * SmoothStep(0.68f, 1.0f, t);
+                inlet.m_HW[k] = hw0 * (1f - 0.35f * t) * headTaper * (1f + 0.3f * m_NCoast.Fbm(k * step / 1800f + 91f, 17f * inletSeed, 2));
                 inlet.m_MinX = Math.Min(inlet.m_MinX, xs[k]);
                 inlet.m_MaxX = Math.Max(inlet.m_MaxX, xs[k]);
                 inlet.m_MinZ = Math.Min(inlet.m_MinZ, zs[k]);
@@ -277,14 +286,15 @@ namespace RandomMap.Generation
                 }
                 // Walls not ruled straight: the shore wanders in and out by up to ~a third of the half width (more pinched
                 // a narrow sill shut and left a dry pocket under sea level behind it).
-                float side = best + 0.35f * bestHW * m_NCoast.Fbm(x / 700f + 13f, z / 700f - 7f, 2);
-                // Past ~450 m it climbs away fast: 10+ land units at the reach (land never tops ~3), so the cut-off leaves no step.
-                float far = Math.Max(0f, side - 450f) / 200f;
-                // Deep in the middle (U-shaped glacial trough): ~70 m under a cliff coast.
-                // Above the water the first 125 m rise at an open coast's rate (so the cliff and beach profile in ShapeWith
-                // spread as there), then steeply.
-                float up = side <= 0f ? side * kInletRise : side < 125f ? side * kShoreRise : 125f * kShoreRise + (side - 125f) * kInletRise;
-                float target = up + far * far + 0.25f * Math.Min(0f, side) / bestHW;
+                float side = best + (m_InletsAreRias ? 0.42f : 0.35f) * bestHW * m_NCoast.Fbm(x / 700f + 13f, z / 700f - 7f, 2);
+                // Past ~450 m (650 m for gentler rias) it climbs away fast: 10+ land units at the reach, leaving no step.
+                float wallSpan = m_InletsAreRias ? 650f : 450f;
+                float riseRate = m_InletsAreRias ? kRiaRise : kInletRise;
+                float far = Math.Max(0f, side - wallSpan) / 200f;
+                // Deep in the middle (U-shaped glacial trough for fjords, shallower flooded valley for rias).
+                float up = side <= 0f ? side * riseRate : side < 125f ? side * kShoreRise : 125f * kShoreRise + (side - 125f) * riseRate;
+                float depthBias = m_InletsAreRias ? 0.16f : 0.25f;
+                float target = up + far * far + depthBias * Math.Min(0f, side) / bestHW;
                 if (target < land + 0.06f)
                 {
                     land = SmoothMin(land, target, 0.06f);

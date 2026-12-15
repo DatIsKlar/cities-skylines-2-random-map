@@ -164,6 +164,19 @@ namespace RandomMap
             set => m_ForestAmount = Mathf.Clamp(value, 0f, 1.5f);
         }
 
+#if DEV_BUILD
+        private string m_ExperimentalFlags = string.Empty;
+
+        /// <summary>Dev builds only: names from Generation/Flags.cs (spaces or commas) switched on for every generated map.</summary>
+        [SettingsUISection(kSection, kStatusGroup)]
+        [SettingsUITextInput]
+        public string ExperimentalFlags
+        {
+            get => m_ExperimentalFlags;
+            set => m_ExperimentalFlags = (value ?? string.Empty).Trim();
+        }
+#endif
+
         [SettingsUISection(kSection, kStatusGroup)]
         public bool VerboseLogging
         {
@@ -184,7 +197,7 @@ namespace RandomMap
 
         public bool TryGetFixedSeed(out int seed)
         {
-            return int.TryParse(m_Seed, NumberStyles.Integer, CultureInfo.InvariantCulture, out seed);
+            return int.TryParse(m_Seed, NumberStyles.Integer, CultureInfo.InvariantCulture, out seed) && seed > 0;
         }
 
         public DropdownItem<string>[] GetBaseMapItems()
@@ -213,6 +226,9 @@ namespace RandomMap
             m_ResourceAmount = 1f;
             m_ForestAmount = 1f;
             m_VerboseLogging = false;
+#if DEV_BUILD
+            m_ExperimentalFlags = string.Empty;
+#endif
             m_OwnConnections = true;
             m_Preset = MapStyle.Surprise;
             Sea = SeaChoice.Random;

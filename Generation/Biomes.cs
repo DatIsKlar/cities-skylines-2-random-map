@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 
 namespace RandomMap.Generation
@@ -165,15 +164,20 @@ namespace RandomMap.Generation
                 return 0;
             }
             float t = roll * sum, acc = 0f;
+            int lastNonZero = 0;
             for (int i = 0; i < w.Length; i++)
             {
+                if (w[i] > 0f)
+                {
+                    lastNonZero = i;
+                }
                 acc += w[i];
                 if (t < acc && w[i] > 0f)
                 {
                     return i;
                 }
             }
-            return w.Length - 1;
+            return lastNonZero;
         }
 
         // Weights by enum value. SeaChoice: Random, None, Coast, Island, Archipelago.

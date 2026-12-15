@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace RandomMap.Generation
 {
@@ -100,6 +102,13 @@ namespace RandomMap.Generation
         public const float kPlayableHalf = 7168f;
         public const float kWorldHalf = 28672f;
 
+        /// <summary>
+        /// Canonical filename stem for a dumped base-map request TSV, shared by RandomMapLoadSystem.DumpRequest
+        /// and Preview/MapSpec.BaseFile so writer and reader agree on spaces, hyphens, and invalid characters.
+        /// </summary>
+        public static string SanitizeBaseName(string name) =>
+            string.Join("_", (name ?? string.Empty).Trim().Split(Path.GetInvalidFileNameChars())).Replace(' ', '_').Replace('-', '_');
+
         public int m_Seed;
         public MapStyle m_Style;
 
@@ -170,6 +179,78 @@ namespace RandomMap.Generation
         public static float StreamDensity(StreamChoice c) => c == StreamChoice.None ? 0f : c == StreamChoice.Few ? 0.5f : c == StreamChoice.Many ? 2f : 1f;
         /// <summary>Gully erosion on hill and mountain sides: 0 none, 1 normal.</summary>
         public float m_Erosion = 1f;
+        /// <summary>
+        /// Land shaping by stream-power erosion on the trace grid before the river is traced (StreamPower.cs, P4): 0 off
+        /// (bit-exact with the old generator), 1 full; scales the carved depth.
+        /// </summary>
+        public float m_LandShape = 0f;
+        /// <summary>Named feature flags that are on (Flags.cs); empty = defaults, bit-exact. Private on purpose: the ONLY way the
+        /// generator learns a flag's value is <see cref="Flag"/>, which records the name (the sweep cache skips a flag that was never read).</summary>
+        private readonly HashSet<string> m_Flags = new HashSet<string>();
+        // Names read through Flag(): a bit per Flags.Known entry (two longs = 128 bits) plus a locked set for names outside
+        // the list. Per request, so two maps generating at once record separately; generation may call Flag from Parallel.For.
+        private long m_FlagsRead0, m_FlagsRead1; // enforced <= 128 entries by Flags' static constructor
+        private HashSet<string> m_FlagsReadOther;
+        private readonly object m_FlagsLock = new object();
+
+        /// <summary>Self-test only: when the terminal-lake retry restores the first river, record in
+        /// GenResult.m_RetryRestoreDiff which fields differ from before the retry. No effect on the map.</summary>
+        public bool m_CheckRetryRestore;
+
+        public void SetFlag(string name) => m_Flags.Add(name);
+        public void ClearFlag(string name) => m_Flags.Remove(name);
+
+        public bool Flag(string name)
+        {
+            NoteFlagRead(name);
+            return m_Flags.Contains(name);
+        }
+
+        private void NoteFlagRead(string name)
+        {
+            int i = Flags.IndexOf(name);
+            if (i >= 0)
+            {
+                if (i < 64)
+                {
+                    long bit = 1L << i;
+                    if ((System.Threading.Volatile.Read(ref m_FlagsRead0) & bit) != 0) { return; }
+                    lock (m_FlagsLock) { System.Threading.Volatile.Write(ref m_FlagsRead0, m_FlagsRead0 | bit); }
+                }
+                else
+                {
+                    long bit = 1L << (i - 64);
+                    if ((System.Threading.Volatile.Read(ref m_FlagsRead1) & bit) != 0) { return; }
+                    lock (m_FlagsLock) { System.Threading.Volatile.Write(ref m_FlagsRead1, m_FlagsRead1 | bit); }
+                }
+                return;
+            }
+            lock (m_FlagsLock) { (m_FlagsReadOther ??= new HashSet<string>()).Add(name); }
+        }
+
+        /// <summary>Every flag name Flag() was asked about so far, sorted (also those that were off).</summary>
+        public string[] FlagsRead()
+        {
+            var list = new List<string>();
+            lock (m_FlagsLock)
+            {
+                for (int i = 0; i < Flags.Known.Length; i++)
+                {
+                    long word = i < 64 ? m_FlagsRead0 : m_FlagsRead1;
+                    int shift = i < 64 ? i : i - 64;
+                    if ((word & (1L << shift)) != 0) { list.Add(Flags.Known[i].Name); }
+                }
+                if (m_FlagsReadOther != null) { list.AddRange(m_FlagsReadOther); }
+            }
+            list.Sort(StringComparer.Ordinal);
+            return list.ToArray();
+        }
+
+        /// <summary>Counts the reads of another request as read here too (a second generation that belongs to the same output).</summary>
+        public void MergeFlagsRead(GenRequest other)
+        {
+            foreach (string n in other.FlagsRead()) { NoteFlagRead(n); }
+        }
     }
 
     public struct LakeSource
@@ -180,8 +261,19 @@ namespace RandomMap.Generation
         public float m_Radius;
     }
 
+    /// <summary>The planner's route grids (256 x 256, cell 2 * playable half / 256), by reference; read-only for diagnostics.</summary>
+    public sealed class RouteDiagData
+    {
+        public int m_N;
+        public float[] m_H, m_Hs;
+        public bool[] m_River, m_RiverNear, m_Lake, m_Wet;
+    }
+
     public sealed class GenResult
     {
+        /// <summary>Sentinel for a dry cell in m_WaterSurface / m_BackdropWater (no water).</summary>
+        public const float Dry = float.MinValue;
+
         public MapStyle m_Style;
         /// <summary>What went into the map, e.g. "coast + hilly + river" (Surprise Me rolls it).</summary>
         public string m_Recipe;
@@ -213,11 +305,15 @@ namespace RandomMap.Generation
         public float[] m_RiverLineX, m_RiverLineZ, m_RiverLineSurface, m_RiverLineHalfWidth;
         /// <summary>The river comes out of a lake at its head (a hollow on its course or one flooded there).</summary>
         public bool m_RiverLakeHead;
+        /// <summary>The head lake TryHeadLake committed: centre x, z, water level above sea, planned area (m2); null if none.</summary>
+        public float[] m_HeadLake;
+        /// <summary>The head lake's planned cells (28 m grid) as x, z pairs; null if none.</summary>
+        public float[] m_HeadLakeCells;
         /// <summary>The river ends in a big lake on the map (TryTerminalLake).</summary>
         public bool m_RiverIntoLake;
         /// <summary>Deepest point of the river's head or end lake: x, z, level above sea. Null if none.</summary>
         public float[] m_RiverLakeCheck;
-        /// <summary>Diagnostics: land under each river point, and the traced grid course (x, z pairs).</summary>
+        /// <summary>Diagnostics: land under each river point, and the traced grid course (x, z, h triples).</summary>
         public float[] m_RiverLineLand, m_RiverTrace;
 
         /// <summary>Starting tiles as indices on the 23 x 23 grid (z * 23 + x), or null.</summary>
@@ -226,8 +322,11 @@ namespace RandomMap.Generation
 
         public readonly List<LakeSource> m_Lakes = new List<LakeSource>();
 
-        /// <summary>The mod's own connections (stage 2), empty when the base map's are kept.</summary>
+        /// <summary>The mod's own planned connections, empty when the base map's are kept.</summary>
         public readonly List<PlannedNet> m_Planned = new List<PlannedNet>();
+
+        /// <summary>Diagnostics only (env RANDOMMAP_ROUTEDIAG=1, else null): the route grids the planner used (Preview/RouteDiag.cs).</summary>
+        public RouteDiagData m_RouteDiag;
 
         /// <summary>Points along the river channel (x, z, water surface above sea) and beside it, for the self-test.</summary>
         public readonly List<float[]> m_RiverProbes = new List<float[]>();
@@ -235,6 +334,8 @@ namespace RandomMap.Generation
         public readonly List<float[]> m_CreekProbes = new List<float[]>();
         /// <summary>Points 50 m beside the tributaries (x, z): should stay dry.</summary>
         public readonly List<float[]> m_CreekBankProbes = new List<float[]>();
+        /// <summary>Worst head step of any creek: the steepest drop over 50 m of its bed within 300 m of its spring, as a fraction (0.05 = 5 %); NaN without creeks. Metric only.</summary>
+        public float m_CreekHeadStep = float.NaN;
         public readonly List<float[]> m_BankProbes = new List<float[]>();
 
         /// <summary>The region after Random was rolled, and its biome (null for the base map's own trees and climate).</summary>
@@ -271,6 +372,30 @@ namespace RandomMap.Generation
 
         public float m_LandFraction;
         public float m_StartAreaLandFraction;
+        /// <summary>With GenRequest.m_CheckRetryRestore: fields the terminal-lake retry left changed; null if it did not restore.</summary>
+        public string[] m_RetryRestoreDiff;
         public readonly List<string> m_Log = new List<string>();
+
+        /// <summary>
+        /// Ground height at world (x, z), bilinear between heightmap pixel centres.
+        /// Shared by Preview (SweepShared.Sample) and Systems (RandomMapLoadSystem.SampleHeights);
+        /// Preview/tools/ground_check.py mirrors this formula in Python.
+        /// </summary>
+        public float SampleHeight(float x, float z)
+        {
+            int n = m_Resolution;
+            float fx = (x + GenRequest.kPlayableHalf) / (2f * GenRequest.kPlayableHalf) * n - 0.5f;
+            float fz = (z + GenRequest.kPlayableHalf) / (2f * GenRequest.kPlayableHalf) * n - 0.5f;
+            int x0 = Math.Clamp((int)Math.Floor(fx), 0, n - 1);
+            int z0 = Math.Clamp((int)Math.Floor(fz), 0, n - 1);
+            int x1 = Math.Min(x0 + 1, n - 1);
+            int z1 = Math.Min(z0 + 1, n - 1);
+            float tx = Math.Clamp(fx - x0, 0f, 1f);
+            float tz = Math.Clamp(fz - z0, 0f, 1f);
+            float[] h = m_Heights;
+            float a = h[z0 * n + x0] + (h[z0 * n + x1] - h[z0 * n + x0]) * tx;
+            float b = h[z1 * n + x0] + (h[z1 * n + x1] - h[z1 * n + x0]) * tx;
+            return a + (b - a) * tz;
+        }
     }
 }

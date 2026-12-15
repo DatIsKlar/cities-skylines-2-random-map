@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 
 namespace RandomMap.Generation
@@ -116,9 +117,16 @@ namespace RandomMap.Generation
                         maxZ = Math.Max(maxZ, poly[i + 1]);
                     }
                 }
-                p.m_StartX = sx / count / kHalf;
-                p.m_StartZ = sz / count / kHalf;
-                p.m_StartRadius = 0.5f * Math.Max(maxX - minX, maxZ - minZ) / kHalf;
+                if (count > 0)
+                {
+                    p.m_StartX = sx / count / kHalf;
+                    p.m_StartZ = sz / count / kHalf;
+                    p.m_StartRadius = 0.5f * Math.Max(maxX - minX, maxZ - minZ) / kHalf;
+                }
+                else
+                {
+                    p.m_StartRadius = 0.13f;
+                }
             }
             else
             {
@@ -149,7 +157,7 @@ namespace RandomMap.Generation
             float roadAngle = hasRoadDir ? 0.5f * (float)Math.Atan2(dirS, dirC) : rng.Range(0f, (float)Math.PI);
             bool hasShipSide = wn > 1f;
 
-            var ctx = new Context { m_Water = water, m_RoadAngle = roadAngle, m_HasShipSide = hasShipSide, m_ShipX = wn > 0f ? wx / wn : 0f, m_ShipZ = wn > 0f ? wz / wn : 0f, m_ChooseStart = req.m_ChooseStart };
+            var ctx = new Context { m_Water = water, m_LakeWater = TerrainGenerator.Clamp(req.m_WaterAmount, 0.25f, 3f), m_RoadAngle = roadAngle, m_HasShipSide = hasShipSide, m_ShipX = wn > 0f ? wx / wn : 0f, m_ShipZ = wn > 0f ? wz / wn : 0f, m_ChooseStart = req.m_ChooseStart };
             switch (p.m_Style)
             {
                 case MapStyle.Archipelago:
@@ -199,12 +207,27 @@ namespace RandomMap.Generation
                     RiverChoice river = custom ? req.m_River : RiverChoice.Random;
                     LakeChoice lakes = custom ? req.m_Lakes : LakeChoice.Random;
                     Biomes.BiasMix(biome, req.m_Seed, ref sea, ref land, ref river, ref lakes);
-                    p.SetupMix(ref rng, ctx, sea, land, river, lakes);
+                    p.SetupMix(ref rng, ctx, sea, land, river, lakes, !req.Flag(Flags.NoMixOwnStreams), req.m_Seed);
                     break;
                 }
             }
 
             p.m_WarpAmp = rng.Range(0.22f, 0.38f);
+
+            // Fjords are mountainous coastal landscapes even when paired with Coast or Island (Archipelago already
+            // gets rugged skerries + 56 m fjord cliffs; respect explicit Flat/Gentle Custom choices). Zero RNG draws.
+            if (biome?.m_Region == RegionChoice.Fjords
+                && p.m_Sea != SeaMode.None
+                && !p.m_Archipelago
+                && !(p.m_Style == MapStyle.Custom && (req.m_Land == LandChoice.Flat || req.m_Land == LandChoice.Gentle)))
+            {
+                p.m_HillAmp = Math.Max(p.m_HillAmp, 105f);
+                p.m_MtnAmp = Math.Min(1050f, Math.Max(p.m_MtnAmp * 1.35f, 780f));
+                p.m_MtnBias = Math.Max(p.m_MtnBias + 0.14f, 0.18f);
+                p.m_MtnLo = Math.Min(p.m_MtnLo, 0.42f);
+                p.m_MtnHi = Math.Min(p.m_MtnHi, 0.72f);
+                p.m_MtnCover = Math.Min(p.m_MtnCover, -0.14f);
+            }
 
             // The region's lakes: glacial land (boreal, subarctic, fjords) is full of them, deserts have few. Scales
             // every lake setting but None; no random draw, so nothing else on the map moves.
@@ -224,6 +247,9 @@ namespace RandomMap.Generation
         private struct Context
         {
             public float m_Water;
+            /// <summary>The water amount without the region's water scale: the lake settings get the region's LakeScale
+            /// afterwards, so scaling them by the water scale as well counted a dry region's dryness twice.</summary>
+            public float m_LakeWater;
             public float m_RoadAngle;
             public bool m_HasShipSide;
             public float m_ShipX, m_ShipZ;
@@ -242,11 +268,11 @@ namespace RandomMap.Generation
             m_Archipelago = true;
             m_ContAmp = 0.2f;
             float scale = 1f / (float)Math.Sqrt(ctx.m_Water);
-            var x = new System.Collections.Generic.List<float>();
-            var z = new System.Collections.Generic.List<float>();
-            var r = new System.Collections.Generic.List<float>();
-            var asp = new System.Collections.Generic.List<float>();
-            var rot = new System.Collections.Generic.List<float>();
+            var x = new List<float>();
+            var z = new List<float>();
+            var r = new List<float>();
+            var asp = new List<float>();
+            var rot = new List<float>();
             // Near the middle, unless the base map's starting tiles are kept: then on them.
             float lim = ctx.m_ChooseStart ? 0.2f : 0.6f;
             float mainX = Math.Max(-lim, Math.Min(lim, m_StartX));
@@ -312,7 +338,6 @@ namespace RandomMap.Generation
                 m_IsleCos[i] = (float)Math.Cos(rot[i]);
                 m_IsleSin[i] = (float)Math.Sin(rot[i]);
             }
-            m_HillAmp = 70f;
             m_MtnAmp = rng.Range(200f, 500f);
             m_MtnBias = rng.Range(-0.1f, 0.1f);
             m_MtnLo = 0.5f;
@@ -399,24 +424,21 @@ namespace RandomMap.Generation
             m_MtnCover = -0.18f;
             m_PlateauLevel = 0.5f;
             m_PlateauRarity = 0.25f;
-            m_StartClearIn = 0.05f;
-            m_StartClearOut = 0.3f;
             // Keep the peaks: roads still get valleys, mountains stay tall further out.
             m_TrendStrength = 0.55f;
             m_MinLakeArea = 250000f;
             m_MinLakeDepth = 6f;
-            m_MaxLakes = (int)(12 * ctx.m_Water);
+            m_MaxLakes = (int)(12 * ctx.m_LakeWater);
         }
 
         private void SetupLakes(ref Rng rng, Context ctx)
         {
             m_Bowls = true;
-            m_BowlThreshold = 0.32f - (ctx.m_Water - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
+            m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
             m_BowlDepth = rng.Range(90f, 140f);
             m_HillAmp = 55f;
             m_MtnAmp = rng.Range(100f, 300f);
             m_MtnBias = -0.15f;
-            m_PlainsAmp = 30f;
             m_MinLakeArea = 100000f;
             m_MinLakeDepth = 2.5f;
             m_MaxLakes = 50;
@@ -424,27 +446,38 @@ namespace RandomMap.Generation
 
         /// <summary>
         /// Surprise Me and the generator panel's custom mix: sea, land, river and lakes, each chosen or rolled
-        /// (Random). All rolls happen either way, so a part left random comes out the same for a seed whatever the
-        /// others are.
+        /// (Random). Each part has its own random stream (ownStreams), so a part left random rolls the same numbers for
+        /// a seed whatever the others are (what a roll means can still depend on another part: a river is rarer on an
+        /// island). With flag no-mix-own-streams all parts share the map's stream and use different counts of numbers,
+        /// so changing one part re-rolls those after it.
         /// </summary>
-        private void SetupMix(ref Rng rng, Context ctx, SeaChoice seaChoice, LandChoice landChoice, RiverChoice riverChoice, LakeChoice lakeChoice)
+        private void SetupMix(ref Rng rng, Context ctx, SeaChoice seaChoice, LandChoice landChoice, RiverChoice riverChoice, LakeChoice lakeChoice,
+            bool ownStreams, int seed)
         {
-            var parts = new System.Collections.Generic.List<string>();
-            float seaRoll = rng.NextFloat();
+            var seaOwn = new Rng(seed ^ 0x5EA5A17);
+            var landOwn = new Rng(seed ^ 0x1A4D5A1);
+            var riverOwn = new Rng(seed ^ 0x21BE55A);
+            var lakeOwn = new Rng(seed ^ 0x3A8E5A7);
+            ref Rng seaRng = ref (ownStreams ? ref seaOwn : ref rng);
+            ref Rng landRng = ref (ownStreams ? ref landOwn : ref rng);
+            ref Rng riverRng = ref (ownStreams ? ref riverOwn : ref rng);
+            ref Rng lakeRng = ref (ownStreams ? ref lakeOwn : ref rng);
+            var parts = new List<string>();
+            float seaRoll = seaRng.NextFloat();
             SeaChoice sea = seaChoice != SeaChoice.Random ? seaChoice
                 : seaRoll < 0.4f ? SeaChoice.Coast : seaRoll < 0.52f ? SeaChoice.Island : seaRoll < 0.6f ? SeaChoice.Archipelago : SeaChoice.None;
             switch (sea)
             {
                 case SeaChoice.Coast:
-                    SetupCoast(ref rng, ctx);
+                    SetupCoast(ref seaRng, ctx);
                     parts.Add("coast");
                     break;
                 case SeaChoice.Island:
-                    SetupIsland(ref rng, ctx);
+                    SetupIsland(ref seaRng, ctx);
                     parts.Add("island");
                     break;
                 case SeaChoice.Archipelago:
-                    SetupArchipelago(ref rng, ctx);
+                    SetupArchipelago(ref seaRng, ctx);
                     parts.Add("archipelago");
                     break;
                 default:
@@ -454,7 +487,7 @@ namespace RandomMap.Generation
             }
 
             // Relief: flat or low rolling land, hills, or high mountains.
-            float reliefRoll = rng.NextFloat();
+            float reliefRoll = landRng.NextFloat();
             // A river from the hills needs hills: with the land left to chance it is hilly or mountainous.
             LandChoice land = landChoice != LandChoice.Random ? landChoice
                 : riverChoice == RiverChoice.FromTheHills ? (reliefRoll < 0.6f ? LandChoice.Hilly : LandChoice.Mountainous)
@@ -462,68 +495,82 @@ namespace RandomMap.Generation
             switch (land)
             {
                 case LandChoice.Flat:
-                    m_PlainsAmp = rng.Range(6f, 14f);
-                    m_HillAmp = rng.Range(10f, 25f);
-                    m_MtnAmp = rng.Range(30f, 80f);
+                    m_PlainsAmp = landRng.Range(6f, 14f);
+                    m_HillAmp = landRng.Range(10f, 25f);
+                    m_MtnAmp = landRng.Range(30f, 80f);
                     m_MtnBias = -0.3f;
                     parts.Add("flat");
                     break;
                 case LandChoice.Gentle:
-                    m_PlainsAmp = rng.Range(15f, 35f);
-                    m_HillAmp = rng.Range(35f, 70f);
-                    m_MtnAmp = rng.Range(80f, 250f);
-                    m_MtnBias = rng.Range(-0.2f, -0.05f);
+                    m_PlainsAmp = landRng.Range(15f, 35f);
+                    m_HillAmp = landRng.Range(35f, 70f);
+                    m_MtnAmp = landRng.Range(80f, 250f);
+                    m_MtnBias = landRng.Range(-0.2f, -0.05f);
                     parts.Add("gentle");
                     break;
                 case LandChoice.Hilly:
-                    m_PlainsAmp = rng.Range(20f, 40f);
-                    m_HillAmp = rng.Range(60f, 110f);
-                    m_MtnAmp = rng.Range(300f, 750f);
-                    m_MtnBias = rng.Range(-0.05f, 0.12f);
+                    m_PlainsAmp = landRng.Range(20f, 40f);
+                    m_HillAmp = landRng.Range(60f, 110f);
+                    m_MtnAmp = landRng.Range(300f, 750f);
+                    m_MtnBias = landRng.Range(-0.05f, 0.12f);
                     parts.Add("hilly");
                     break;
                 default:
                 {
-                    float keepLakes = m_MaxLakes;
-                    SetupHighMountains(ref rng, ctx);
+                    // High mountains replace the land style's lake settings (fewer, deeper lakes). Islands keep
+                    // theirs entirely: a small island needs its lakes, whatever the relief.
+                    int keepLakes = m_MaxLakes;
+                    float keepMinArea = m_MinLakeArea, keepMinDepth = m_MinLakeDepth;
+                    SetupHighMountains(ref landRng, ctx);
                     if (m_Sea == SeaMode.Island)
                     {
-                        m_MaxLakes = (int)keepLakes;
+                        m_MaxLakes = keepLakes;
+                        m_MinLakeArea = keepMinArea;
+                        m_MinLakeDepth = keepMinDepth;
                     }
                     parts.Add("mountainous");
                     break;
                 }
             }
 
-            float riverRoll = rng.NextFloat();
+            float riverRoll = riverRng.NextFloat();
             bool river = riverChoice == RiverChoice.FlowingThrough || riverChoice == RiverChoice.FromTheHills || riverChoice == RiverChoice.FromALake
                 || riverChoice == RiverChoice.IntoALake
                 || riverChoice == RiverChoice.Random && riverRoll < (m_Archipelago ? 0f : m_Sea == SeaMode.Island ? 0.2f : 0.4f);
             if (river)
             {
-                SetupRiver(ref rng, ctx);
+                SetupRiver(ref riverRng, ctx);
                 if (land == LandChoice.Mountainous)
                 {
                     // A valley through the ranges, as on the Mountains style.
-                    m_ValleyWidth = rng.Range(0.08f, 0.13f);
+                    m_ValleyWidth = riverRng.Range(0.08f, 0.13f);
                 }
                 m_RiverSpring = riverChoice == RiverChoice.FromTheHills || riverChoice == RiverChoice.FromALake ? 1
                     : riverChoice == RiverChoice.FlowingThrough || riverChoice == RiverChoice.IntoALake ? 0 : -1;
                 m_RiverLakeHead = riverChoice == RiverChoice.FromALake ? 1 : riverChoice == RiverChoice.FromTheHills ? 0 : -1;
-                // Into a lake: when asked for, or on a third of inland maps whose river is left to chance.
+                // Into a lake: when asked for (always), or on a third of inland maps whose river kind is left to
+                // chance (-1 rolls later, seeded). Explicit kinds stay deterministic: a river "flowing through"
+                // must not stop in a lake, and a spring river cannot (it has no inflow end).
                 m_RiverIntoLake = riverChoice == RiverChoice.IntoALake ? 1 : riverChoice == RiverChoice.Random && m_Sea == SeaMode.None ? -1 : 0;
                 parts.Add(riverChoice == RiverChoice.FromALake ? "river from a lake" : riverChoice == RiverChoice.IntoALake ? "river into a lake"
                     : m_RiverSpring == 1 ? "river from the hills" : m_RiverSpring == 0 ? "river flowing through" : "river");
             }
 
-            float lakeRoll = rng.NextFloat();
-            LakeChoice lakes = lakeChoice != LakeChoice.Random ? lakeChoice : lakeRoll < 0.35f ? LakeChoice.Few : LakeChoice.Random;
+            float lakeRoll = lakeRng.NextFloat();
+            // Left to chance: 35 % designed bowls (Few, a little drier than the Lakes style), 15 % Many, the rest
+            // keep the land style's own natural lakes (Random: no bowls, hollow lakes as normal). Many is rolled only
+            // on maps without a river: bowls touching a river become river-fed lakes at any size (by design), and
+            // with Many that crowds the channel (river-spills) and displaces an into-a-lake plan — the known
+            // flat-coast spill pattern. An explicit "many lakes" choice is still honoured with a river.
+            LakeChoice lakes = lakeChoice != LakeChoice.Random ? lakeChoice
+                : lakeRoll < 0.35f ? LakeChoice.Few
+                : lakeRoll < 0.50f && !river ? LakeChoice.Many : LakeChoice.Random;
             if (lakes == LakeChoice.Few)
             {
                 m_Bowls = true;
                 // A little drier than the Lakes style, so lakes add to the map rather than make it.
-                m_BowlThreshold = 0.38f - (ctx.m_Water - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
-                m_BowlDepth = rng.Range(80f, 130f);
+                m_BowlThreshold = 0.38f - (ctx.m_LakeWater - 1f) * 0.12f + lakeRng.Range(-0.04f, 0.04f);
+                m_BowlDepth = lakeRng.Range(80f, 130f);
                 m_MinLakeArea = 150000f;
                 m_MinLakeDepth = 3f;
                 m_MaxLakes = 35;
@@ -532,8 +579,8 @@ namespace RandomMap.Generation
             else if (lakes == LakeChoice.Many)
             {
                 m_Bowls = true;
-                m_BowlThreshold = 0.32f - (ctx.m_Water - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
-                m_BowlDepth = rng.Range(90f, 140f);
+                m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + lakeRng.Range(-0.04f, 0.04f);
+                m_BowlDepth = lakeRng.Range(90f, 140f);
                 m_MinLakeArea = 100000f;
                 m_MinLakeDepth = 2.5f;
                 m_MaxLakes = 50;
