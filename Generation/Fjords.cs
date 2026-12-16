@@ -18,6 +18,10 @@ namespace RandomMap.Generation
 
         /// <summary>Land rises from the inlet's shore at this rate (land units per metre): full relief ~450 m back.</summary>
         private const float kInletRise = 0.35f / 450f;
+        /// <summary>Same for a ria (flooded valley), a gentler wall: full relief ~680 m back.</summary>
+        private const float kRiaRise = 0.35f / 680f;
+        /// <summary>Distance from the shore past which the wall climbs away fast (fjord inlet, ria).</summary>
+        private const float kInletWallSpan = 450f, kRiaWallSpan = 650f;
         /// <summary>An open coast's land gradient (Coast style: 1.1 land units per half-width).</summary>
         private const float kShoreRise = 1.1f / kHalf;
 
@@ -288,7 +292,7 @@ namespace RandomMap.Generation
                 // a narrow sill shut and left a dry pocket under sea level behind it).
                 float side = best + (m_InletsAreRias ? 0.42f : 0.35f) * bestHW * m_NCoast.Fbm(x / 700f + 13f, z / 700f - 7f, 2);
                 // Past ~450 m (650 m for gentler rias) it climbs away fast: 10+ land units at the reach, leaving no step.
-                float wallSpan = m_InletsAreRias ? 650f : 450f;
+                float wallSpan = m_InletsAreRias ? kRiaWallSpan : kInletWallSpan;
                 float riseRate = m_InletsAreRias ? kRiaRise : kInletRise;
                 float far = Math.Max(0f, side - wallSpan) / 200f;
                 // Deep in the middle (U-shaped glacial trough for fjords, shallower flooded valley for rias).

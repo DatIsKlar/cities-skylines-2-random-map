@@ -121,44 +121,7 @@ namespace RandomMap.Generation
             float[] routeFilled = FloodRouteHeights();
             m_RouteLake = RouteHollowsFrom(routeFilled, 2f);
             m_RouteWet = RouteHollowsFrom(routeFilled, 0.3f);
-            if (predictedLake != null)
-            {
-                for (int i = 0; i < n * n; i++)
-                {
-                    if (predictedLake[i])
-                    {
-                        m_RouteLake[i] = true;
-                        m_RouteWet[i] = true;
-                    }
-                }
-            }
-            if (m_HlMask != null || m_TlMask != null)
-            {
-                // The head lake: everything under its set water level, not only the deep hollow (a road across its
-                // shallow end held it down).
-                for (int i = 0; i < n * n; i++)
-                {
-                    float wx = -kHalf + (i % n + 0.5f) * kRouteCell, wz = -kHalf + (i / n + 0.5f) * kRouteCell;
-                    if (InHeadLake(wx, wz, m_RouteH[i]) || InTerminalLake(wx, wz, m_RouteH[i]))
-                    {
-                        m_RouteLake[i] = true;
-                        m_RouteWet[i] = true;
-                    }
-                }
-            }
-            // No lake forms on the starting tiles (the hydrology fills them), so they do not count as hollows.
-            for (int i = 0; i < n * n; i++)
-            {
-                if (m_StartMask[CtrlIndexOfRouteCell(i)] > 0.5f)
-                {
-                    m_RouteLake[i] = false;
-                    m_RouteWet[i] = false;
-                    if (m_RouteLakeLvl != null)
-                    {
-                        m_RouteLakeLvl[i] = float.MinValue;
-                    }
-                }
-            }
+            ApplyLakeMasks(predictedLake);
             m_RouteShore = FindShore(m_RouteWet);
 
             StyleParams p = m_P;
@@ -242,6 +205,15 @@ namespace RandomMap.Generation
         private const float kRailMaxGrade = 0.025f, kRoadMaxGrade = 0.06f;
         private const float kStepOccupied = 25f, kStepAvoid = 60f, kStepStart = 15f;
         private const float kStepLake = 20f, kStepShore = 8f, kStepRailWater = 30f, kStepRoadWater = 20f;
+        // The same surcharges under route-water-avoid.
+        private const float kWaRailBank = 14f, kWaRailLake = 95f, kWaOtherLake = 65f, kWaRailShore = 28f, kWaRailWater = 110f, kWaRoadWater = 55f;
+        // Smoothing window (m) of a rail / road profile; the real profile and MeasureRoute share them.
+        private const float kRailWindow = 350f, kRoadWindow = 180f;
+        // PlanToEdge scoring: the profile cost counts twice, and long water runs and rail bridges are penalised beyond a free allowance.
+        private const float kEdgeProfileWeight = 2f, kEdgeWaterFree = 260f, kEdgeWaterPenalty = 160f;
+        private const float kEdgeBridgeFracFree = 0.30f, kEdgeBridgeFracPenalty = 60000f, kEdgeBridgeHeightFree = 48f, kEdgeBridgeHeightPenalty = 600f;
+        // A second rail half costing more than this per metre (about half tunnel) is dropped.
+        private const float kMaxSecondStructure = 3f;
 
         private float StepCost(PlannedKind kind, int a, int b, float dist)
         {
@@ -263,18 +235,18 @@ namespace RandomMap.Generation
             }
             if (m_RouteRiverNear[b] && kind != PlannedKind.Ship)
             {
-                float rnCost = kind == PlannedKind.Power ? 2f : (m_FRouteWaterAvoid && kind == PlannedKind.Rail ? 14f : 4f);
+                float rnCost = kind == PlannedKind.Power ? 2f : (m_FRouteWaterAvoid && kind == PlannedKind.Rail ? kWaRailBank : 4f);
                 extra += dist * rnCost;
             }
             if (m_RouteLake[b] && kind != PlannedKind.Ship)
             {
                 // Like water: a line through a future lake ends up on a long bridge or under it.
-                float lakeCost = m_FRouteWaterAvoid ? (kind == PlannedKind.Rail ? 95f : 65f) : kStepLake;
+                float lakeCost = m_FRouteWaterAvoid ? (kind == PlannedKind.Rail ? kWaRailLake : kWaOtherLake) : kStepLake;
                 extra += dist * lakeCost;
             }
             if (m_RouteShore[b] && kind == PlannedKind.Rail)
             {
-                extra += dist * (m_FRouteWaterAvoid ? 28f : kStepShore);
+                extra += dist * (m_FRouteWaterAvoid ? kWaRailShore : kStepShore);
             }
             switch (kind)
             {
@@ -306,7 +278,7 @@ namespace RandomMap.Generation
                     }
                     float cs = dist * (1f + 4f * (gs / kRailMaxGrade) * (gs / kRailMaxGrade) + bumpTerm
                                        + Math.Min(6f, 25f * Math.Max(0f, across - 0.1f) * Math.Max(0f, across - 0.1f))) + extra;
-                    float rwCost = m_FRouteWaterAvoid ? 110f : kStepRailWater;
+                    float rwCost = m_FRouteWaterAvoid ? kWaRailWater : kStepRailWater;
                     return water ? cs + dist * rwCost : cs;
                 }
                 case PlannedKind.Road:
@@ -335,7 +307,7 @@ namespace RandomMap.Generation
                             c += dist * Math.Min(22f, 0.05f * ex * ex);
                         }
                     }
-                    float rdWaterCost = m_FRouteWaterAvoid ? 55f : kStepRoadWater;
+                    float rdWaterCost = m_FRouteWaterAvoid ? kWaRoadWater : kStepRoadWater;
                     return water ? c + dist * rdWaterCost : c;
                 }
             }
@@ -351,6 +323,26 @@ namespace RandomMap.Generation
 
         /// <summary>The profile's cost per metre of a viaduct b m over the ground (OptimalProfile's Cost), for b over 4 m.</summary>
         private static float BridgeCostPerMetre(float b) => 4f + 0.05f * b + 0.002f * b * b;
+
+        /// <summary>Per-metre cost of a railway bridge e m (> 4) above ground under rail-bridge-limit: steeper than a plain bridge above kRtcFrom and 35 m.</summary>
+        private static float RailBridgeLimitCost(float e)
+        {
+            float bc = 5.5f + 0.09f * e + 0.0035f * e * e;
+            if (e > kRtcFrom) bc += 0.035f * (e - kRtcFrom) * (e - kRtcFrom);
+            if (e > 35f) bc += 0.06f * (e - 35f) * (e - 35f);
+            return bc;
+        }
+
+        /// <summary>Per-metre cost of a bridge e m (> kRtcFrom) above ground under rail/road tunnel-cross: extra squared cost so tunnels win lower down.</summary>
+        private float TunnelCrossBridgeCost(float e, bool railProfile)
+        {
+            float bc = BridgeCostPerMetre(e) + kRtcK * (e - kRtcFrom) * (e - kRtcFrom);
+            if (!railProfile && m_FRoadBridgeCost && e > 28f)
+            {
+                bc += 0.05f * (e - 28f) * (e - 28f);
+            }
+            return bc;
+        }
 
         private float[] SmoothedRouteHeights()
         {
@@ -538,6 +530,50 @@ namespace RandomMap.Generation
             return BuildNet(PlannedKind.Road, cells, toEdge: true, startAtGrade: true);
         }
 
+        /// <summary>Adds the predicted lakes and the head / terminal lakes to the hollows, then clears the starting tiles (the hydrology fills them).</summary>
+        private void ApplyLakeMasks(bool[] predictedLake)
+        {
+            int n = kRouteRes;
+            if (predictedLake != null)
+            {
+                for (int i = 0; i < n * n; i++)
+                {
+                    if (predictedLake[i])
+                    {
+                        m_RouteLake[i] = true;
+                        m_RouteWet[i] = true;
+                    }
+                }
+            }
+            if (m_HlMask != null || m_TlMask != null)
+            {
+                // The head lake: everything under its set water level, not only the deep hollow (a road across its
+                // shallow end held it down).
+                for (int i = 0; i < n * n; i++)
+                {
+                    float wx = -kHalf + (i % n + 0.5f) * kRouteCell, wz = -kHalf + (i / n + 0.5f) * kRouteCell;
+                    if (InHeadLake(wx, wz, m_RouteH[i]) || InTerminalLake(wx, wz, m_RouteH[i]))
+                    {
+                        m_RouteLake[i] = true;
+                        m_RouteWet[i] = true;
+                    }
+                }
+            }
+            // No lake forms on the starting tiles (the hydrology fills them), so they do not count as hollows.
+            for (int i = 0; i < n * n; i++)
+            {
+                if (m_StartMask[CtrlIndexOfRouteCell(i)] > 0.5f)
+                {
+                    m_RouteLake[i] = false;
+                    m_RouteWet[i] = false;
+                    if (m_RouteLakeLvl != null)
+                    {
+                        m_RouteLakeLvl[i] = float.MinValue;
+                    }
+                }
+            }
+        }
+
         /// <summary>Cheapest route from source to any usable edge cell (optionally not on avoidSide).</summary>
         private PlannedNet PlanRoute(PlannedKind kind, int source, int avoidSide, out int edgeCell)
         {
@@ -554,10 +590,19 @@ namespace RandomMap.Generation
         /// <summary>Cheapest route from source to an edge cell, one that passes preferred if any can be reached.</summary>
         private List<int> PlanRouteCells(PlannedKind kind, int source, Func<int, bool> preferred, out int edgeCell)
         {
+            int edge = -1;
+            List<int> cells = WithScratch(sc => PlanRouteCells(kind, source, preferred, sc, out edge));
+            edgeCell = edge;
+            return cells;
+        }
+
+        /// <summary>Runs f with a rented scratch set and gives it back afterwards.</summary>
+        private T WithScratch<T>(Func<RouteScratch, T> f)
+        {
             RouteScratch sc = RentScratch();
             try
             {
-                return PlanRouteCells(kind, source, preferred, sc, out edgeCell);
+                return f(sc);
             }
             finally
             {
@@ -643,22 +688,20 @@ namespace RandomMap.Generation
         private List<int> PlanToEdge(PlannedKind kind, int source, Func<int, bool> preferred, bool startAtGrade, out int edgeCell, out float structure,
             out float score, float[] edgeCosts = null, List<string> logBuffer = null)
         {
-            RouteScratch sc = RentScratch();
-            try
-            {
-                return PlanToEdge(kind, source, preferred, startAtGrade, out edgeCell, out structure, out score, edgeCosts, logBuffer, sc);
-            }
-            finally
-            {
-                ReturnScratch(sc);
-            }
+            int edge = -1;
+            float st = float.PositiveInfinity, sco = float.PositiveInfinity;
+            List<int> cells = WithScratch(sc => PlanToEdge(kind, source, preferred, startAtGrade, out edge, out st, out sco, edgeCosts, logBuffer, sc));
+            edgeCell = edge;
+            structure = st;
+            score = sco;
+            return cells;
         }
 
         private List<int> PlanToEdge(PlannedKind kind, int source, Func<int, bool> preferred, bool startAtGrade, out int edgeCell, out float structure,
             out float score, float[] edgeCosts, List<string> logBuffer, RouteScratch sc)
         {
             int n = kRouteRes;
-            float grade = kind == PlannedKind.Rail ? 0.025f : 0.06f;
+            float grade = kind == PlannedKind.Rail ? kRailMaxGrade : kRoadMaxGrade;
 #if FLOOD_BENCH
             CaptureRoute(kind, source, 2, preferred);
 #endif
@@ -677,13 +720,15 @@ namespace RandomMap.Generation
                 return null;
             }
             float bestScore = float.PositiveInfinity;
+            int tooMuchWater = 0;
             foreach (int e in picked)
             {
                 List<int> cells = Backtrack(parent, e);
                 float waterRun = LongestWaterRun(cells);
-                if (waterRun > 1500f)
+                if (waterRun > kMaxWaterRun)
                 {
                     // Not across a bay on a 5 km bridge.
+                    tooMuchWater++;
                     continue;
                 }
                 var xs = new List<float>(cells.Count);
@@ -704,10 +749,10 @@ namespace RandomMap.Generation
                     along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
                 }
                 float[] py = OptimalProfile(xs, zs, along, grade, 50f, startAtGrade, true, out float pc);
-                float total = cost[e] + 2f * pc;
-                if (m_FRouteWaterAvoid && waterRun > 260f)
+                float total = cost[e] + kEdgeProfileWeight * pc;
+                if (m_FRouteWaterAvoid && waterRun > kEdgeWaterFree)
                 {
-                    total += (waterRun - 260f) * 160f;
+                    total += (waterRun - kEdgeWaterFree) * kEdgeWaterPenalty;
                 }
                 if (m_FRailBridgeLimit && kind == PlannedKind.Rail && !float.IsPositiveInfinity(pc))
                 {
@@ -723,8 +768,8 @@ namespace RandomMap.Generation
                         }
                     }
                     float brFrac = brLen / Math.Max(1f, along[along.Length - 1]);
-                    if (brFrac > 0.30f) total += (brFrac - 0.30f) * 60000f;
-                    if (maxBr > 48f) total += (maxBr - 48f) * 600f;
+                    if (brFrac > kEdgeBridgeFracFree) total += (brFrac - kEdgeBridgeFracFree) * kEdgeBridgeFracPenalty;
+                    if (maxBr > kEdgeBridgeHeightFree) total += (maxBr - kEdgeBridgeHeightFree) * kEdgeBridgeHeightPenalty;
                 }
                 if (total < bestScore)
                 {
@@ -736,7 +781,9 @@ namespace RandomMap.Generation
             if (edgeCell < 0)
             {
                 // None reaches its edge at ground level: the cheapest, for the caller to judge.
-                const string line = "route to edge: no candidate reached its edge at ground level; using the cheapest anyway";
+                string line = tooMuchWater == picked.Count
+                    ? "route to edge: every candidate crosses too much water; using the cheapest anyway"
+                    : "route to edge: no candidate reached its edge at ground level; using the cheapest anyway";
                 if (logBuffer != null)
                 {
                     logBuffer.Add(line);
@@ -751,16 +798,45 @@ namespace RandomMap.Generation
             return Backtrack(parent, edgeCell);
         }
 
-        /// <summary>Whether the river, a hollow (future lake) or the sea lies within r cells.</summary>
-        private bool NearWet(int cell, int r)
+        /// <summary>A cell test for Near; a struct so the scan below is specialised per test, with no delegate call per cell.</summary>
+        private interface ICellTest
+        {
+            bool Test(int c);
+        }
+
+        private readonly struct WetTest : ICellTest
+        {
+            private readonly float[] m_H;
+            private readonly bool[] m_River, m_Wet;
+
+            public WetTest(float[] h, bool[] river, bool[] wet)
+            {
+                m_H = h;
+                m_River = river;
+                m_Wet = wet;
+            }
+
+            public bool Test(int c) => m_H[c] < 0.5f || m_River[c] || m_Wet[c];
+        }
+
+        private readonly struct OccupiedTest : ICellTest
+        {
+            private readonly bool[] m_Occupied;
+
+            public OccupiedTest(bool[] occupied) => m_Occupied = occupied;
+
+            public bool Test(int c) => m_Occupied[c];
+        }
+
+        /// <summary>Whether test holds for any cell within r cells of the given one.</summary>
+        private static bool Near<T>(int cell, int r, T test) where T : struct, ICellTest
         {
             int n = kRouteRes, cx = cell % n, cz = cell / n;
             for (int z = Math.Max(0, cz - r); z <= Math.Min(n - 1, cz + r); z++)
             {
                 for (int x = Math.Max(0, cx - r); x <= Math.Min(n - 1, cx + r); x++)
                 {
-                    int c = z * n + x;
-                    if (m_RouteH[c] < 0.5f || m_RouteRiver[c] || m_RouteWet[c])
+                    if (test.Test(z * n + x))
                     {
                         return true;
                     }
@@ -769,26 +845,11 @@ namespace RandomMap.Generation
             return false;
         }
 
+        /// <summary>Whether the river, a hollow (future lake) or the sea lies within r cells.</summary>
+        private bool NearWet(int cell, int r) => Near(cell, r, new WetTest(m_RouteH, m_RouteRiver, m_RouteWet));
+
         /// <summary>Whether an occupied cell (a road planned before) lies within r cells.</summary>
-        private bool NearOccupied(int cell, int r)
-        {
-            if (m_Occupied == null)
-            {
-                return false;
-            }
-            int n = kRouteRes, cx = cell % n, cz = cell / n;
-            for (int z = Math.Max(0, cz - r); z <= Math.Min(n - 1, cz + r); z++)
-            {
-                for (int x = Math.Max(0, cx - r); x <= Math.Min(n - 1, cx + r); x++)
-                {
-                    if (m_Occupied[z * n + x])
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
+        private bool NearOccupied(int cell, int r) => m_Occupied != null && Near(cell, r, new OccupiedTest(m_Occupied));
 
         private static List<int> Backtrack(int[] parent, int end)
         {
@@ -882,15 +943,14 @@ namespace RandomMap.Generation
                 m_Avoid = null;
             }
             float secondWater = second == null ? 0f : LongestWaterRun(second);
-            // No reasonable way out on the other side: the line ends at the town. A profile costing over 3 per metre is
-            // about half tunnel.
-            if (second == null || secondWater > kMaxWaterRun || secondStructure > 3f)
+            // No reasonable way out on the other side: the line ends at the town.
+            if (second == null || secondWater > kMaxWaterRun || secondStructure > kMaxSecondStructure)
             {
                 if (secondWater > kMaxWaterRun)
                 {
                     Log($"railway: no second outside connection, the way out the other side crosses {secondWater:F0} m of water");
                 }
-                else if (second != null && secondStructure > 3f)
+                else if (second != null && secondStructure > kMaxSecondStructure)
                 {
                     Log(float.IsPositiveInfinity(secondStructure)
                         ? "railway: no second outside connection, no edge on the other side can be reached at ground level"
@@ -1144,15 +1204,7 @@ namespace RandomMap.Generation
         /// <summary>Island: avenue to the coast nearest a map edge, then a tunnel under the sea to that edge.</summary>
         private PlannedNet PlanIslandRoad(int start)
         {
-            RouteScratch sc = RentScratch();
-            try
-            {
-                return PlanIslandRoad(start, sc);
-            }
-            finally
-            {
-                ReturnScratch(sc);
-            }
+            return WithScratch(sc => PlanIslandRoad(start, sc));
         }
 
         private PlannedNet PlanIslandRoad(int start, RouteScratch sc)

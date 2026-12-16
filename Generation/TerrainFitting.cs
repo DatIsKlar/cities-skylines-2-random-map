@@ -51,6 +51,7 @@ namespace RandomMap.Generation
             // and always stays a few metres above the sea.
             double sum = 0;
             int count = 0;
+            // Intentional stride-3 subsample for speed (keep as-is for seed stability; E3).
             for (int i = 0; i < inside.Length; i += 3)
             {
                 if (inside[i])
@@ -65,6 +66,8 @@ namespace RandomMap.Generation
         }
 
         private const float kStartMinHeight = 6f, kStartKeepRelief = 0.3f;
+        // kElevClearance (the deck's drop to m_ElevCap) and kBridgeFillSlack (Hydrology.cs: water may rise this much back above
+        // m_ElevCap) are a pair: water under a bridge stays 8 - 3 = 5 m below the deck. Change one, change the other.
         private const float kRoadMaskPad = 30f, kElevClearance = 8f, kElevInner = 20f, kElevOuter = 170f;
         private const float kTunnelDefaultCover = 15f, kTunnelInner = 30f, kTunnelOuter = 230f;
         private const float kCutPad = 20f, kShipLaneInner = 110f, kShipLaneOuter = 360f, kWorldEdgeBlend = 300f;
@@ -202,6 +205,9 @@ namespace RandomMap.Generation
                                 wW = Math.Max(wW, w);
                                 break;
                             }
+                            default:
+                                // All five kinds are handled above; a kind added later must get its own case here.
+                                break;
                         }
                     }
 

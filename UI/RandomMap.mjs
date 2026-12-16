@@ -176,6 +176,21 @@ const styles = {
     feedbackErr: { fontSize: "12rem", color: "#f08a80", marginLeft: "6rem" },
 };
 
+/**
+ * The shared body of Cycler and Stepper: "prev | value | next". The ids (rm-<slug>-row, -prev, -value, -next) and the
+ * probeRows entry are what the self-test's menu check finds the row by, so they must stay as they are.
+ */
+function ArrowRow({ step, name, probeLabel, options, symbols, valueStyle, onValueClick }) {
+    const id = "rm-" + slug(probeLabel || "");
+    if (probeLabel) {
+        probeRows[probeLabel] = { value: name, step, options, id };
+    }
+    return h("div", { style: styles.cycler, id: id + "-row" },
+        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, symbols[0]),
+        h("div", { style: valueStyle, id: id + "-value", onClick: onValueClick }, name),
+        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, symbols[1]));
+}
+
 /** "‹ value ›": arrows step through options; clicking the value steps forward. */
 function Cycler({ options, current, onPick, dim, probeLabel }) {
     const n = options.length;
@@ -185,14 +200,11 @@ function Cycler({ options, current, onPick, dim, probeLabel }) {
         onPick(options[((index + d) % n + n) % n].id);
     };
     const name = n ? options[index].name : current;
-    const id = "rm-" + slug(probeLabel || "");
-    if (probeLabel) {
-        probeRows[probeLabel] = { value: name, step, options: n, id };
-    }
-    return h("div", { style: styles.cycler, id: id + "-row" },
-        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "‹"),
-        h("div", { style: dim ? { ...styles.value, ...styles.dim } : styles.value, id: id + "-value", onClick: () => step(1) }, name),
-        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "›"));
+    return h(ArrowRow, {
+        step, name, probeLabel, options: n, symbols: ["‹", "›"],
+        valueStyle: dim ? { ...styles.value, ...styles.dim } : styles.value,
+        onValueClick: () => step(1),
+    });
 }
 
 /** A percentage in 10 % steps between min and max. */
@@ -204,14 +216,9 @@ function Stepper({ value, min, max, onPick, probeLabel }) {
             onPick(next);
         }
     };
-    const id = "rm-" + slug(probeLabel || "");
-    if (probeLabel) {
-        probeRows[probeLabel] = { value: value + " %", step, options: 0, id };
-    }
-    return h("div", { style: styles.cycler, id: id + "-row" },
-        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "−"),
-        h("div", { style: styles.value, id: id + "-value" }, value + " %"),
-        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "+"));
+    return h(ArrowRow, {
+        step, name: value + " %", probeLabel, options: 0, symbols: ["−", "+"], valueStyle: styles.value,
+    });
 }
 
 function Row(label, control) {
@@ -288,6 +295,14 @@ function CodeBox({ code, feedback, feedbackSeq }) {
         return () => clearTimeout(t);
     }, [feedback, feedbackSeq]);
 
+    React.useEffect(() => {
+        if (!copied) {
+            return;
+        }
+        const t = setTimeout(() => setCopied(false), 1600);
+        return () => clearTimeout(t);
+    }, [copied]);
+
     const commit = () => {
         setEditing(false);
         const trimmed = text.trim();
@@ -305,7 +320,6 @@ function CodeBox({ code, feedback, feedbackSeq }) {
             inputRef.current.select();
         }
         setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
     };
 
     return h("div", { style: { display: "flex", flexDirection: "column", alignItems: "flex-end" } },
@@ -724,10 +738,21 @@ function startProbe() {
     } catch (e) {
         sub = null;
     }
-    setInterval(() => check(sub && sub.value !== undefined ? sub.value : probe$.value), 250);
-    window.addEventListener("error", (e) => {
+    const timer = setInterval(() => check(sub && sub.value !== undefined ? sub.value : probe$.value), 250);
+    const onError = (e) => {
         if (probeErrors.length < 200) {
             probeErrors.push("window error: " + (e && e.message));
         }
-    });
+    };
+    window.addEventListener("error", onError);
+    // The probe lives as long as the page; stop it when the page goes away.
+    window.addEventListener("pagehide", () => {
+        clearInterval(timer);
+        window.removeEventListener("error", onError);
+        try {
+            if (sub && typeof sub.unsubscribe === "function") sub.unsubscribe();
+        } catch (e) {
+            /* ignore */
+        }
+    }, { once: true });
 }

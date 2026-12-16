@@ -484,6 +484,19 @@ namespace RandomMap.Generation
         }
 
         private sbyte m_RiverFlatCalm = -1;
+        // Per-pixel flag lookups, read once on first use (a request's flags are fixed once its generator exists).
+        private sbyte m_NoTunnelClampFix = -1, m_NoBluffFadeLong = -1;
+
+        private bool CachedFlag(ref sbyte cache, string name)
+        {
+            sbyte cached = System.Threading.Volatile.Read(ref cache);
+            if (cached < 0)
+            {
+                cached = (sbyte)(m_Req.Flag(name) ? 1 : 0);
+                System.Threading.Volatile.Write(ref cache, cached);
+            }
+            return cached != 0;
+        }
 
         /// <summary>
         /// Flag river-flat-calm (opt-in): share of the fine noise (micro noise, dunes) kept in the river band on low-gradient
@@ -576,12 +589,9 @@ namespace RandomMap.Generation
             for (int k = 0; k < list.Count; k++)
             {
                 Constraint c = segs[list[k]];
-                float dx = c.m_X1 - c.m_X0, dz = c.m_Z1 - c.m_Z0;
-                float len2 = dx * dx + dz * dz;
-                float t = len2 > 1e-6f ? Clamp(((x - c.m_X0) * dx + (z - c.m_Z0) * dz) / len2, 0f, 1f) : 0f;
-                float ex = c.m_X0 + t * dx - x, ez = c.m_Z0 + t * dz - z;
+                float d2 = SegmentDistanceSq(c, x, z, 1e-6f, out _);
                 float r = c.m_HalfWidth + 40f;
-                if (ex * ex + ez * ez < r * r)
+                if (d2 < r * r)
                 {
                     return true;
                 }
@@ -672,7 +682,7 @@ namespace RandomMap.Generation
                     // profile bridges them).
                     if (m_P.m_River)
                     {
-                        h += (Math.Min(h, Math.Max(RiverFillLimit(carved, river), carved)) - h) * (m_Req.Flag(Flags.NoTunnelClampFix) ? 1f : 1f - onRoad);
+                        h += (Math.Min(h, RiverFillLimit(carved, river)) - h) * (CachedFlag(ref m_NoTunnelClampFix, Flags.NoTunnelClampFix) ? 1f : 1f - onRoad);
                     }
                 }
             }
@@ -862,12 +872,7 @@ namespace RandomMap.Generation
                 else
                 {
                     CoastKind(px, pz, out cliff, out marsh);
-                    if (m_FCoastMouths && m_HasSeaMouth)
-                    {
-                        float dm = Dist(x, z, m_MouthX, m_MouthZ);
-                        cliff *= SmoothStep(320f, 950f, dm);
-                        marsh = Math.Max(marsh, 0.65f * (1f - SmoothStep(180f, 720f, dm)));
-                    }
+                    ApplyMouthSoftening(x, z, ref cliff, ref marsh);
                 }
             }
 
@@ -1190,11 +1195,15 @@ namespace RandomMap.Generation
 
         private const float kLongFadeFrom = 270f, kLongFadeTo = 340f;
 
+        /// <summary>No river, or too far from its channel (past the banks, any gorge walls and a 200 m margin) for the carve to matter.</summary>
+        private bool RiverBeyondReach(in RiverSample river) =>
+            !river.m_Has || river.m_D >= river.m_W + kBankReach + (m_RvHasGorge ? kGorgeReach : 0f) + 200f;
+
         private float RiverCarve(float h, in RiverSample river)
         {
             float d = river.m_D;
             // (Margin: the fade below uses the smooth field's width, which may be wider than the nearest piece's.)
-            if (!river.m_Has || d >= river.m_W + kBankReach + (m_RvHasGorge ? kGorgeReach : 0f) + 200f)
+            if (RiverBeyondReach(river))
             {
                 return h;
             }
@@ -1210,7 +1219,7 @@ namespace RandomMap.Generation
             // horseshoe into the hillside. The bank at the water stays. Uses the straight distance from the spring,
             // which has no seams.
             float fromSpring = m_RvSpring && m_RvCount > 0 ? Dist(river.m_X, river.m_Z, m_RvX[0], m_RvZ[0]) : float.MaxValue;
-            bool longFade = !m_Req.Flag(Flags.NoBluffFadeLong);
+            bool longFade = !CachedFlag(ref m_NoBluffFadeLong, Flags.NoBluffFadeLong);
             // Apply the long fade only beyond kLongFadeFrom..kLongFadeTo of the spring; near it keep the short fade (no head slot).
             float lf = longFade ? SmoothStep(kLongFadeFrom, kLongFadeTo, fromSpring) : 0f;
             float bluff = 1f + (SmoothStep(0f, 1000f, fromSpring) - 1f) * SmoothStep(w + 10f + 50f * lf, w + 60f + 100f * lf, d);
@@ -1299,7 +1308,7 @@ namespace RandomMap.Generation
         /// </summary>
         private float RiverFillLimit(float carved, in RiverSample river)
         {
-            if (!river.m_Has || river.m_D >= river.m_W + kBankReach + (m_RvHasGorge ? kGorgeReach : 0f) + 200f)
+            if (RiverBeyondReach(river))
             {
                 return float.MaxValue;
             }

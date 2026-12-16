@@ -127,75 +127,23 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            int n = kTraceRes;
-            float half = GenRequest.kWorldHalf;
-            float cellKm2 = kTraceCell * kTraceCell / 1e6f;
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
-            }
-            // Full width W from the catchment of the nearest path cell (as RiverWidths, without its spring offset).
-            var wid = new float[m];
-            float style = m_P.m_RiverHalfWidth;
-            {
-                int k = 0;
-                for (int i = 0; i < m; i++)
-                {
-                    float best = float.MaxValue;
-                    for (int j = k; j < Math.Min(path.Count, k + 40); j++)
-                    {
-                        float px = -half + (path[j] % n + 0.5f) * kTraceCell - xs[i], pz = -half + (path[j] / n + 0.5f) * kTraceCell - zs[i];
-                        float d2 = px * px + pz * pz;
-                        if (d2 < best)
-                        {
-                            best = d2;
-                            k = j;
-                        }
-                    }
-                    wid[i] = 2f * Clamp(W1() * (float)Math.Pow(Math.Max(0.5f, acc[path[k]] * cellKm2), 0.4f), kMinHalfWidth, 1.25f * style);
-                }
-                // Smooth W over about 2 km so a tributary step does not jerk the pattern.
-                var tmp = new float[m];
-                for (int i = 0; i < m; i++)
-                {
-                    float sum = 0f;
-                    int cnt = 0;
-                    for (int j = Math.Max(0, i - 20); j <= Math.Min(m - 1, i + 20); j++)
-                    {
-                        sum += wid[j];
-                        cnt++;
-                    }
-                    tmp[i] = sum / cnt;
-                }
-                wid = tmp;
-            }
-            int sea = -1;
-            for (int i = 0; i < m && sea < 0; i++)
-            {
-                if (isSea[Clamp((int)((zs[i] + half) / kTraceCell), 0, n - 1) * n + Clamp((int)((xs[i] + half) / kTraceCell), 0, n - 1)])
-                {
-                    sea = i;
-                }
-            }
-            float total = along[m - 1];
-            var nx = new float[m];
-            var nz = new float[m];
+            var f = BuildMeanderFrame(xs, zs, path, acc, isSea);
+            float[] along = f.m_Along, wid = f.m_Wid, nx = f.m_Nx, nz = f.m_Nz;
+            int sea = f.m_Sea;
+            float total = f.m_Total;
             int dbgS = 0, dbgR = 0;
             var gate = new float[m];
             var pat = new float[m];
             for (int i = 0; i < m; i++)
             {
-                int a = Math.Max(0, i - 1), b = Math.Min(m - 1, i + 1);
-                float tx = xs[b] - xs[a], tz = zs[b] - zs[a];
-                float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
-                nx[i] = -tz / tl;
-                nz[i] = tx / tl;
                 float w = wid[i];
                 int a5 = Math.Max(0, i - 5), b5 = Math.Min(m - 1, i + 5);
                 float slope = Math.Abs(TraceHeight(h, xs[b5], zs[b5]) - TraceHeight(h, xs[a5], zs[a5])) / Math.Max(1f, along[b5] - along[a5]);
                 float g = 1f - SmoothStep(0.012f, 0.02f, slope);
-                dbgS += g > 0.5f ? 1 : 0;
+                if (s_MeanderLog)
+                {
+                    dbgS += g > 0.5f ? 1 : 0;
+                }
                 // Valley floor wider than 6 W (flat to 4 W, at least 250 m, either side, up or down). Relief 8 m from the line: none.
                 float reach = Math.Max(250f, 4f * w);
                 float rel = 0f;
@@ -207,7 +155,10 @@ namespace RandomMap.Generation
                     rel = Math.Max(rel, Math.Abs(TraceHeight(h, xs[i] - nx[i] * o, zs[i] - nz[i] * o) - h0));
                 }
                 g *= 1f - SmoothStep(3f, 8f, rel);
-                dbgR += rel < 5.5f ? 1 : 0;
+                if (s_MeanderLog)
+                {
+                    dbgR += rel < 5.5f ? 1 : 0;
+                }
                 float ramp = Math.Max(500f, 4f * w);
                 g *= SmoothStep(0f, ramp, along[i]) * SmoothStep(0f, ramp, total - along[i]);
                 if (sea >= 0)
@@ -332,6 +283,86 @@ namespace RandomMap.Generation
             }
         }
 
+        /// <summary>What Meander and FloodplainMeander both need of the line: length along it, full width, first sea vertex, total length, normals.</summary>
+        private sealed class MeanderFrame
+        {
+            public float[] m_Along, m_Wid, m_Nx, m_Nz;
+            public int m_Sea;
+            public float m_Total;
+        }
+
+        private MeanderFrame BuildMeanderFrame(List<float> xs, List<float> zs, List<int> path, int[] acc, bool[] isSea)
+        {
+            int m = xs.Count;
+            int n = kTraceRes;
+            float half = GenRequest.kWorldHalf;
+            var along = new float[m];
+            for (int i = 1; i < m; i++)
+            {
+                along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
+            }
+            var wid = EstimateFullWidths(xs, zs, path, acc);
+            int sea = -1;
+            for (int i = 0; i < m && sea < 0; i++)
+            {
+                if (isSea[Clamp((int)((zs[i] + half) / kTraceCell), 0, n - 1) * n + Clamp((int)((xs[i] + half) / kTraceCell), 0, n - 1)])
+                {
+                    sea = i;
+                }
+            }
+            var nx = new float[m];
+            var nz = new float[m];
+            for (int i = 0; i < m; i++)
+            {
+                int a = Math.Max(0, i - 1), b = Math.Min(m - 1, i + 1);
+                float tx = xs[b] - xs[a], tz = zs[b] - zs[a];
+                float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
+                nx[i] = -tz / tl;
+                nz[i] = tx / tl;
+            }
+            return new MeanderFrame { m_Along = along, m_Wid = wid, m_Nx = nx, m_Nz = nz, m_Sea = sea, m_Total = along[m - 1] };
+        }
+
+        /// <summary>Full width W (2 x the half-width) per line vertex from the catchment of the nearest path cell (as RiverWidths, without its spring offset), smoothed over about 2 km so a tributary step does not jerk the pattern.</summary>
+        private float[] EstimateFullWidths(List<float> xs, List<float> zs, List<int> path, int[] acc)
+        {
+            int m = xs.Count;
+            int n = kTraceRes;
+            float half = GenRequest.kWorldHalf;
+            float cellKm2 = kTraceCell * kTraceCell / 1e6f;
+            var wid = new float[m];
+            float style = m_P.m_RiverHalfWidth;
+            int k = 0;
+            for (int i = 0; i < m; i++)
+            {
+                float best = float.MaxValue;
+                for (int j = k; j < Math.Min(path.Count, k + 40); j++)
+                {
+                    float px = -half + (path[j] % n + 0.5f) * kTraceCell - xs[i], pz = -half + (path[j] / n + 0.5f) * kTraceCell - zs[i];
+                    float d2 = px * px + pz * pz;
+                    if (d2 < best)
+                    {
+                        best = d2;
+                        k = j;
+                    }
+                }
+                wid[i] = 2f * Clamp(W1() * (float)Math.Pow(Math.Max(0.5f, acc[path[k]] * cellKm2), 0.4f), kMinHalfWidth, 1.25f * style);
+            }
+            var tmp = new float[m];
+            for (int i = 0; i < m; i++)
+            {
+                float sum = 0f;
+                int cnt = 0;
+                for (int j = Math.Max(0, i - 20); j <= Math.Min(m - 1, i + 20); j++)
+                {
+                    sum += wid[j];
+                    cnt++;
+                }
+                tmp[i] = sum / cnt;
+            }
+            return tmp;
+        }
+
         /// <summary>True if the moved part of the line does not leave the map (20 m margin) and nothing more than 15 vertices away from it comes within 1.2 W (or 150 m) unless it already did before the move.</summary>
         private static bool MeanderFits(float[] px, float[] pz, float[] ox, float[] oz, float[] wid, float[] gate)
         {
@@ -396,8 +427,8 @@ namespace RandomMap.Generation
             {
                 along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
             }
-            var nx = new float[m];
-            var nz = new float[m];
+            var px = new float[m];
+            var pz = new float[m];
             for (int i = 0; i < m; i++)
             {
                 int a = Math.Max(0, i - 1), b = Math.Min(m - 1, i + 1);
@@ -418,13 +449,13 @@ namespace RandomMap.Generation
                 flat *= 1f - SmoothStep(6f, 20f, highA - lowA);
                 float ends = SmoothStep(0f, 500f, along[i]) * SmoothStep(0f, 500f, along[m - 1] - along[i]);
                 float off = 240f * flat * ends * m_NRiver.Fbm(along[i] / 1800f, 0.37f, 3);
-                nx[i] = xs[i] - tz / tl * off;
-                nz[i] = zs[i] + tx / tl * off;
+                px[i] = xs[i] - tz / tl * off;
+                pz[i] = zs[i] + tx / tl * off;
             }
             for (int i = 0; i < m; i++)
             {
-                xs[i] = nx[i];
-                zs[i] = nz[i];
+                xs[i] = px[i];
+                zs[i] = pz[i];
             }
         }
     }

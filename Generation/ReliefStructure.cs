@@ -33,6 +33,9 @@ namespace RandomMap.Generation
         private float m_BasinTiltSign = 1f;
         private float m_EscarpFreq = 1.25f, m_EscarpDir = 1f, m_EscarpPhase;
 
+        /// <summary>Mountain amplitude scaled by how much mountain the style really has (m_MtnBias fades it in over -0.18 .. 0.22).</summary>
+        private float MtnActive() => m_P.m_MtnAmp * SmoothStep(-0.18f, 0.22f, m_P.m_MtnBias);
+
         /// <summary>Reads Phase 7 flags and initializes directional range/basin/escarpment parameters from isolated seeds.</summary>
         private void InitReliefStructure()
         {
@@ -83,7 +86,7 @@ namespace RandomMap.Generation
             // Scale directional range & escarpment strength by *active* mountain relief (m_MtnBias-weighted) rather than
             // raw m_MtnAmp, so Coast / RiverValley / Hilly keep their natural relief band and dendritic character while
             // Mountains / Desert / Highlands / Fjords still get bold structural ranges and basins.
-            float mtnActive = m_P.m_MtnAmp * SmoothStep(-0.18f, 0.22f, m_P.m_MtnBias);
+            float mtnActive = MtnActive();
             float uplandScore = m_P.m_HillAmp + 0.28f * mtnActive;
             float baseRange = SmoothStep(40f, 340f, uplandScore);
             float regionGrain = m_Out.m_Region == RegionChoice.Fjords || m_Out.m_Region == RegionChoice.Desert
@@ -186,7 +189,7 @@ namespace RandomMap.Generation
             }
             // Segmented fault blocks ~8-14 km along strike so scarps terminate naturally instead of banding forever.
             float patch = SmoothStep(-0.10f, 0.38f, m_NStructEscarp.Fbm(u * 0.65f + 5.1f, vb * 0.45f - 8.2f, 2));
-            float mtnActive = m_P.m_MtnAmp * SmoothStep(-0.18f, 0.22f, m_P.m_MtnBias);
+            float mtnActive = MtnActive();
             float amp = Math.Min(kEscarpMaxAmp, (0.05f * mtnActive + 0.24f * m_P.m_HillAmp) * m_EscarpStrength);
             return amp * ramp * patch;
         }
@@ -251,7 +254,7 @@ namespace RandomMap.Generation
             if (m_FReliefRanges && m_RangeStrength > 0.001f)
             {
                 // Stepped foothill apron flanking the directional range spines (proportional to active mountain relief).
-                float mtnActive = m_P.m_MtnAmp * SmoothStep(-0.18f, 0.22f, m_P.m_MtnBias);
+                float mtnActive = MtnActive();
                 float footAmp = Math.Min(kFoothillMaxAmp, (0.045f * mtnActive + 0.16f * m_P.m_HillAmp) * m_RangeStrength);
                 float apron = SmoothStep(0.14f, 0.68f, belt) * (0.45f + 0.55f * hn);
                 extra += footAmp * apron * (0.20f + 0.80f * startKeep);

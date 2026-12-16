@@ -263,20 +263,11 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Phase 9c (climate-glacial): accumulates ice flux downhill from snowfields above the climate snow line
-        /// and reshapes ice-fed fluvial V-valleys into wider (~220-320 m) parabolic U-shaped glacial troughs plus
-        /// upper-elevation headwall cirque scoops, staying strictly monotonic along valley axes (zero closed hollows).
+        /// Ice flux per cell: snowfield cover above the snow line (scaled by areaRatio), summed downhill along the drainage tree,
+        /// losing a fraction (ablation) per step onto ground well below the snow line. Null when there is no snow at all.
         /// </summary>
-        private int ApplyGlacialValleys(float[] h, float[] hardGrid, float[] keep, int[] parent, int[] acc, int n)
+        private float[] AccumulateIceFlux(float[] h, int[] parent, int total, float snowLine, float areaRatio, float ablation)
         {
-            float snowLine = GlacialSnowLine();
-            if (snowLine > 1e5f)
-            {
-                return 0;
-            }
-            int total = n * n;
-
-            // 1. Accumulate glacial ice flux downstream along the drainage tree from snowfields above snowLine.
             var iceAcc = new float[total];
             bool anySnow = false;
             for (int i = 0; i < total; i++)
@@ -284,13 +275,13 @@ namespace RandomMap.Generation
                 float s = SmoothStep(snowLine - 60f, snowLine + 120f, h[i]);
                 if (s > 0.01f)
                 {
-                    iceAcc[i] = s;
+                    iceAcc[i] = s * areaRatio;
                     anySnow = true;
                 }
             }
             if (!anySnow)
             {
-                return 0;
+                return null;
             }
             int qt = BuildDrainOrder(parent, out int[] ord);
             for (int k = 0; k < qt; k++)
@@ -304,22 +295,24 @@ namespace RandomMap.Generation
                 int p = parent[u];
                 if (p >= 0)
                 {
-                    // Mild ablation below snowLine so glaciers extend realistically down alpine/fjord troughs before tapering off.
-                    float ablate = h[p] < snowLine - 180f ? 0.985f : 1.0f;
+                    float ablate = h[p] < snowLine - 180f ? ablation : 1.0f;
                     iceAcc[p] += ice * ablate;
                 }
             }
+            return iceAcc;
+        }
 
-            // 2. Seed glaciated U-trough axes (valleys fed by snowfield ice flux) and propagate laterally.
-            const float kMaxR = 11f; // ~154 m half-width (~308 m full parabolic glacial trough width).
-            var dist = new float[total];
-            var axisH = new float[total];
-            var axisW = new float[total];
+        /// <summary>Seeds glaciated U-trough axes (cells fed by enough ice and drainage, minAcc), the rest start at maxR + 2. False when there is no axis.</summary>
+        private static bool SeedGlacialAxes(float[] iceAcc, int[] acc, float[] keep, float[] h, int total, int minAcc, float maxR,
+            out float[] dist, out float[] axisH, out float[] axisW)
+        {
+            dist = new float[total];
+            axisH = new float[total];
+            axisW = new float[total];
             bool anyAxis = false;
-
             for (int i = 0; i < total; i++)
             {
-                if (iceAcc[i] >= 18f && acc[i] >= 22 && keep[i] > 0.18f && h[i] > 3f)
+                if (iceAcc[i] >= 18f && acc[i] >= minAcc && keep[i] > 0.18f && h[i] > 3f)
                 {
                     dist[i] = 0f;
                     axisH[i] = h[i];
@@ -328,15 +321,15 @@ namespace RandomMap.Generation
                 }
                 else
                 {
-                    dist[i] = kMaxR + 2f;
+                    dist[i] = maxR + 2f;
                 }
             }
-            if (!anyAxis)
-            {
-                return 0;
-            }
+            return anyAxis;
+        }
 
-            // Fast O(N) two-pass chamfer propagation of distance + trough-floor elevation.
+        /// <summary>Fast O(N) two-pass chamfer propagation of distance + trough-floor elevation + trough width out to maxR cells from the axes.</summary>
+        private static void ChamferGlacialAxes(float[] dist, float[] axisH, float[] axisW, int n, float maxR)
+        {
             const float aStep = 1f, bStep = 1.4142f;
             for (int z = 0; z < n; z++)
             {
@@ -353,7 +346,7 @@ namespace RandomMap.Generation
                         if (x > 0 && dist[i - n - 1] + bStep < bd) { bd = dist[i - n - 1] + bStep; src = i - n - 1; }
                         if (x < n - 1 && dist[i - n + 1] + bStep < bd) { bd = dist[i - n + 1] + bStep; src = i - n + 1; }
                     }
-                    if (src >= 0 && bd <= kMaxR)
+                    if (src >= 0 && bd <= maxR)
                     {
                         dist[i] = bd;
                         axisH[i] = axisH[src];
@@ -376,7 +369,7 @@ namespace RandomMap.Generation
                         if (x < n - 1 && dist[i + n + 1] + bStep < bd) { bd = dist[i + n + 1] + bStep; src = i + n + 1; }
                         if (x > 0 && dist[i + n - 1] + bStep < bd) { bd = dist[i + n - 1] + bStep; src = i + n - 1; }
                     }
-                    if (src >= 0 && bd <= kMaxR)
+                    if (src >= 0 && bd <= maxR)
                     {
                         dist[i] = bd;
                         axisH[i] = axisH[src];
@@ -384,6 +377,37 @@ namespace RandomMap.Generation
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Phase 9c (climate-glacial): accumulates ice flux downhill from snowfields above the climate snow line
+        /// and reshapes ice-fed fluvial V-valleys into wider (~220-320 m) parabolic U-shaped glacial troughs plus
+        /// upper-elevation headwall cirque scoops, staying strictly monotonic along valley axes (zero closed hollows).
+        /// </summary>
+        private int ApplyGlacialValleys(float[] h, float[] hardGrid, float[] keep, int[] parent, int[] acc, int n)
+        {
+            float snowLine = GlacialSnowLine();
+            if (snowLine > 1e5f)
+            {
+                return 0;
+            }
+            int total = n * n;
+
+            // 1. Accumulate glacial ice flux downstream along the drainage tree from snowfields above snowLine.
+            // Mild ablation below snowLine so glaciers extend realistically down alpine/fjord troughs before tapering off.
+            var iceAcc = AccumulateIceFlux(h, parent, total, snowLine, 1f, 0.985f);
+            if (iceAcc == null)
+            {
+                return 0;
+            }
+
+            // 2. Seed glaciated U-trough axes (valleys fed by snowfield ice flux) and propagate laterally.
+            const float kMaxR = 11f; // ~154 m half-width (~308 m full parabolic glacial trough width).
+            if (!SeedGlacialAxes(iceAcc, acc, keep, h, total, 22, kMaxR, out float[] dist, out float[] axisH, out float[] axisW))
+            {
+                return 0;
+            }
+            ChamferGlacialAxes(dist, axisH, axisW, n, kMaxR);
 
             // 3. Parabolic U-trough widening + high-elevation headwall cirque scoops.
             var gCut = new float[total];
@@ -466,76 +490,15 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            int n = kTraceRes;
-            float half = GenRequest.kWorldHalf;
-            float cellKm2 = kTraceCell * kTraceCell / 1e6f;
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
-            }
-
-            // Full river width W estimated from catchment (same formula as RiverWidths, smoothed over 2 km).
-            var wid = new float[m];
-            float style = m_P.m_RiverHalfWidth;
-            {
-                int k = 0;
-                for (int i = 0; i < m; i++)
-                {
-                    float best = float.MaxValue;
-                    for (int j = k; j < Math.Min(path.Count, k + 40); j++)
-                    {
-                        float px = -half + (path[j] % n + 0.5f) * kTraceCell - xs[i];
-                        float pz = -half + (path[j] / n + 0.5f) * kTraceCell - zs[i];
-                        float d2 = px * px + pz * pz;
-                        if (d2 < best)
-                        {
-                            best = d2;
-                            k = j;
-                        }
-                    }
-                    wid[i] = 2f * Clamp(W1() * (float)Math.Pow(Math.Max(0.5f, acc[path[k]] * cellKm2), 0.4f), kMinHalfWidth, 1.25f * style);
-                }
-                var tmp = new float[m];
-                for (int i = 0; i < m; i++)
-                {
-                    float sum = 0f;
-                    int cnt = 0;
-                    for (int j = Math.Max(0, i - 20); j <= Math.Min(m - 1, i + 20); j++)
-                    {
-                        sum += wid[j];
-                        cnt++;
-                    }
-                    tmp[i] = sum / cnt;
-                }
-                wid = tmp;
-            }
-
-            int sea = -1;
-            for (int i = 0; i < m && sea < 0; i++)
-            {
-                int sx = Clamp((int)((xs[i] + half) / kTraceCell), 0, n - 1);
-                int sz = Clamp((int)((zs[i] + half) / kTraceCell), 0, n - 1);
-                if (isSea[sz * n + sx])
-                {
-                    sea = i;
-                }
-            }
-
-            float total = along[m - 1];
-            var nx = new float[m];
-            var nz = new float[m];
+            var f = BuildMeanderFrame(xs, zs, path, acc, isSea);
+            float[] along = f.m_Along, wid = f.m_Wid, nx = f.m_Nx, nz = f.m_Nz;
+            int sea = f.m_Sea;
+            float total = f.m_Total;
             var gate = new float[m];
             bool anyOpen = false;
 
             for (int i = 0; i < m; i++)
             {
-                int a = Math.Max(0, i - 1), b = Math.Min(m - 1, i + 1);
-                float tx = xs[b] - xs[a], tz = zs[b] - zs[a];
-                float tl = Math.Max(1e-3f, MathF.Sqrt(tx * tx + tz * tz));
-                nx[i] = -tz / tl;
-                nz[i] = tx / tl;
-
                 float w = wid[i];
                 int a5 = Math.Max(0, i - 5), b5 = Math.Min(m - 1, i + 5);
                 float h0 = TraceHeight(h, xs[i], zs[i]);

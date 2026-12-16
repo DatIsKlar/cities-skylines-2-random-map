@@ -221,11 +221,14 @@ namespace RandomMap.Systems
             return m_BaseMaps;
         }
 
+        /// <summary>A 0..1 slider value as the whole percent shown in the panel.</summary>
+        private static int Pct(float value) => (int)Math.Round(value * 100f);
+
         private static string MakePreviewKey(RandomMapSetting s, int seed)
         {
-            int hills = (int)Math.Round(s.Hilliness * 100f);
-            int water = (int)Math.Round(s.WaterAmount * 100f);
-            int res = (int)Math.Round(s.ResourceAmount * 100f);
+            int hills = Pct(s.Hilliness);
+            int water = Pct(s.WaterAmount);
+            int res = Pct(s.ResourceAmount);
             return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{res}|{s.OwnConnections}|{seed}";
         }
 
@@ -239,10 +242,10 @@ namespace RandomMap.Systems
             List<string> baseMaps = BaseMaps();
             int seed = s.UpcomingSeed();
             bool fixedSeed = s.TryGetFixedSeed(out _);
-            int hills = (int)Math.Round(s.Hilliness * 100f);
-            int water = (int)Math.Round(s.WaterAmount * 100f);
-            int resources = (int)Math.Round(s.ResourceAmount * 100f);
-            int forest = (int)Math.Round(s.ForestAmount * 100f);
+            int hills = Pct(s.Hilliness);
+            int water = Pct(s.WaterAmount);
+            int resources = Pct(s.ResourceAmount);
+            int forest = Pct(s.ForestAmount);
             string previewKey = MakePreviewKey(s, seed);
             string key = $"{previewKey}|{forest}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{baseMaps.Count}|{m_CodeFeedbackSeq}";
             if (key == m_CachedKey && m_CachedState != null)
@@ -423,7 +426,7 @@ namespace RandomMap.Systems
             try
             {
                 var sw = Stopwatch.StartNew();
-                const float sea = 40f;
+                const float sea = RandomMapLoadSystem.kDefaultSeaAboveMin;
                 var req = new GenRequest
                 {
                     m_Seed = spec.Seed,

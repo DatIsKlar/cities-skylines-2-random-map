@@ -64,6 +64,13 @@ internal static partial class Sweep
     }
 
     private const float kDiagHalf = GenRequest.kPlayableHalf;
+    // Thresholds of this report (the wet test is Sweep.kWetPlanned; the pillar and in-water ones repeat the sweep detectors).
+    private const float kDiagClear = 12f;          // planning-clearance edge (m) of the bridge buckets and the "deep" tall-point class
+    private const float kDiagTrackAbove = 0.5f;    // a tunnel-mode point counts as at grade when its track is within this of the water (Sweep.cs in-water detector)
+    private const float kDiagWideWater = 150f;     // water wider than this (m) is a lake, not a river
+    private const float kDiagRiverNear = 40f;      // a point is on a river when it is within half-width + this of the river line
+    private const float kDiagPillarOnRoad = 22f;   // Sweep.cs rail-pillar-on-road distance (m)
+    private const float kDiagPillarClear = 32f;    // distance (m) MovePillarsOffRoad slides a pillar to
 
     private static string F(float v) => v.ToString("0.#", CultureInfo.InvariantCulture);
 
@@ -106,7 +113,7 @@ internal static partial class Sweep
         float len = 0f, tunnel = 0f, bridge = 0f, river = 0f, hollow = 0f, wetX = 0f, shallow = 0f, shallowLow = 0f, deep = 0f;
         float e10 = 0f, e12 = 0f, e12dry = 0f, low3 = 0f, raised3 = 0f, second = 0f;
         var bins = new float[5]; // planning clearance 4-12, 12-20, 20-35, 35-60, > 60
-        float maxP = 0f, maxF = 0f, maxFAt = -1f;
+        float maxP = 0f, maxF = 0f;
         for (int i = 0; i + 1 < count; i++)
         {
             float sl = along[i + 1] - along[i];
@@ -126,24 +133,24 @@ internal static partial class Sweep
                 float bP = deck - gP, bF = deck - gF;
                 int rc = RouteCell(d, x, z);
                 int cx = Math.Clamp((int)((x + kDiagHalf) / hcell), 0, n - 1), cz = Math.Clamp((int)((z + kDiagHalf) / hcell), 0, n - 1);
-                bool finalWet = res.m_WaterSurface[cz * n + cx] > Program.SamplePublic(res, x, z) + 0.3f;
+                bool finalWet = res.m_WaterSurface[cz * n + cx] > Program.SamplePublic(res, x, z) + kWetPlanned;
                 bool isRiver = net.m_OverRiver[i] || net.m_OverRiver[i + 1] || d.m_River[rc];
                 bool isHollow = !isRiver && d.m_Wet[rc];
                 bool isWetX = !isRiver && !isHollow && finalWet;
                 if (isRiver) river += w;
-                else if (isHollow) { hollow += w; if (d.m_Lake[rc]) { if (finalWet) hollowLakeWet += w; else hollowLakeDry += w; } else hollowShallowH += w; if (bP <= 12f) hollowLe12 += w; }
+                else if (isHollow) { hollow += w; if (d.m_Lake[rc]) { if (finalWet) hollowLakeWet += w; else hollowLakeDry += w; } else hollowShallowH += w; if (bP <= kDiagClear) hollowLe12 += w; }
                 else if (isWetX) wetX += w;
-                else if (bP <= 12f) { if (bF <= 12f) shallow += w; else shallowLow += w; }
+                else if (bP <= kDiagClear) { if (bF <= kDiagClear) shallow += w; else shallowLow += w; }
                 else deep += w;
                 if (bP <= 10f) e10 += w;
-                if (bP <= 12f) e12 += w;
-                if (bP <= 12f && !isRiver && !isHollow) e12dry += w;
+                if (bP <= kDiagClear) e12 += w;
+                if (bP <= kDiagClear && !isRiver && !isHollow) e12dry += w;
                 if (gP - gF >= 3f) low3 += w;
                 if (gF - gP >= 3f) raised3 += w;
-                bins[bP <= 12f ? 0 : bP <= 20f ? 1 : bP <= 35f ? 2 : bP <= 60f ? 3 : 4] += w;
+                bins[bP <= kDiagClear ? 0 : bP <= 20f ? 1 : bP <= 35f ? 2 : bP <= 60f ? 3 : 4] += w;
                 if ((along[i] + along[i + 1]) * 0.5f > total * 0.5f) { second += w; }
                 maxP = Math.Max(maxP, bP);
-                if (bF > maxF) { maxF = bF; maxFAt = along[i] + sl * f; }
+                if (bF > maxF) { maxF = bF; }
             }
         }
         // The tall point itself, as Stats sees it (deck over final ground at a bridge point): planning ground there and the span around it.
@@ -167,7 +174,7 @@ internal static partial class Sweep
             while (b < count - 1 && net.m_Mode[b + 1] == 1) { b++; }
             tallSpan = along[b] - along[a];
             int rc = RouteCell(d, net.m_X[tallI], net.m_Z[tallI]);
-            tallClass = net.m_OverRiver[tallI] || d.m_River[rc] ? "river" : d.m_Wet[rc] ? "hollow" : tallP > 12f ? "deep" : "shallow";
+            tallClass = net.m_OverRiver[tallI] || d.m_River[rc] ? "river" : d.m_Wet[rc] ? "hollow" : tallP > kDiagClear ? "deep" : "shallow";
         }
         float shareNow = bridge / Math.Max(1f, len);
         float shareAfter12 = (bridge - e12dry) / Math.Max(1f, len);
@@ -212,9 +219,9 @@ internal static partial class Sweep
                 bool tunnel = net.m_UnderSea[at] || (net.m_Covered != null && net.m_Covered[at]);
                 int cx = Math.Clamp((int)((x + kDiagHalf) / hcell), 0, n - 1), cz = Math.Clamp((int)((z + kDiagHalf) / hcell), 0, n - 1);
                 float g = Program.SamplePublic(res, x, z);
-                bool wet = (res.m_WaterSurface[cz * n + cx] > g + 0.3f || g < sea - 0.3f) && !tunnel;
+                bool wet = (res.m_WaterSurface[cz * n + cx] > g + kWetPlanned || g < sea - kWetPlanned) && !tunnel;
                 float trackY = net.m_Y[i] + (net.m_Y[i + 1] - net.m_Y[i]) * f;
-                bool atGrade = wet && (net.m_Mode[at] == 0 || (net.m_Mode[at] < 0 && trackY < res.m_WaterSurface[cz * n + cx] + 0.5f));
+                bool atGrade = wet && (net.m_Mode[at] == 0 || (net.m_Mode[at] < 0 && trackY < res.m_WaterSurface[cz * n + cx] + kDiagTrackAbove));
                 xs.Add(x); zs.Add(z); ws.Add(sl / 4f); st.Add(wet); gr.Add(atGrade); modes.Add(net.m_Mode[at]);
                 hps.Add((net.m_Y[i] - net.m_Elevation[i]) + ((net.m_Y[i + 1] - net.m_Elevation[i + 1]) - (net.m_Y[i] - net.m_Elevation[i])) * f - sea);
             }
@@ -258,14 +265,15 @@ internal static partial class Sweep
             int cx = Math.Clamp((int)((xs[s] + kDiagHalf) / hcell), 0, n - 1), cz = Math.Clamp((int)((zs[s] + kDiagHalf) / hcell), 0, n - 1);
             float wsRel = res.m_WaterSurface[cz * n + cx] - sea;
             int rc = RouteCell(d, xs[s], zs[s]);
-            bool seaFinal = g < sea - 0.3f;
+            bool seaFinal = g < sea - kWetPlanned;
             float dr = float.MaxValue, hw = 0f;
+            int kk = 0; // the nearest river-line point
             if (res.m_RiverLineX != null)
             {
                 for (int k = 0; k < res.m_RiverLineX.Length; k++)
                 {
                     float dd = D(xs[s], zs[s], res.m_RiverLineX[k], res.m_RiverLineZ[k]);
-                    if (dd < dr) { dr = dd; hw = res.m_RiverLineHalfWidth != null ? res.m_RiverLineHalfWidth[k] : 0f; }
+                    if (dd < dr) { dr = dd; kk = k; hw = res.m_RiverLineHalfWidth != null ? res.m_RiverLineHalfWidth[k] : 0f; }
                 }
             }
             // Width of the water here (smallest of the four straight-through extents, hydrology cells): a river is narrow, a lake is not.
@@ -281,20 +289,18 @@ internal static partial class Sweep
                         float px = xs[s] + sgn * ddx * t, pz = zs[s] + sgn * ddz * t;
                         int ax = Math.Clamp((int)((px + kDiagHalf) / hcell), 0, n - 1), az = Math.Clamp((int)((pz + kDiagHalf) / hcell), 0, n - 1);
                         float pg = Program.SamplePublic(res, px, pz);
-                        if (!(res.m_WaterSurface[az * n + ax] > pg + 0.3f || pg < sea - 0.3f)) { break; }
+                        if (!(res.m_WaterSurface[az * n + ax] > pg + kWetPlanned || pg < sea - kWetPlanned)) { break; }
                     }
                     ext += t;
                 }
                 width = Math.Min(width, ext);
             }
             wSum += width * w;
-            if (width > 150f) { wideM += w; }
-            bool riverFinal = !seaFinal && width <= 150f && dr < hw + 40f;
-            if (!seaFinal && dr < hw + 40f && res.m_RiverLineX != null)
+            if (width > kDiagWideWater) { wideM += w; }
+            bool riverFinal = !seaFinal && width <= kDiagWideWater && dr < hw + kDiagRiverNear;
+            if (!seaFinal && dr < hw + kDiagRiverNear && res.m_RiverLineX != null)
             {
                 // Direction of the line against the river there.
-                int kk = 0; float bdd = float.MaxValue;
-                for (int k = 0; k < res.m_RiverLineX.Length; k++) { float dd = D(xs[s], zs[s], res.m_RiverLineX[k], res.m_RiverLineZ[k]); if (dd < bdd) { bdd = dd; kk = k; } }
                 int k0 = Math.Max(0, kk - 2), k1 = Math.Min(res.m_RiverLineX.Length - 1, kk + 2);
                 float rx = res.m_RiverLineX[k1] - res.m_RiverLineX[k0], rz = res.m_RiverLineZ[k1] - res.m_RiverLineZ[k0];
                 int s0 = Math.Max(0, s - 3), s1 = Math.Min(xs.Count - 1, s + 3);
@@ -352,6 +358,7 @@ internal static partial class Sweep
     {
         PlannedNet rail = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Rail);
         PlannedNet road = res.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
+        if (rail == null || road == null) { return "PILLAR\t" + id + "\trail\t0\t"; }
         float RoadDist(float x, float z)
         {
             float best = float.MaxValue;
@@ -362,7 +369,7 @@ internal static partial class Sweep
         int bad = 0;
         for (int i = 0; i < rail.Count; i++)
         {
-            if (rail.m_Mode[i] != 1 || RoadDist(rail.m_X[i], rail.m_Z[i]) >= 22f) { continue; }
+            if (rail.m_Mode[i] != 1 || RoadDist(rail.m_X[i], rail.m_Z[i]) >= kDiagPillarOnRoad) { continue; }
             bad++;
             string why;
             float need = float.NaN, roomA = float.NaN, roomB = float.NaN;
@@ -382,8 +389,8 @@ internal static partial class Sweep
                 float needP = float.NaN, needN = float.NaN;
                 for (float shift = 8f; shift <= 600f && (float.IsNaN(needP) || float.IsNaN(needN)); shift += 4f)
                 {
-                    if (float.IsNaN(needP) && RoadDist(rail.m_X[i] + shift * dx, rail.m_Z[i] + shift * dz) >= 32f) { needP = shift; }
-                    if (float.IsNaN(needN) && RoadDist(rail.m_X[i] - shift * dx, rail.m_Z[i] - shift * dz) >= 32f) { needN = shift; }
+                    if (float.IsNaN(needP) && RoadDist(rail.m_X[i] + shift * dx, rail.m_Z[i] + shift * dz) >= kDiagPillarClear) { needP = shift; }
+                    if (float.IsNaN(needN) && RoadDist(rail.m_X[i] - shift * dx, rail.m_Z[i] - shift * dz) >= kDiagPillarClear) { needN = shift; }
                 }
                 need = Math.Min(float.IsNaN(needP) ? 9999f : needP, float.IsNaN(needN) ? 9999f : needN);
                 bool fits = (!float.IsNaN(needP) && needP <= roomA) || (!float.IsNaN(needN) && needN <= roomB);

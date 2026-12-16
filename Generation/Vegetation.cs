@@ -6,6 +6,23 @@ namespace RandomMap.Generation
 {
     public sealed partial class TerrainGenerator
     {
+        /// <summary>Chamfer distances (m) on the control grid to fresh water and to the sea; a cell is water where the surface lies more than wetEps above the hydro level, the sea where that water is within 0.6 m of sea level.</summary>
+        private void BuildFreshSeaDistances(float wetEps, float sea, out float[] dFresh, out float[] dSea)
+        {
+            int n = kCtrlRes;
+            dFresh = new float[n * n];
+            dSea = new float[n * n];
+            for (int i = 0; i < n * n; i++)
+            {
+                bool wet = m_Surface[i] > m_Hydro[i] + wetEps;
+                bool isSea = wet && m_Surface[i] <= sea + 0.6f;
+                dFresh[i] = wet && !isSea ? 0f : float.MaxValue;
+                dSea[i] = isSea ? 0f : float.MaxValue;
+            }
+            Chamfer(dFresh, n, kCtrlCell);
+            Chamfer(dSea, n, kCtrlCell);
+        }
+
         /// <summary>
         /// A region's forest on the control grid: woods from the forest noise (amount by the region's cover), kept to
         /// shaded slopes in dry regions, thinning out at the tree line; woods along rivers and lakes; scrub on flat wet
@@ -15,17 +32,8 @@ namespace RandomMap.Generation
         {
             int n = kCtrlRes;
             float sea = m_Req.m_SeaLevel;
-            var fresh = new float[n * n];
-            var salt = new float[n * n];
-            for (int i = 0; i < n * n; i++)
-            {
-                bool wet = m_Surface[i] > m_Hydro[i] + 0.2f;
-                // Water at sea level is the sea (river mouths count as coast, which suits palms and pines too).
-                fresh[i] = wet && m_Surface[i] > sea + 0.6f ? 0f : float.MaxValue;
-                salt[i] = wet && m_Surface[i] <= sea + 0.6f ? 0f : float.MaxValue;
-            }
-            Chamfer(fresh, n, kCtrlCell);
-            Chamfer(salt, n, kCtrlCell);
+            // Water at sea level is the sea (river mouths count as coast, which suits palms and pines too).
+            BuildFreshSeaDistances(0.2f, sea, out float[] fresh, out float[] salt);
             dFresh = fresh;
             dSea = salt;
 

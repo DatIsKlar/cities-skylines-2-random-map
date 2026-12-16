@@ -7,6 +7,8 @@ namespace RandomMap.Generation
     public sealed partial class TerrainGenerator
     {
         private const float kMaxSedimentDelta = 18f, kSedimentSeaFloor = 0.4f;
+        // Larger sediment cap when desert washes or glacial valleys run (they move more material than fans and scree).
+        private const float kMaxSedimentDeltaWide = 24f;
         private const int kSwaleMaxCrownDist = 8;
         private const float kSwaleMinGrade = 0.022f, kSwaleCrownMaxFrac = 0.35f;
 
@@ -69,7 +71,7 @@ namespace RandomMap.Generation
             bool doScree = !m_Req.Flag(Flags.NoTalusScree);
             bool doDesert = !m_Req.Flag(Flags.NoClimateDesert);
             bool doGlacial = !m_Req.Flag(Flags.NoClimateGlacial);
-            if (!doDiff && !doFans && !doScree && !doDesert && !doGlacial)
+            if (!SedimentWorkWanted)
             {
                 ClearErosionWork();
                 return;
@@ -137,7 +139,7 @@ namespace RandomMap.Generation
             }
 
             var sed = new float[total];
-            float maxDelta = (doDesert || doGlacial) ? 24f : kMaxSedimentDelta;
+            float maxDelta = (doDesert || doGlacial) ? kMaxSedimentDeltaWide : kMaxSedimentDelta;
             float maxAdd = 0f, maxCut = 0f;
             int touched = 0;
             for (int i = 0; i < total; i++)
@@ -483,7 +485,8 @@ namespace RandomMap.Generation
                             float absS = Math.Abs(dh) * invD;
                             float slopeDamp = 1f - 0.82f * SmoothStep(0.20f, 0.45f, absS);
                             float wt = (dir < 4 ? 1f : 0.5f) * Math.Min(wi, wj) * slopeDamp;
-                            float c = Math.Min(0.085f, kBaseD * wt);
+                            // No cap: wt <= 1.3 (keep and chan <= 1, soft <= 1.3), so kBaseD * wt <= 0.059 anyway.
+                            float c = kBaseD * wt;
                             flux += c * dh;
                         }
                         next[i] = hi + flux;
@@ -669,6 +672,26 @@ namespace RandomMap.Generation
         /// </summary>
         private static int ApplyAlluvialFans(float[] h, float[] hardGrid, float[] keep, int[] parent, int[] acc, int n)
         {
+            List<FanApex> candidates = ScanFanApexes(h, hardGrid, keep, parent, acc, n);
+            if (candidates.Count == 0)
+            {
+                return 0;
+            }
+            List<FanApex> chosen = ChooseFans(candidates, n);
+            DepositFans(h, keep, acc, n, chosen);
+            return chosen.Count;
+        }
+
+        // Fan apex candidates: a channel cell with a modest catchment (acc cells), on kept ground above the shore, a steep
+        // canyon upstream (slope sUp over >= kFanMinWalk metres) opening onto a much gentler floor downstream.
+        private const int kFanMinAcc = 90, kFanMaxAcc = 45000;
+        private const float kFanMinKeep = 0.40f, kFanMinHeight = 10f;
+        private const float kFanMinWalk = 180f, kFanMinUpSlope = 0.125f;
+        private const float kFanMinDownSlope = 0.002f, kFanMaxDownSlope = 0.070f, kFanDownVsUp = 0.48f;
+
+        /// <summary>Scans every 2nd cell along upland channels for places a steep stream opens onto a gentle floor.</summary>
+        private static List<FanApex> ScanFanApexes(float[] h, float[] hardGrid, float[] keep, int[] parent, int[] acc, int n)
+        {
             int total = n * n;
             // Heaviest upstream neighbor per cell to measure upstream canyon slope and outflow direction.
             var up = new int[total];
@@ -696,7 +719,7 @@ namespace RandomMap.Generation
                 {
                     int u = row + x;
                     int a = acc[u];
-                    if (a < 90 || a > 45000 || keep[u] < 0.40f || h[u] < 10f)
+                    if (a < kFanMinAcc || a > kFanMaxAcc || keep[u] < kFanMinKeep || h[u] < kFanMinHeight)
                     {
                         continue;
                     }
@@ -710,10 +733,10 @@ namespace RandomMap.Generation
                         upDist += (prev % n == cur % n || prev / n == cur / n) ? kCtrlCell : kCtrlCell * kDiag;
                         cur = prev;
                     }
-                    if (upDist < 180f) continue;
+                    if (upDist < kFanMinWalk) continue;
                     int uUp = cur;
                     float sUp = (h[uUp] - h[u]) / upDist;
-                    if (sUp < 0.125f) continue;
+                    if (sUp < kFanMinUpSlope) continue;
 
                     // Walk ~22 cells (~310 m) downstream along parent[].
                     cur = u;
@@ -725,10 +748,10 @@ namespace RandomMap.Generation
                         dnDist += (nxt % n == cur % n || nxt / n == cur / n) ? kCtrlCell : kCtrlCell * kDiag;
                         cur = nxt;
                     }
-                    if (dnDist < 180f) continue;
+                    if (dnDist < kFanMinWalk) continue;
                     int uDn = cur;
                     float sDn = (h[u] - h[uDn]) / dnDist;
-                    if (sDn < 0.002f || sDn > 0.070f || sDn > 0.48f * sUp) continue;
+                    if (sDn < kFanMinDownSlope || sDn > kFanMaxDownSlope || sDn > kFanDownVsUp * sUp) continue;
 
                     // Outflow direction from upstream canyon mouth toward lower floor.
                     float vx = (uDn % n - uUp % n) * kCtrlCell;
@@ -757,10 +780,12 @@ namespace RandomMap.Generation
                 }
             }
 
-            if (candidates.Count == 0)
-            {
-                return 0;
-            }
+            return candidates;
+        }
+
+        /// <summary>Best-scoring fans first, at least 420 m apart, at most 32.</summary>
+        private static List<FanApex> ChooseFans(List<FanApex> candidates, int n)
+        {
             candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
 
             var chosen = new List<FanApex>();
@@ -779,7 +804,13 @@ namespace RandomMap.Generation
                 }
                 if (ok) chosen.Add(cand);
             }
+            return chosen;
+        }
 
+        /// <summary>Lays each chosen fan onto h: a downhill-sloping lobe away from its apex, blurred once.</summary>
+        private static void DepositFans(float[] h, float[] keep, int[] acc, int n, List<FanApex> chosen)
+        {
+            int total = n * n;
             var deposit = new float[total];
             foreach (FanApex fan in chosen)
             {
@@ -846,7 +877,6 @@ namespace RandomMap.Generation
             {
                 h[i] += deposit[i] * keep[i];
             }
-            return chosen.Count;
         }
     }
 }

@@ -67,16 +67,20 @@ namespace RandomMap.Generation
             return ws > 0f ? vs / ws : 0f;
         }
 
-        private static float SegmentDistance(in Constraint c, float x, float z, out float t)
+        private static float SegmentDistance(in Constraint c, float x, float z, out float t) =>
+            (float)Math.Sqrt(SegmentDistanceSq(c, x, z, 1e-4f, out t));
+
+        /// <summary>Squared distance from a point to a constraint's segment; a segment shorter than sqrt(minLen2) counts as a point.</summary>
+        private static float SegmentDistanceSq(in Constraint c, float x, float z, float minLen2, out float t)
         {
             float dx = c.m_X1 - c.m_X0;
             float dz = c.m_Z1 - c.m_Z0;
             float len2 = dx * dx + dz * dz;
-            t = len2 > 1e-4f ? ((x - c.m_X0) * dx + (z - c.m_Z0) * dz) / len2 : 0f;
+            t = len2 > minLen2 ? ((x - c.m_X0) * dx + (z - c.m_Z0) * dz) / len2 : 0f;
             t = t < 0f ? 0f : (t > 1f ? 1f : t);
             float px = c.m_X0 + dx * t - x;
             float pz = c.m_Z0 + dz * t - z;
-            return (float)Math.Sqrt(px * px + pz * pz);
+            return px * px + pz * pz;
         }
 
         private static bool PointInPolygon(float[] poly, float x, float z)

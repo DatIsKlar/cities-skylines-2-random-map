@@ -11,9 +11,10 @@ using System.Text;
 /// Per-map result cache of the offline sweep (2026-12-08). A map's sweep output (maps-log row, findings, net statistics,
 /// generation time) is a pure function of the code and the map's identity, so an unchanged map is not generated again.
 ///   key file  = sha256 of the sources that can change a per-map result: Generation/*.cs, Preview/Sweep.cs, MapSpec.cs,
-///               SweepCache.cs, SweepShared.cs (the parts of Program the sweep runs per map), Preview.csproj, Preview/bases/*,
-///               the runtime version, build symbols (RANDOMMAP_SIMD, DEBUG), RANDOMMAP_NOSIMD/SIMDMIN and the constraints
-///               file (if any): one text file runs/cache/&lt;codehash&gt;.tsv. Edits to SelfTest.cs, NoiseTest.cs or the rest of
+///               SweepCache.cs, SweepShared.cs (the parts of Program the sweep runs per map), RealismMetrics.cs, Preview.csproj,
+///               Preview/bases/*, the runtime version, the DEBUG build symbol and the constraints file (if any): one text file
+///               runs/cache/&lt;codehash&gt;.tsv. The env vars RANDOMMAP_NOSIMD / RANDOMMAP_SIMDMIN are NOT part of the key
+///               (harmless while no SIMD define is built). Edits to SelfTest.cs, NoiseTest.cs or the rest of
 ///               Program.cs (render, replay, ...) do not touch it. The assembly's MVID is NOT part of the key: it only
 ///               changes with those same sources (plus the compiler), and everything the sweep executes is hashed above.
 ///   map key   = sha256 of style, seed, the effective mix (MIX env + own mix + SWEEP_BASE) and the content of its base file;
@@ -29,7 +30,7 @@ using System.Text;
 /// during the append) is ignored by the loader. Hits (exact or by flag skip) write nothing (the file's modification time
 /// is touched once, for the least-recently-used prune: the 20 newest code-hash files are kept). NO_CACHE=1 disables it;
 /// CACHE_DIR=<dir> moves it (e.g. a tmpfs dir for a RAM-only cache). It is bypassed while an env var is set that needs a
-/// real generation (SWEEP_DUMP, SWEEP_GENLOG, RANDOMMAP_STAGETIME, DEBUG_RIVER, PERF, LIVE_LOG, MEANDER_LOG, DBG_*).
+/// real generation (SWEEP_DUMP, SWEEP_GENLOG, RANDOMMAP_STAGETIME, DEBUG_RIVER, PERF, LIVE_LOG, MEANDER_LOG, RANDOMMAP_ROUTEDIAG, DBG_*).
 /// </summary>
 internal sealed class SweepCache
 {

@@ -40,7 +40,7 @@ namespace RandomMap.Generation
                 along[i] = i == 0 ? 0f : along[i - 1] + Dist(rail.m_X[i - 1], rail.m_Z[i - 1], rail.m_X[i], rail.m_Z[i]);
                 y[i] = rail.m_Y[i];
                 ground[i] = rail.m_Y[i] - rail.m_Elevation[i];
-                if (meet < 0f && DistanceTo(road, rail.m_X[i], rail.m_Z[i], out _) < 45f)
+                if (meet < 0f && DistanceTo(road, rail.m_X[i], rail.m_Z[i], out _) < kRoadCrossNear)
                 {
                     meet = along[i];
                 }
@@ -66,11 +66,11 @@ namespace RandomMap.Generation
                         meet = along[i] + segLen * t;
                     }
                     // Only what the profile left too close to the road (it already passes 9 m over or 12 m under).
-                    if (railY > roadY - 12f && railY < roadY + 9f)
+                    if (railY > roadY - kRoadCrossUnder && railY < roadY + kRoadCrossOver)
                     {
                         crossings.Add(along[i] + segLen * t);
-                        y[i] = Math.Max(y[i], roadY + 9f);
-                        y[i + 1] = Math.Max(y[i + 1], roadY + 9f);
+                        y[i] = Math.Max(y[i], roadY + kRoadCrossOver);
+                        y[i + 1] = Math.Max(y[i + 1], roadY + kRoadCrossOver);
                     }
                 }
             }
@@ -94,7 +94,7 @@ namespace RandomMap.Generation
             }
             if (crossings.Count > 0)
             {
-                ClampGradeUp(y, along, 0.025f);
+                ClampGradeUp(y, along, kRailMaxGrade);
             }
             int raised = 0;
             for (int i = 0; i < count; i++)
@@ -263,11 +263,11 @@ namespace RandomMap.Generation
             }
         }
 
-        /// <summary>Moves power-line nodes (pylons) that would stand on a road or track 40 m along the line.</summary>
+        /// <summary>Moves power-line nodes (pylons) that would stand on a road or track 40 m along the line (or along the map edge for the outside-connection endpoint).</summary>
         private void KeepPylonsOffNets(PlannedNet power)
         {
             int moved = 0;
-            for (int i = 0; i < power.Count - 1; i++)
+            for (int i = 0; i < power.Count; i++)
             {
                 foreach (PlannedNet other in m_Out.m_Planned)
                 {
@@ -277,10 +277,29 @@ namespace RandomMap.Generation
                     }
                     if (DistanceTo(other, power.m_X[i], power.m_Z[i], out _) < 35f)
                     {
-                        float dx = power.m_X[i + 1] - power.m_X[Math.Max(0, i - 1)], dz = power.m_Z[i + 1] - power.m_Z[Math.Max(0, i - 1)];
-                        float l = Math.Max(1f, (float)Math.Sqrt(dx * dx + dz * dz));
-                        power.m_X[i] += dx / l * 40f;
-                        power.m_Z[i] += dz / l * 40f;
+                        if (i == power.Count - 1 && Math.Abs(Math.Abs(power.m_X[i]) - kHalf) < 1f)
+                        {
+                            // Keep the outside-connection node pinned to the East/West edge; slide tangentially away.
+                            float zPlus = Clamp(power.m_Z[i] + 40f, -kHalf + 60f, kHalf - 60f);
+                            float zMinus = Clamp(power.m_Z[i] - 40f, -kHalf + 60f, kHalf - 60f);
+                            power.m_Z[i] = DistanceTo(other, power.m_X[i], zPlus, out _) >= DistanceTo(other, power.m_X[i], zMinus, out _) ? zPlus : zMinus;
+                        }
+                        else if (i == power.Count - 1 && Math.Abs(Math.Abs(power.m_Z[i]) - kHalf) < 1f)
+                        {
+                            // Keep the outside-connection node pinned to the North/South edge; slide tangentially away.
+                            float xPlus = Clamp(power.m_X[i] + 40f, -kHalf + 60f, kHalf - 60f);
+                            float xMinus = Clamp(power.m_X[i] - 40f, -kHalf + 60f, kHalf - 60f);
+                            power.m_X[i] = DistanceTo(other, xPlus, power.m_Z[i], out _) >= DistanceTo(other, xMinus, power.m_Z[i], out _) ? xPlus : xMinus;
+                        }
+                        else
+                        {
+                            int next = Math.Min(power.Count - 1, i + 1);
+                            int prev = Math.Max(0, i - 1);
+                            float dx = power.m_X[next] - power.m_X[prev], dz = power.m_Z[next] - power.m_Z[prev];
+                            float l = Math.Max(1f, (float)Math.Sqrt(dx * dx + dz * dz));
+                            power.m_X[i] += dx / l * 40f;
+                            power.m_Z[i] += dz / l * 40f;
+                        }
                         float g = NaturalCtrlHeight(power.m_X[i], power.m_Z[i]);
                         power.m_Y[i] = g + m_Req.m_SeaLevel;
                         power.m_Elevation[i] = 0f;
@@ -419,6 +438,8 @@ namespace RandomMap.Generation
                     kind = ConstraintKind.Tunnel;
                     cover = 10f;
                 }
+                // Both endpoints must be elevated: a 1->0 abutment segment stays Ground so terrain meets the bridge end cleanly
+                // instead of carving an 8 m cap pit under the landing (D20 tested: worsened road/rail bridges and dug below sea).
                 else if (net.m_Mode[i] == 1 && net.m_Mode[i + 1] == 1) kind = ConstraintKind.Elevated;
                 else if (e < -15f) kind = ConstraintKind.Tunnel;
                 else if (net.m_Mode[i] == -1 || net.m_Mode[i + 1] == -1)

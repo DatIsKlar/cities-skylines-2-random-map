@@ -97,7 +97,7 @@ namespace RandomMap.Generation
                 var cr = new Rng(req.m_Seed ^ 0x57A27);
                 p.m_StartX = cr.Range(-0.4f, 0.4f);
                 p.m_StartZ = cr.Range(-0.4f, 0.4f);
-                p.m_StartRadius = (float)Math.Round(Math.Sqrt(Math.Max(1, req.m_StartTileCount))) / 23f;
+                p.m_StartRadius = (float)Math.Round(Math.Sqrt(Math.Max(1, req.m_StartTileCount))) / (float)TerrainGenerator.kMapTiles;
             }
             else if (req.m_StartAreas.Count > 0)
             {
@@ -106,6 +106,7 @@ namespace RandomMap.Generation
                 float minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
                 foreach (float[] poly in req.m_StartAreas)
                 {
+                    if ((poly.Length & 1) != 0) throw new ArgumentException("A start-area polygon needs an even number of values (x z pairs).");
                     for (int i = 0; i < poly.Length; i += 2)
                     {
                         sx += poly[i];
@@ -303,6 +304,7 @@ namespace RandomMap.Generation
                 float cx = x[parent] + (float)Math.Cos(ang) * d, cz = z[parent] + (float)Math.Sin(ang) * d;
                 if (Math.Max(Math.Abs(cx), Math.Abs(cz)) + ri * Math.Max(ai, 1f / ai) > 0.76f)
                 {
+                    // Island edge past 76 % of the half-width: too close to the map border, try again.
                     continue;
                 }
                 bool clear = true;
@@ -314,6 +316,7 @@ namespace RandomMap.Generation
                     }
                     float dx = cx - x[j], dz = cz - z[j];
                     float aj = (float)Math.Atan2(dz, dx);
+                    // 0.03 = about 210 m of open water kept between neighbouring shores.
                     clear = (float)Math.Sqrt(dx * dx + dz * dz) >= ShoreRadius(ri, ai, roti, aj + (float)Math.PI) + ShoreRadius(r[j], asp[j], rot[j], aj) + 0.03f;
                 }
                 if (!clear)
@@ -433,12 +436,18 @@ namespace RandomMap.Generation
 
         private void SetupLakes(ref Rng rng, Context ctx)
         {
-            m_Bowls = true;
-            m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
-            m_BowlDepth = rng.Range(90f, 140f);
+            SetManyLakeBowls(ref rng, ctx);
             m_HillAmp = 55f;
             m_MtnAmp = rng.Range(100f, 300f);
             m_MtnBias = -0.15f;
+        }
+
+        /// <summary>The bowl and lake-size settings shared by the Lakes style and the mix's "many lakes" (jitter, then depth).</summary>
+        private void SetManyLakeBowls(ref Rng rng, Context ctx)
+        {
+            m_Bowls = true;
+            m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
+            m_BowlDepth = rng.Range(90f, 140f);
             m_MinLakeArea = 100000f;
             m_MinLakeDepth = 2.5f;
             m_MaxLakes = 50;
@@ -578,12 +587,7 @@ namespace RandomMap.Generation
             }
             else if (lakes == LakeChoice.Many)
             {
-                m_Bowls = true;
-                m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + lakeRng.Range(-0.04f, 0.04f);
-                m_BowlDepth = lakeRng.Range(90f, 140f);
-                m_MinLakeArea = 100000f;
-                m_MinLakeDepth = 2.5f;
-                m_MaxLakes = 50;
+                SetManyLakeBowls(ref lakeRng, ctx);
                 parts.Add("many lakes");
             }
             else if (lakes == LakeChoice.None)

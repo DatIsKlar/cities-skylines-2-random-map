@@ -249,6 +249,7 @@ namespace RandomMap.Generation
             int sx = (int)Math.Round((ex - x0) / kTlCell), sz = (int)Math.Round((ez - z0) / kTlCell);
             if (sx < 1 || sz < 1 || sx >= gw - 1 || sz >= gh - 1)
             {
+                m_TlWhy[1]++; // grid edge, as the flood's own edge refusal below
                 return false;
             }
             var lake = new bool[gw * gh];
@@ -420,34 +421,8 @@ namespace RandomMap.Generation
         /// <summary>Box blur of radius r over a w x h grid, rows then columns, in place (tmp: scratch).</summary>
         private static void BlurRect(float[] f, float[] tmp, int w, int h, int r)
         {
-            for (int z = 0; z < h; z++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    float sum = 0f;
-                    int cnt = 0;
-                    for (int k = Math.Max(0, x - r); k <= Math.Min(w - 1, x + r); k++)
-                    {
-                        sum += f[z * w + k];
-                        cnt++;
-                    }
-                    tmp[z * w + x] = sum / cnt;
-                }
-            }
-            for (int z = 0; z < h; z++)
-            {
-                for (int x = 0; x < w; x++)
-                {
-                    float sum = 0f;
-                    int cnt = 0;
-                    for (int k = Math.Max(0, z - r); k <= Math.Min(h - 1, z + r); k++)
-                    {
-                        sum += tmp[k * w + x];
-                        cnt++;
-                    }
-                    f[z * w + x] = sum / cnt;
-                }
-            }
+            BoxBlurRect(f, tmp, w, h, r, true, 0, w - 1, 0, h - 1);
+            BoxBlurRect(tmp, f, w, h, r, false, 0, w - 1, 0, h - 1);
         }
 
         /// <summary>The terminal lake's grid field f at (x, z), 0 off the grid.</summary>

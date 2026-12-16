@@ -58,6 +58,24 @@ namespace RandomMap.Systems
 
         private const float kHalf = GenRequest.kPlayableHalf;
 
+        // Sea level when the base map has none: with its roads known, just above the water floor (5 m over the
+        // lowest height, or 12 m under the lowest ground a net sits on, whichever is higher); otherwise a default
+        // 40 m above the lowest height. The UI preview uses the same default.
+        private const float kSeaFallbackAboveMin = 5f;
+        private const float kSeaFallbackBelowGround = 12f;
+        internal const float kDefaultSeaAboveMin = 40f;
+
+        // The forest target follows the base map's tree count, kept inside these bounds.
+        private const int kTreeTargetMin = 80000;
+        private const int kTreeTargetMax = 250000;
+
+        // Net survey: fallback half width of a net without geometry data, its floor, the sampling step along a
+        // curve, and the elevation (+/-, symmetric) above which a piece counts as elevated or as a tunnel.
+        private const float kDefaultNetHalfWidth = 6f;
+        private const float kMinNetHalfWidth = 2f;
+        private const float kNetSampleStep = 40f;
+        private const float kElevatedMargin = 1.5f;
+
         protected override void OnCreate()
         {
             base.OnCreate();
@@ -220,6 +238,7 @@ namespace RandomMap.Systems
             if (m_WaterSystem.UseLegacyWaterSources)
             {
                 m_WaterSystem.UseLegacyWaterSources = false;
+                s_ApplyMutated = true; // the upgrade itself changes the base map, so a later failure must not claim otherwise
                 Mod.Log.Info($"  base map used legacy water sources; upgraded (sea level now {m_WaterSystem.SeaLevel:F1}).");
             }
 
@@ -238,7 +257,7 @@ namespace RandomMap.Systems
                 m_Hilliness = settings?.Hilliness ?? 1f,
                 m_WaterAmount = settings?.WaterAmount ?? 1f,
                 // Plant forests with about as many trees as the base map had, scaled by the slider.
-                m_TreeTarget = (int)(Mathf.Clamp(m_TreeQuery.CalculateEntityCount(), 80000, 250000) * (settings?.ForestAmount ?? 1f)),
+                m_TreeTarget = (int)(Mathf.Clamp(m_TreeQuery.CalculateEntityCount(), kTreeTargetMin, kTreeTargetMax) * (settings?.ForestAmount ?? 1f)),
                 m_BackdropWaterResolution = m_WaterSystem.WaterBackdropTexture != null ? m_WaterSystem.WaterBackdropTexture.width : 0,
             };
 #if DEV_BUILD
@@ -268,6 +287,7 @@ namespace RandomMap.Systems
             elevated = new HashSet<Entity>();
             CollectConstraints(req, elevated, out int roadEdges, out int trackEdges, out int shipEdges, out float lowestGround);
             CollectStartTiles(req);
+            int surveyedSegments = req.m_Constraints.Count; // before own connections drop them below
             own = RandomMapState.OwnConnections;
             if (own)
             {
@@ -282,12 +302,12 @@ namespace RandomMap.Systems
             bool hadSea = sea > hso.y + 1f;
             if (!hadSea)
             {
-                sea = lowestGround < float.MaxValue && !own ? Math.Max(hso.y + 5f, lowestGround - 12f) : hso.y + 40f;
+                sea = lowestGround < float.MaxValue && !own ? Math.Max(hso.y + kSeaFallbackAboveMin, lowestGround - kSeaFallbackBelowGround) : hso.y + kDefaultSeaAboveMin;
             }
             req.m_SeaLevel = sea;
             Mod.Log.Info($"  base map: height scale {hso.x:F0} offset {hso.y:F0}, sea level {m_WaterSystem.SeaLevel:F1}" +
                          (hadSea ? "" : $" (no sea; using {sea:F1})") +
-                         $", {roadEdges} road / {trackEdges} track / {shipEdges} ship-lane edges -> {req.m_Constraints.Count} segments, " +
+                         $", {roadEdges} road / {trackEdges} track / {shipEdges} ship-lane edges -> {surveyedSegments} segments{(own ? " (not used: own connections)" : "")}, " +
                          $"{req.m_StartAreas.Count} starting tiles");
 
             ReadResourceTotals(out tFert, out tOre, out tOil, out tGround);
@@ -404,7 +424,7 @@ namespace RandomMap.Systems
                 if (own)
                 {
                     // Build connections before moving starting tiles/camera so a net failure leaves the base start intact.
-                    BuildPlannedConnections(res);
+                    if (BuildPlannedConnections(res)) MarkElevatedNets(elevated);
                     MoveStartingTiles(res);
                 }
 #if DEV_BUILD
@@ -574,7 +594,7 @@ namespace RandomMap.Systems
                     {
                         continue;
                     }
-                    float halfWidth = 6f;
+                    float halfWidth = kDefaultNetHalfWidth;
                     bool onWater = waterway;
                     if (EntityManager.HasComponent<NetGeometryData>(prefab))
                     {
@@ -583,7 +603,7 @@ namespace RandomMap.Systems
                         {
                             continue;
                         }
-                        halfWidth = Math.Max(2f, geo.m_DefaultWidth * 0.5f);
+                        halfWidth = Math.Max(kMinNetHalfWidth, geo.m_DefaultWidth * 0.5f);
                         onWater |= (geo.m_Flags & Game.Net.GeometryFlags.OnWater) != 0;
                     }
                     if (onWater) ships++;
@@ -595,7 +615,7 @@ namespace RandomMap.Systems
                     float eStart = ElevationOf(edge.m_Start);
                     float eEnd = ElevationOf(edge.m_End);
                     float eMid = ElevationOf(e);
-                    int steps = Math.Max(1, (int)Math.Ceiling(curve.m_Length / 40f));
+                    int steps = Math.Max(1, (int)Math.Ceiling(curve.m_Length / kNetSampleStep));
                     bool raised = false;
                     for (int s = 0; s < steps; s++)
                     {
@@ -611,8 +631,8 @@ namespace RandomMap.Systems
                         float e1 = Elev(t1, eStart, eMid, eEnd);
                         float em = 0.5f * (e0 + e1);
                         ConstraintKind kind = onWater ? ConstraintKind.Water
-                            : em > 1.5f ? ConstraintKind.Elevated
-                            : em < -1.5f ? ConstraintKind.Tunnel
+                            : em > kElevatedMargin ? ConstraintKind.Elevated
+                            : em < -kElevatedMargin ? ConstraintKind.Tunnel
                             : ConstraintKind.Ground;
                         float y0 = p0.y, y1 = p1.y;
                         if (kind == ConstraintKind.Ground)

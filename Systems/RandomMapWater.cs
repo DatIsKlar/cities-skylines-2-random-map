@@ -19,6 +19,11 @@ namespace RandomMap.Systems
         private static readonly AccessTools.FieldRef<WaterSystem, WaterSimulation> s_WaterSim =
             AccessTools.FieldRefAccess<WaterSystem, WaterSimulation>("m_waterSim");
 
+        // A water source needs at least this much water over the ground to hold its level; a cell counts as wet
+        // (in the prefill textures) when its water is deeper than the second value.
+        private const float kMinSourceDepth = 0.5f;
+        private const float kMinWaterDepth = 0.05f;
+
         /// <summary>
         /// Empties the base map's water (it is stored as depth, so its lakes would pour over the new
         /// ground), then sets the sea level, which makes the water system re-evaluate where the sea
@@ -47,7 +52,7 @@ namespace RandomMap.Systems
                 // point is still inside the lake's footprint, where the water must reach the level all the same).
                 LakeSource lake = planned;
                 float ground = SampleHeights(res, lake.m_X, lake.m_Z);
-                if (lake.m_Level - ground < 0.5f)
+                if (lake.m_Level - ground < kMinSourceDepth)
                 {
                     // Too shallow here: the source's water would stand above the lake's level. Rather than dropping
                     // it (a lake whose only source is dropped ends up dry), move it to the deepest spot nearby: the
@@ -125,7 +130,7 @@ namespace RandomMap.Systems
                     }
                 }
             }
-            return bestDepth >= 0.5f;
+            return bestDepth >= kMinSourceDepth;
         }
         /// <summary>
         /// The planned lakes, river and sea as the water simulation stores them, so the map starts full instead of
@@ -162,7 +167,7 @@ namespace RandomMap.Systems
                             continue;
                         }
                         float depth = surface - SampleHeights(res, wx, wz);
-                        if (depth > 0.05f)
+                        if (depth > kMinWaterDepth)
                         {
                             depths[z * w + x] = new float4(depth, 0f, 0f, 0f);
                             wet++;
@@ -186,9 +191,15 @@ namespace RandomMap.Systems
 
         private void ApplyWaterPrefill(Texture2D fill)
         {
+            CopyTo(fill, m_WaterSystem.WaterTexture);
+        }
+
+        /// <summary>Copies a prefill texture into a game texture; does nothing when there is no prefill.</summary>
+        private static void CopyTo(Texture2D fill, Texture target)
+        {
             if (fill != null)
             {
-                Graphics.CopyTexture(fill, m_WaterSystem.WaterTexture);
+                Graphics.CopyTexture(fill, target);
             }
         }
 
@@ -233,12 +244,12 @@ namespace RandomMap.Systems
                         int i = z * n + x;
                         float depth = sea - ground;
                         float surface = res.m_BackdropWater[i];
-                        if (surface > GenResult.Dry && surface - ground > Math.Max(depth, 0.05f))
+                        if (surface > GenResult.Dry && surface - ground > Math.Max(depth, kMinWaterDepth))
                         {
                             depth = surface - ground;
                             river++;
                         }
-                        if (depth > 0.05f)
+                        if (depth > kMinWaterDepth)
                         {
                             depths[i] = new float4(depth, 0f, 0f, 0f);
                         }
@@ -254,14 +265,10 @@ namespace RandomMap.Systems
 
         private void ApplyBackdropPrefill(Texture2D fill)
         {
-            if (fill == null)
-            {
-                return;
-            }
-            Graphics.CopyTexture(fill, m_WaterSystem.WaterBackdropTexture);
+            CopyTo(fill, m_WaterSystem.WaterBackdropTexture);
             if (m_WaterSystem.WaterBackdropRenderTexture != null)
             {
-                Graphics.CopyTexture(fill, m_WaterSystem.WaterBackdropRenderTexture);
+                CopyTo(fill, m_WaterSystem.WaterBackdropRenderTexture);
             }
         }
     }

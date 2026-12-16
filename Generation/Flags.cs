@@ -5,12 +5,8 @@ using System.Linq;
 namespace RandomMap.Generation
 {
     /// <summary>
-    /// Named feature flags: every recent generator change that can be switched for an A/B without editing code.
-    /// A flag is "on" when it is in GenRequest.m_Flags (mix key <c>flag.name=1</c>). A DISABLE flag (name starts with
-    /// "no-") restores the exact earlier behaviour of a change; an ENABLE flag turns on opt-in new behaviour. With no
-    /// flag set the generator is bit-exact with the defaults. Since 2026-12-09 C1b, FA, torrent-head-step and bucket-flood are defaults (no-bluff-fade-long,
-    /// no-bank-cap-line, no-torrent-head-step, no-bucket-flood undo them), and since 2026-12-10 rail-tunnel-cross, pillar-fallback, erosion-smooth, river-edge-bend, dry-below-sea-raise, fertile-fallback,
-    /// creek-sea-avoid and creek-sea-drain, tl-short-rivers, road-tunnel-cross, spring-high-pick and lake-head-fix (their no-* names undo them; no-creek-sea-avoid also disables the drain, no-creek-sea-drain keeps the avoidance only), and since 2026-12-11 retry-restore-all, exit-own-level-narrow and mix-own-streams (their no-* names undo them); their old enable names are legacy no-ops. The mod never sets any.
+    /// Named feature flags for A/B runs: a flag is "on" when it is in GenRequest.m_Flags (mix key <c>flag.name=1</c>). Enable flags turn on opt-in behaviour;
+    /// "no-*" flags switch a default behaviour off again; the old enable names of changes that are now default are accepted but do nothing (<see cref="LegacyNoOp"/>).
     /// </summary>
     public static class Flags
     {
@@ -122,8 +118,6 @@ namespace RandomMap.Generation
             public string Name, Description;
             /// <summary>True: turns ON new behaviour (default off). False: turns OFF a recent change (default on).</summary>
             public bool Enables;
-            /// <summary>Old name of a change that is now the default: accepted, does nothing.</summary>
-            public bool Legacy;
             /// <summary>Not a switch: a numeric mix key listed for completeness (landshape=0..1).</summary>
             public bool Numeric;
         }
@@ -210,15 +204,7 @@ namespace RandomMap.Generation
         public static int IndexOf(string name) => name != null && s_Index.TryGetValue(name, out int i) ? i : -1;
 
         /// <summary>True for an old opt-in name that is accepted but does nothing (the change is the default now).</summary>
-        public static bool LegacyNoOp(string name)
-        {
-            if (name != null && s_LegacyNoOps.Contains(name))
-            {
-                return true;
-            }
-            int i = IndexOf(name);
-            return i >= 0 && Known[i].Legacy;
-        }
+        public static bool LegacyNoOp(string name) => name != null && s_LegacyNoOps.Contains(name);
 
         public static bool IsFlag(string name)
         {
@@ -266,6 +252,6 @@ namespace RandomMap.Generation
         }
 
         public static IEnumerable<string> Lines() =>
-            Known.Select(k => $"{k.Name,-24} {(k.Numeric ? "info   " : k.Legacy ? "legacy " : k.Enables ? "enables" : "disables")}  {k.Description}");
+            Known.Select(k => $"{k.Name,-24} {(k.Numeric ? "info   " : k.Enables ? "enables" : "disables")}  {k.Description}");
     }
 }

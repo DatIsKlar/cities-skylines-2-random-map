@@ -211,18 +211,10 @@ namespace RandomMap.Generation
             int i = Flags.IndexOf(name);
             if (i >= 0)
             {
-                if (i < 64)
-                {
-                    long bit = 1L << i;
-                    if ((System.Threading.Volatile.Read(ref m_FlagsRead0) & bit) != 0) { return; }
-                    lock (m_FlagsLock) { System.Threading.Volatile.Write(ref m_FlagsRead0, m_FlagsRead0 | bit); }
-                }
-                else
-                {
-                    long bit = 1L << (i - 64);
-                    if ((System.Threading.Volatile.Read(ref m_FlagsRead1) & bit) != 0) { return; }
-                    lock (m_FlagsLock) { System.Threading.Volatile.Write(ref m_FlagsRead1, m_FlagsRead1 | bit); }
-                }
+                ref long word = ref (i < 64 ? ref m_FlagsRead0 : ref m_FlagsRead1);
+                long bit = 1L << (i & 63);
+                if ((System.Threading.Volatile.Read(ref word) & bit) != 0) { return; }
+                lock (m_FlagsLock) { System.Threading.Volatile.Write(ref word, word | bit); }
                 return;
             }
             lock (m_FlagsLock) { (m_FlagsReadOther ??= new HashSet<string>()).Add(name); }
@@ -283,14 +275,14 @@ namespace RandomMap.Generation
         public int m_WorldResolution;
         public float[] m_WorldHeights;
 
-        /// <summary>Water surface on the hydrology grid (absolute metres, float.MinValue where dry).</summary>
         public int m_HydroResolution;
+        /// <summary>Water surface on the hydrology grid (absolute metres, float.MinValue where dry).</summary>
         public float[] m_WaterSurface;
 
+        public int m_BackdropWaterResolution;
         /// <summary>
         /// River water outside the playable map (absolute metres, float.MinValue where none), or null.
         /// </summary>
-        public int m_BackdropWaterResolution;
         public float[] m_BackdropWater;
 
         /// <summary>Where the river enters the map or rises (x, z), for the self-test; null without a flowing river.</summary>

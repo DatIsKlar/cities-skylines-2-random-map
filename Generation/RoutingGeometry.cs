@@ -176,7 +176,7 @@ namespace RandomMap.Generation
                 default:
                 {
                     float grade = kind == PlannedKind.Rail ? kRailMaxGrade : kRoadMaxGrade;
-                    float window = kind == PlannedKind.Rail ? 350f : 180f;
+                    float window = kind == PlannedKind.Rail ? kRailWindow : kRoadWindow;
                     if (tunnelStartLen < 0f)
                     {
                         float anchorAlong = -1f;
@@ -342,7 +342,7 @@ namespace RandomMap.Generation
                 float x = xs[seg] + (xs[seg + 1] - xs[seg]) * f, z = zs[seg] + (zs[seg + 1] - zs[seg]) * f;
                 g[j] = PlanGround(x, z);
                 roadAt[j] = float.NaN;
-                if (crossing != null && DistanceTo(crossing, x, z, out float roadY) < 45f)
+                if (crossing != null && DistanceTo(crossing, x, z, out float roadY) < kRoadCrossNear)
                 {
                     roadAt[j] = roadY - m_Req.m_SeaLevel;
                 }
@@ -377,7 +377,7 @@ namespace RandomMap.Generation
 
             float Cost(int j, float y)
             {
-                if (y < minY[j] || y > roadAt[j] - 12f && y < roadAt[j] + 9f)
+                if (y < minY[j] || y > roadAt[j] - kRoadCrossUnder && y < roadAt[j] + kRoadCrossOver)
                 {
                     return float.PositiveInfinity;
                 }
@@ -397,24 +397,18 @@ namespace RandomMap.Generation
                 }
                 if (e >= 0f)
                 {
+                    // Under default rail-bridge-limit, RailBridgeLimitCost supersedes TunnelCrossBridgeCost for rail:
+                    // it already embeds a steeper kRtcFrom quadratic plus an extra penalty above 35 m (E2).
                     if (railProfile && m_FRailBridgeLimit && e > 4f)
                     {
-                        float bc = 5.5f + 0.09f * e + 0.0035f * e * e;
-                        if (e > kRtcFrom) bc += 0.035f * (e - kRtcFrom) * (e - kRtcFrom);
-                        if (e > 35f) bc += 0.06f * (e - 35f) * (e - 35f);
-                        return bc;
+                        return RailBridgeLimitCost(e);
                     }
                     // Viaduct piers grow with height squared; with a gentle cost the profile crossed basins high up
                     // instead of tunnelling lower.
                     if ((railProfile ? m_FRailTunnelCross : m_FRoadTunnelCross) && e > kRtcFrom)
                     {
                         // Extra bridge cost above kRtcFrom m so the crossover with tunnels moves down from ~35 m.
-                        float bc = BridgeCostPerMetre(e) + kRtcK * (e - kRtcFrom) * (e - kRtcFrom);
-                        if (!railProfile && m_FRoadBridgeCost && e > 28f)
-                        {
-                            bc += 0.05f * (e - 28f) * (e - 28f);
-                        }
-                        return bc;
+                        return TunnelCrossBridgeCost(e, railProfile);
                     }
                     return e <= 4f ? 0.1f * e * e : BridgeCostPerMetre(e);
                 }
@@ -810,8 +804,8 @@ namespace RandomMap.Generation
                 y[k] = Math.Max(ground[k], 0f);
             }
             float[] a = along.ToArray();
-            Smooth(y, a, rail ? 350f : 180f);
-            ClampGrade(y, a, rail ? 0.025f : 0.06f);
+            Smooth(y, a, rail ? kRailWindow : kRoadWindow);
+            ClampGrade(y, a, rail ? kRailMaxGrade : kRoadMaxGrade);
             for (int k = 0; k < y.Length; k++)
             {
                 if (land[k])

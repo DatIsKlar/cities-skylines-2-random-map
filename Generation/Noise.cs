@@ -98,9 +98,9 @@ namespace RandomMap.Generation
             return 70f * n;
         }
 
-        /// <summary>Fractal sum, normalised back to about [-1, 1].</summary>
+        /// <summary>Fractal sum, normalised back to about [-1, 1] (0 for no octaves, not 0/0).</summary>
         public float Fbm(float x, float y, int octaves, float lacunarity = 2.03f, float gain = 0.5f) =>
-            FbmSum(x, y, 0, octaves, lacunarity, gain) / FbmNorm(octaves, gain);
+            octaves <= 0 ? 0f : FbmSum(x, y, 0, octaves, lacunarity, gain) / FbmNorm(octaves, gain);
 
         /// <summary>
         /// Octaves o0 .. o1 - 1 of Fbm, summed but not normalised, so coarse octaves can come from the layer cache:
@@ -226,7 +226,10 @@ namespace RandomMap.Generation
         internal static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
-    /// <summary>Small deterministic RNG (xorshift*), so a seed gives the same map on every machine.</summary>
+    /// <summary>
+    /// Small deterministic RNG (xorshift*): a seed gives the same number sequence everywhere. The finished map is only
+    /// promised to repeat within one build (the terrain maths uses floating-point library calls).
+    /// </summary>
     public struct Rng
     {
         private ulong m_State;

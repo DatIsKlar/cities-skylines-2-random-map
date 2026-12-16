@@ -11,6 +11,7 @@ namespace RandomMap.Generation
     public static class PreviewImage
     {
         private static readonly uint[] s_CrcTable = BuildCrcTable();
+        // Filled on first use without a lock: only the UI thread asks for it (a race would at worst render it twice).
         private static string s_CachedThumbnailDataUrl;
 
         /// <summary>
@@ -121,6 +122,8 @@ namespace RandomMap.Generation
             float cell = 2f * GenRequest.kPlayableHalf / size;
             var elev = new float[size * size];
             var wetDepth = new float[size * size];
+            // Water surface under each pixel (only with a water layer), kept so the colour pass need not look it up again.
+            var waterAt = water != null ? new float[size * size] : null;
             float maxLand = 80f;
 
             for (int py = 0; py < size; py++)
@@ -137,6 +140,7 @@ namespace RandomMap.Generation
                     elev[py * size + px] = a;
                     if (a > maxLand) maxLand = a;
                     float ws = water != null ? water[wz * hn + wx] : GenResult.Dry;
+                    if (waterAt != null) waterAt[py * size + px] = ws;
                     float depth = ws > GenResult.Dry ? ws - y : (a < 0f ? -a : 0f);
                     wetDepth[py * size + px] = depth > 0.08f ? depth : 0f;
                 }
@@ -162,7 +166,7 @@ namespace RandomMap.Generation
                     if (wd > 0f)
                     {
                         float d = Math.Min(1f, wd / 28f);
-                        bool isSea = elev[idx] < 0.25f && (water == null || (water[ClampInt((int)((1f - (py + 0.5f) / size) * hn), 0, hn - 1) * hn + ClampInt((int)(((px + 0.5f) / size) * hn), 0, hn - 1)] - seaLevel) < 0.4f);
+                        bool isSea = elev[idx] < 0.25f && (waterAt == null || (waterAt[idx] - seaLevel) < 0.4f);
                         if (isSea)
                         {
                             rgb[o] = (byte)(36 - 19 * d);

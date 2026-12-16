@@ -9,6 +9,66 @@ namespace RandomMap.Generation
         /// notch.</summary>
         private readonly int[] m_SpringWhy = new int[5];
 
+        /// <summary>Length (m) of one step between two neighbouring trace cells: kDiag3 cells on a diagonal, else 1.</summary>
+        private static float PathStep(int a, int b)
+        {
+            int n = kTraceRes;
+            return (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
+        }
+
+        /// <summary>Distance (m) along the traced path to each of its cells, 0 at index `from` (and before it); `count` entries.</summary>
+        private static float[] PathAlong(List<int> path, int count, int from = 0)
+        {
+            var along = new float[count];
+            for (int i = from + 1; i < count; i++)
+            {
+                along[i] = along[i - 1] + PathStep(path[i - 1], path[i]);
+            }
+            return along;
+        }
+
+        private enum SpringSite { Ok, Outside, Climbs, TooSteep }
+
+        /// <summary>
+        /// The basic rules both spring choices share for path cell i: 1 km inside the map, not in a hollow (the ground
+        /// within 400 m below may not rise over it), and a mountain stream may fall up to 9 % over its first 400 m (at 2 %
+        /// springs ended up far out in the meadow). The kSpringRise test and the m_SpringWhy tally stay in ChooseSpring.
+        /// </summary>
+        private SpringSite CheckSpringSite(List<int> path, float[] h, float[] along, int i, out int c, out int cx, out int cz)
+        {
+            int n = kTraceRes;
+            float half = GenRequest.kWorldHalf;
+            int m = path.Count;
+            c = path[i];
+            cx = c % n;
+            cz = c / n;
+            if (!InMap(-half + (cx + 0.5f) * kTraceCell, -half + (cz + 0.5f) * kTraceCell, 1000f))
+            {
+                return SpringSite.Outside;
+            }
+            int j = i;
+            bool climbs = false;
+            while (j < m - 1 && along[j] - along[i] < 400f)
+            {
+                j++;
+                climbs |= h[path[j]] > h[c] + 2f;
+            }
+            if (climbs)
+            {
+                return SpringSite.Climbs;
+            }
+            return (h[c] - h[path[j]]) / Math.Max(1f, along[j] - along[i]) > 0.9f * kRiverMaxGradeHead ? SpringSite.TooSteep : SpringSite.Ok;
+        }
+
+        /// <summary>Fills high[c] (the highest land within 1.5 km, NaN: unknown) on first use.</summary>
+        private static void CacheHighGround(float[] high, float[] h, int c, int cx, int cz)
+        {
+            if (float.IsNaN(high[c]))
+            {
+                high[c] = LocalMaxHeight(h, kTraceRes, cx, cz, (int)(1500f / kTraceCell));
+            }
+        }
+
         /// <summary>
         /// Where a river rising on the map starts. Walking down its valley from the top of the traced stream: the first
         /// point 1 km inside the map, not in a hollow or notch (land over the next 400 m no higher, over 1.5 km at most
@@ -19,45 +79,27 @@ namespace RandomMap.Generation
         /// </summary>
         private int ChooseSpring(List<int> path, float[] h, int exitAt, float[] high, bool[] isSea)
         {
-            int n = kTraceRes;
             float half = GenRequest.kWorldHalf;
             int m = path.Count;
             if (exitAt < 0)
             {
                 exitAt = m - 1;
             }
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                int a = path[i - 1], b = path[i];
-                along[i] = along[i - 1] + (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
-            }
-            int r = (int)(1500f / kTraceCell);
+            float[] along = PathAlong(path, m);
             for (int i = 0; i < exitAt; i++)
             {
                 if (along[exitAt] - along[i] < 4000f)
                 {
                     break;
                 }
-                int c = path[i];
-                int cx = c % n, cz = c / n;
-                if (!InMap(-half + (cx + 0.5f) * kTraceCell, -half + (cz + 0.5f) * kTraceCell, 1000f))
+                SpringSite site = CheckSpringSite(path, h, along, i, out int c, out int cx, out int cz);
+                if (site == SpringSite.Outside)
                 {
                     continue;
                 }
-                int j = i;
-                bool climbs = false;
-                while (j < m - 1 && along[j] - along[i] < 400f)
+                if (site != SpringSite.Ok)
                 {
-                    j++;
-                    // Not in a hollow: the ground below the spring may not rise over it.
-                    climbs |= h[path[j]] > h[c] + 2f;
-                }
-                // A mountain stream may fall up to 9 % over its first 400 m. At 2 % springs ended up far out in the
-                // meadow.
-                if (climbs || (h[c] - h[path[j]]) / Math.Max(1f, along[j] - along[i]) > 0.9f * kRiverMaxGradeHead)
-                {
-                    m_SpringWhy[climbs ? 0 : 1]++;
+                    m_SpringWhy[site == SpringSite.Climbs ? 0 : 1]++;
                     continue;
                 }
                 // Under the slope the stream comes down: its own course rises kSpringRise within 1 km above.
@@ -72,10 +114,7 @@ namespace RandomMap.Generation
                     m_SpringWhy[2]++;
                     continue;
                 }
-                if (float.IsNaN(high[c]))
-                {
-                    high[c] = LocalMaxHeight(h, n, cx, cz, r);
-                }
+                CacheHighGround(high, h, c, cx, cz);
                 // ...and the stream comes from that high ground: within 2.5 km its course climbs a third of the way up,
                 // or 100 m.
                 float relief = high[c] - h[c], climb = 0f;
@@ -116,20 +155,12 @@ namespace RandomMap.Generation
         /// </summary>
         private int ChooseSpringHigh(List<int> path, float[] h, int exitAt, float[] high, bool[] isSea)
         {
-            int n = kTraceRes;
-            float half = GenRequest.kWorldHalf;
             int m = path.Count;
             if (exitAt < 0)
             {
                 exitAt = m - 1;
             }
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                int a = path[i - 1], b = path[i];
-                along[i] = along[i - 1] + (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
-            }
-            int r = (int)(1500f / kTraceCell);
+            float[] along = PathAlong(path, m);
             int best = -1;
             float bestRelief = kSpringPickRelief;
             for (int i = 0; i < exitAt; i++)
@@ -138,27 +169,11 @@ namespace RandomMap.Generation
                 {
                     break;
                 }
-                int c = path[i];
-                int cx = c % n, cz = c / n;
-                if (!InMap(-half + (cx + 0.5f) * kTraceCell, -half + (cz + 0.5f) * kTraceCell, 1000f))
+                if (CheckSpringSite(path, h, along, i, out int c, out int cx, out int cz) != SpringSite.Ok)
                 {
                     continue;
                 }
-                int j = i;
-                bool climbs = false;
-                while (j < m - 1 && along[j] - along[i] < 400f)
-                {
-                    j++;
-                    climbs |= h[path[j]] > h[c] + 2f;
-                }
-                if (climbs || (h[c] - h[path[j]]) / Math.Max(1f, along[j] - along[i]) > 0.9f * kRiverMaxGradeHead)
-                {
-                    continue;
-                }
-                if (float.IsNaN(high[c]))
-                {
-                    high[c] = LocalMaxHeight(h, n, cx, cz, r);
-                }
+                CacheHighGround(high, h, c, cx, cz);
                 float relief = high[c] - h[c];
                 if (relief > bestRelief && Entrenchment(path, i, h, isSea, 1500f) <= 12f)
                 {
@@ -403,12 +418,7 @@ namespace RandomMap.Generation
             var water = new float[end + 1];
             FillLimitedSurface(target, start, end, water);
             float outletLevel = isSea[path[end]] || h[path[end]] <= kHighExit ? 0f : water[end];
-            var along = new float[end + 1];
-            for (int k = start + 1; k <= end; k++)
-            {
-                int a = path[k - 1], b = path[k];
-                along[k] = along[k - 1] + (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
-            }
+            float[] along = PathAlong(path, end + 1, start);
             float limit = outletLevel;
             float worst = 0f;
             for (int k = end; k >= start; k--)

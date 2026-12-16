@@ -139,6 +139,11 @@ namespace RandomMap.Systems
             }
         }
 
+        // Mixed into the tree and rock counts to seed the planting random generators (a fixed number, so the same map
+        // always gets the same trees; the tree and rock streams differ).
+        private const int kForestSalt = 0x11E5;
+        private const int kRockSalt = 0x520C1;
+
         /// <summary>
         /// Removes the base map's trees and plants the generator's forest points. Species come from the base
         /// map's own mix (so they suit its climate), laid out along the generator's clustered species value so a wood is
@@ -205,11 +210,8 @@ namespace RandomMap.Systems
             }
             var weights = new float[species.Count];
 
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            int removed;
-            try
+            int removed = PlantAndReplaceTrees(res.m_TreeX.Count ^ kForestSalt, (EntityCommandBuffer ecb, ref Rng rng) =>
             {
-                var rng = new Rng(res.m_TreeX.Count ^ 0x11E5);
                 for (int i = 0; i < count; i++)
                 {
                     float pick = rng.NextFloat() < 0.2f ? rng.NextFloat() : res.m_TreeSpecies[i];
@@ -239,12 +241,7 @@ namespace RandomMap.Systems
                     float x = res.m_TreeX[i], z = res.m_TreeZ[i];
                     CreateTree(ecb, species[k], new float3(x, heights[i], z), res.m_TreeRotation[i], res.m_TreeAge[i], ref rng);
                 }
-                removed = ReplaceTrees(ecb);
-            }
-            finally
-            {
-                ecb.Dispose();
-            }
+            });
             var names = new List<string>();
             for (int i = 0; i < species.Count && i < 6; i++)
             {
@@ -253,6 +250,28 @@ namespace RandomMap.Systems
             }
             Mod.Log.Info($"  forests: removed {removed} base-map trees, planting {res.m_TreeX.Count} ({species.Count} species: {string.Join(", ", names)}{(species.Count > 6 ? ", ..." : "")})");
             return true;
+        }
+
+        private delegate void TreeOrders(EntityCommandBuffer ecb, ref Rng rng);
+
+        /// <summary>
+        /// Orders the new trees through <paramref name="order"/> (given a fresh generator seeded with
+        /// <paramref name="seed"/>), then swaps them in for the base map's with <see cref="ReplaceTrees"/>; returns
+        /// how many base trees went.
+        /// </summary>
+        private int PlantAndReplaceTrees(int seed, TreeOrders order)
+        {
+            var ecb = new EntityCommandBuffer(Allocator.Temp);
+            try
+            {
+                var rng = new Rng(seed);
+                order(ecb, ref rng);
+                return ReplaceTrees(ecb);
+            }
+            finally
+            {
+                ecb.Dispose();
+            }
         }
 
         /// <summary>
@@ -323,22 +342,14 @@ namespace RandomMap.Systems
                 if (prefabs[j] == Entity.Null) prefabs[j] = fallback;
             }
 
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            int removed;
-            try
+            int removed = PlantAndReplaceTrees(res.m_TreeX.Count ^ kForestSalt, (EntityCommandBuffer ecb, ref Rng rng) =>
             {
-                var rng = new Rng(res.m_TreeX.Count ^ 0x11E5);
                 for (int i = 0; i < res.m_TreeX.Count; i++)
                 {
                     float x = res.m_TreeX[i], z = res.m_TreeZ[i];
                     CreateTree(ecb, prefabs[res.m_TreeKind[i]], new float3(x, SampleHeights(res, x, z), z), res.m_TreeRotation[i], res.m_TreeAge[i], ref rng);
                 }
-                removed = ReplaceTrees(ecb);
-            }
-            finally
-            {
-                ecb.Dispose();
-            }
+            });
             Mod.Log.Info($"  forests ({res.m_Biome.m_Name}): removed {removed} base-map trees, planting {res.m_TreeX.Count} of {pal.Length} species" +
                          (missing.Count > 0 ? $"; missing in this game, replaced: {string.Join(", ", missing)}" : ""));
             return true;
@@ -366,6 +377,14 @@ namespace RandomMap.Systems
             });
             ecb.AddComponent(e, default(Updated));
         }
+
+        // Base rock prefabs are sorted into the generator's three size tiers by their footprint (metres): below the
+        // first bound small, below the second medium, else large; footprints outside the min/max are ignored.
+        private const float kRockSmallBelow = 4.5f;
+        private const float kRockMediumBelow = 10.5f;
+        private const float kRockMinFootprint = 0.2f;
+        private const float kRockMaxFootprint = 35f;
+
         /// <summary>
         /// Replaces the base map's loose brushable rocks/decals with geology-driven boulders and outcrops placed by
         /// Track 3a (<see cref="Flags.ProceduralRocks"/>). Orders all new rocks before deleting the old ones so an
@@ -402,12 +421,12 @@ namespace RandomMap.Systems
                         continue;
                     }
                     float footprint = Math.Max(geom.m_Size.x, geom.m_Size.z);
-                    if (footprint <= 0.2f || footprint > 35f)
+                    if (footprint <= kRockMinFootprint || footprint > kRockMaxFootprint)
                     {
                         continue;
                     }
-                    if (footprint < 4.5f) small.Add(e);
-                    else if (footprint < 10.5f) medium.Add(e);
+                    if (footprint < kRockSmallBelow) small.Add(e);
+                    else if (footprint < kRockMediumBelow) medium.Add(e);
                     else large.Add(e);
                 }
             }
@@ -426,7 +445,7 @@ namespace RandomMap.Systems
             int removed;
             try
             {
-                var rng = new Rng(count ^ 0x520C1);
+                var rng = new Rng(count ^ kRockSalt);
                 for (int i = 0; i < count; i++)
                 {
                     byte tier = res.m_RockTier[i];

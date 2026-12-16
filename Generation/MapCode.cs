@@ -141,7 +141,8 @@ namespace RandomMap.Generation
                 case MapStyle.RiverValley: return "RV";
                 case MapStyle.Mountains: return "MO";
                 case MapStyle.Lakes: return "LA";
-                default: return "CU";
+                case MapStyle.Custom: return "CU";
+                default: throw new ArgumentOutOfRangeException(nameof(p), p, "no map-code letters for this style");
             }
         }
 

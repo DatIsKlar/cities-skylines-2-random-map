@@ -71,6 +71,11 @@ namespace RandomMap.Generation
             }
         }
 
+        /// <summary>True when any of the slope / sediment passes (diffusion, fans, scree, desert, glacial) is on.</summary>
+        private bool SedimentWorkWanted =>
+            !m_Req.Flag(Flags.NoSlopeDiffusion) || !m_Req.Flag(Flags.NoAlluvialFans) || !m_Req.Flag(Flags.NoTalusScree)
+            || !m_Req.Flag(Flags.NoClimateDesert) || !m_Req.Flag(Flags.NoClimateGlacial);
+
         /// <summary>
         /// Gullies on the hill and mountain sides: the finished ground (roads, river and valleys included) is drained on
         /// the control grid, and each cell is cut by stream power, k * sqrt(catchment) * slope, so water gathering on
@@ -90,8 +95,7 @@ namespace RandomMap.Generation
                 return;
             }
             bool hardEro = !m_Req.Flag(Flags.NoHardnessErosion);
-            bool needSedWork = !m_Req.Flag(Flags.NoSlopeDiffusion) || !m_Req.Flag(Flags.NoAlluvialFans) || !m_Req.Flag(Flags.NoTalusScree)
-                || !m_Req.Flag(Flags.NoClimateDesert) || !m_Req.Flag(Flags.NoClimateGlacial);
+            bool needSedWork = SedimentWorkWanted;
             int n = kCtrlRes;
             bool protectLakeRims = hardEro || needSedWork || m_Req.Flag(Flags.ErosionLakeKeep);
             BuildErosionBaseGrids(n, protectLakeRims, out float[] g, out float[] keep);
@@ -135,7 +139,7 @@ namespace RandomMap.Generation
                 {
                     breach[i] = Math.Max(0f, g[i] - targetH[i]);
                 }
-                FlareChamferVNotch(breach, n, 0.34f);
+                FlareVNotch(breach, n, 0.34f, null);
                 for (int i = 0; i < breach.Length; i++)
                 {
                     breach[i] = g[i] > 0.4f ? Math.Min(breach[i] * keep[i], g[i] - 0.4f) : 0f;
@@ -196,6 +200,7 @@ namespace RandomMap.Generation
                         cut[i] = Math.Min(cut[i] + e[i], 30f * strength);
                     }
                 }
+                // Legacy no-hardness-erosion path protects bowls only for downstream sediment work (default hardEro protects before gullies; E4).
                 if (needSedWork)
                 {
                     ApplyBowlProtection(keep, n);
@@ -274,61 +279,26 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Flare narrow 1-cell thalweg breach cuts sideways into V-notches (zero flat bottom) via two-pass chamfer.
+        /// Flare narrow thalweg cuts sideways into V-notches (zero flat bottom) via a two-pass chamfer. Without hardGrid
+        /// the wall slope is the fixed sideSlope (the 1-cell breach cuts); with it the slope follows rock hardness: hard
+        /// rock holds steeper canyon walls (~25 deg), soft rock flares wider (~10 deg) into broader branching valleys.
         /// </summary>
-        private static void FlareChamferVNotch(float[] breach, int n, float sideSlope)
+        private static void FlareVNotch(float[] e, int n, float sideSlope, float[] hardGrid)
         {
-            float sCard = sideSlope * kCtrlCell, sDiag = sideSlope * kCtrlCell * kDiag;
+            float fixedCard = sideSlope * kCtrlCell, fixedDiag = fixedCard * kDiag;
             for (int z = 0; z < n; z++)
             {
                 int row = z * n;
                 for (int x = 0; x < n; x++)
                 {
                     int i = row + x;
-                    float v = breach[i];
-                    if (x > 0) v = Math.Max(v, breach[i - 1] - sCard);
-                    if (z > 0)
+                    float sCard = fixedCard, sDiag = fixedDiag;
+                    if (hardGrid != null)
                     {
-                        v = Math.Max(v, breach[i - n] - sCard);
-                        if (x > 0) v = Math.Max(v, breach[i - n - 1] - sDiag);
-                        if (x + 1 < n) v = Math.Max(v, breach[i - n + 1] - sDiag);
+                        float slope = 0.18f + 0.28f * hardGrid[i];
+                        sCard = slope * kCtrlCell;
+                        sDiag = sCard * kDiag;
                     }
-                    breach[i] = v;
-                }
-            }
-            for (int z = n - 1; z >= 0; z--)
-            {
-                int row = z * n;
-                for (int x = n - 1; x >= 0; x--)
-                {
-                    int i = row + x;
-                    float v = breach[i];
-                    if (x + 1 < n) v = Math.Max(v, breach[i + 1] - sCard);
-                    if (z + 1 < n)
-                    {
-                        v = Math.Max(v, breach[i + n] - sCard);
-                        if (x + 1 < n) v = Math.Max(v, breach[i + n + 1] - sDiag);
-                        if (x > 0) v = Math.Max(v, breach[i + n - 1] - sDiag);
-                    }
-                    breach[i] = v;
-                }
-            }
-        }
-
-        /// <summary>
-        /// Flare narrow thalweg gully cuts sideways into rock-controlled V-valleys: hard rock holds steeper canyon
-        /// walls (~25 deg), soft rock flares wider (~10 deg) into broader branching valleys.
-        /// </summary>
-        private static void FlareHardnessVNotch(float[] e, float[] hardGrid, int n)
-        {
-            for (int z = 0; z < n; z++)
-            {
-                int row = z * n;
-                for (int x = 0; x < n; x++)
-                {
-                    int i = row + x;
-                    float slope = 0.18f + 0.28f * hardGrid[i];
-                    float sCard = slope * kCtrlCell, sDiag = sCard * kDiag;
                     float v = e[i];
                     if (x > 0) v = Math.Max(v, e[i - 1] - sCard);
                     if (z > 0)
@@ -346,8 +316,13 @@ namespace RandomMap.Generation
                 for (int x = n - 1; x >= 0; x--)
                 {
                     int i = row + x;
-                    float slope = 0.18f + 0.28f * hardGrid[i];
-                    float sCard = slope * kCtrlCell, sDiag = sCard * kDiag;
+                    float sCard = fixedCard, sDiag = fixedDiag;
+                    if (hardGrid != null)
+                    {
+                        float slope = 0.18f + 0.28f * hardGrid[i];
+                        sCard = slope * kCtrlCell;
+                        sDiag = sCard * kDiag;
+                    }
                     float v = e[i];
                     if (x + 1 < n) v = Math.Max(v, e[i + 1] - sCard);
                     if (z + 1 < n)
@@ -393,7 +368,7 @@ namespace RandomMap.Generation
                     e[i] = Math.Min(18f + 26f * soft, 6.8f * strength * erod * a * sPow) * keep[i];
                 }
             });
-            FlareHardnessVNotch(e, hardGrid, n);
+            FlareVNotch(e, n, 0f, hardGrid);
             for (int i = 0; i < e.Length; i++)
             {
                 e[i] = h[i] > 0.4f ? Math.Min(e[i] * keep[i], h[i] - 0.4f) : 0f;

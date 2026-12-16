@@ -72,9 +72,9 @@ namespace RandomMap.Systems
                     {
                         m_Prefab = prefab,
                         m_Curve = EntityManager.GetComponentData<Curve>(e).m_Bezier,
-                        m_StartElevation = Elevation2(edge.m_Start),
-                        m_EndElevation = Elevation2(edge.m_End),
-                        m_Elevation = Elevation2(e),
+                        m_StartElevation = ElevationPair(edge.m_Start),
+                        m_EndElevation = ElevationPair(edge.m_End),
+                        m_Elevation = ElevationPair(e),
                         m_Kind = kind,
                     });
                     edgesToDelete.Add(e);
@@ -211,7 +211,7 @@ namespace RandomMap.Systems
             Mod.Log.Info(removal.m_Report);
         }
 
-        private float2 Elevation2(Entity e)
+        private float2 ElevationPair(Entity e)
         {
             return EntityManager.HasComponent<Game.Net.Elevation>(e)
                 ? EntityManager.GetComponentData<Game.Net.Elevation>(e).m_Elevation
@@ -255,8 +255,9 @@ namespace RandomMap.Systems
         /// Replaces the base map's connections with the planned ones. Each polyline becomes a chain of net pieces
         /// (Catmull-Rom tangents, so it is smooth); a point's elevation is its height above the final ground, which
         /// makes the game pick bridge, ground or tunnel pieces. At-grade points take the final ground height exactly.
+        /// Returns true when nothing could be built and the base map's connections were kept.
         /// </summary>
-        private void BuildPlannedConnections(GenResult res)
+        private bool BuildPlannedConnections(GenResult res)
         {
             BaseRemoval removal = FindBaseConnections();
             var ecb = new EntityCommandBuffer(Allocator.Temp);
@@ -327,13 +328,15 @@ namespace RandomMap.Systems
                     }
                     built.Add($"{net.m_Kind} {m_PrefabSystem.GetPrefabName(prefab)}: {count - 1} pieces, {bridges} bridge / {tunnels} tunnel points");
                 }
-                if (res.m_Planned.Count > 0 && built.Count == 0)
+                // An empty plan counts too: deleting every base connection and building none leaves a map with no way in.
+                if (built.Count == 0)
                 {
                     Mod.Log.Error("  no planned connections could be built; keeping the base map's connections");
-                    return;
+                    return true;
                 }
                 ReplaceBaseConnections(ecb, removal);
-                Mod.Log.Info("  own connections ordered: " + (built.Count == 0 ? "(none)" : string.Join("; ", built)));
+                Mod.Log.Info("  own connections ordered: " + string.Join("; ", built));
+                return false;
             }
             finally
             {

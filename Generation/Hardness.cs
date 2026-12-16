@@ -12,8 +12,9 @@ namespace RandomMap.Generation
         private const float kHardBiasScale = 0.25f, kHardBiasApply = 0.35f;
 
         private Noise m_NHardWarp, m_NHardBand, m_NHardBlock;
-        private float m_StrikeCos = 1f, m_StrikeSin;
-        private float m_InvBeltKm = 1f / 4.2f, m_BandWeight = 0.55f, m_HardBias;
+        // All five are always set by InitHardness (called from the constructor), so they need no defaults.
+        private float m_StrikeCos, m_StrikeSin;
+        private float m_InvBeltKm, m_BandWeight, m_HardBias;
 
         /// <summary>
         /// Structural rock hardness parameters from an isolated seed stream so initialization never perturbs default

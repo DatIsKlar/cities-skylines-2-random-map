@@ -14,6 +14,15 @@ internal static class RealismMetrics
     public const int kGrid = 512;
     public const float kHalf = GenRequest.kPlayableHalf;
     public const float kCell = 2f * kHalf / kGrid;
+    // Slope cutoffs (rise/run) of rm_flat2 / rm_steep15. tools/realism_eval.py repeats both and the 28 m cell (= kCell): change them together.
+    private const float kFlatSlope = 0.02f;
+    private const float kSteepSlope = 0.15f;
+    // rm_spec_beta (radial power-spectrum slope): needs a power-of-two FFT window of at least kSpecMinWindow cells, fits wave numbers
+    // kSpecMinKr..kSpecMaxKr (cycles per window) and wants at least kSpecMinBins usable bins.
+    private const int kSpecMinWindow = 128;
+    private const int kSpecMinKr = 4;
+    private const int kSpecMaxKr = 96;
+    private const int kSpecMinBins = 20;
 
     public static readonly string[] Columns =
     {
@@ -23,6 +32,55 @@ internal static class RealismMetrics
 
     private static readonly int[] kDx = { -1, 1, 0, 0, -1, 1, -1, 1 };
     private static readonly int[] kDz = { 0, 0, -1, 1, -1, -1, 1, 1 };
+
+    /// <summary>
+    /// 8-neighbour Priority-Flood from the sea and the grid edge: the level each cell fills to before it can drain. Neighbours are
+    /// visited in the order of (<paramref name="nbDx"/>, <paramref name="nbDz"/>), which fixes the heap push order (both callers'
+    /// metrics depend on it staying as it was).
+    /// </summary>
+    internal static float[] PriorityFlood(float[] h, bool[] isSea, float seaLevel, int g, int[] nbDx, int[] nbDz)
+    {
+        int cells = g * g;
+        var filled = new float[cells];
+        var done = new bool[cells];
+        var heap = new MinHeap(cells);
+        for (int z = 0; z < g; z++)
+        {
+            for (int x = 0; x < g; x++)
+            {
+                int i = z * g + x;
+                if (x == 0 || z == 0 || x == g - 1 || z == g - 1 || isSea[i])
+                {
+                    done[i] = true;
+                    filled[i] = isSea[i] ? seaLevel : h[i];
+                    heap.Push(filled[i], i);
+                }
+            }
+        }
+        while (heap.Count > 0)
+        {
+            heap.Pop(out float lvl, out int u);
+            int ux = u % g, uz = u / g;
+            for (int k = 0; k < 8; k++)
+            {
+                int vx = ux + nbDx[k], vz = uz + nbDz[k];
+                if ((uint)vx >= (uint)g || (uint)vz >= (uint)g)
+                {
+                    continue;
+                }
+                int v = vz * g + vx;
+                if (done[v])
+                {
+                    continue;
+                }
+                done[v] = true;
+                float fv = Math.Max(lvl, h[v]);
+                filled[v] = fv;
+                heap.Push(fv, v);
+            }
+        }
+        return filled;
+    }
 
     public static void Add(GenRequest req, GenResult res, Dictionary<string, double> metrics)
     {
@@ -94,7 +152,7 @@ internal static class RealismMetrics
                                 }
                             }
                         }
-                        if (wMax > ground)
+                        if (wMax > ground) // wMax is still float.MinValue unless a water cell above ground + 0.3 m was seen
                         {
                             surf30[idx] = wMax;
                         }
@@ -215,8 +273,8 @@ internal static class RealismMetrics
                 float gz = (surf30[i + g] - surf30[i - g]) * inv2Cell;
                 float s = MathF.Sqrt(gx * gx + gz * gz);
                 slopes.Add(s);
-                if (s < 0.02f) flat2++;
-                if (s > 0.15f) steep15++;
+                if (s < kFlatSlope) flat2++;
+                if (s > kSteepSlope) steep15++;
             }
         }
         if (slopes.Count > 0)
@@ -228,44 +286,7 @@ internal static class RealismMetrics
         }
 
         // 4. Closed hollows (> 0.5 m deep) via 8-neighbor Priority-Flood on h30.
-        var filled = new float[cells];
-        var doneFill = new bool[cells];
-        var fillHeap = new MinHeap(cells);
-        for (int z = 0; z < g; z++)
-        {
-            for (int x = 0; x < g; x++)
-            {
-                int i = z * g + x;
-                if (x == 0 || z == 0 || x == g - 1 || z == g - 1 || isSea[i])
-                {
-                    doneFill[i] = true;
-                    filled[i] = isSea[i] ? seaLevel : h30[i];
-                    fillHeap.Push(filled[i], i);
-                }
-            }
-        }
-        while (fillHeap.Count > 0)
-        {
-            fillHeap.Pop(out float lvl, out int u);
-            int ux = u % g, uz = u / g;
-            for (int k = 0; k < 8; k++)
-            {
-                int vx = ux + kDx[k], vz = uz + kDz[k];
-                if ((uint)vx >= (uint)g || (uint)vz >= (uint)g)
-                {
-                    continue;
-                }
-                int v = vz * g + vx;
-                if (doneFill[v])
-                {
-                    continue;
-                }
-                doneFill[v] = true;
-                float fv = Math.Max(lvl, h30[v]);
-                filled[v] = fv;
-                fillHeap.Push(fv, v);
-            }
-        }
+        float[] filled = PriorityFlood(h30, isSea, seaLevel, g, kDx, kDz);
         int hollows = 0;
         for (int i = 0; i < cells; i++)
         {
@@ -442,7 +463,7 @@ internal static class RealismMetrics
         {
             m *= 2;
         }
-        if (m >= 128)
+        if (m >= kSpecMinWindow)
         {
             int off = (g - m) / 2;
             var hann = new double[m];
@@ -464,9 +485,8 @@ internal static class RealismMetrics
                 }
             }
             Fft2D(re, im, m, inverse: false);
-            const int kMaxKr = 96;
-            var binSum = new double[kMaxKr + 1];
-            var binCnt = new int[kMaxKr + 1];
+            var binSum = new double[kSpecMaxKr + 1];
+            var binCnt = new int[kSpecMaxKr + 1];
             int halfM = m / 2;
             for (int v = 0; v < m; v++)
             {
@@ -476,7 +496,7 @@ internal static class RealismMetrics
                 {
                     int fx = u <= halfM ? u : u - m;
                     int kr = (int)Math.Round(Math.Sqrt(fx * fx + fz * fz));
-                    if (kr >= 4 && kr <= kMaxKr)
+                    if (kr >= kSpecMinKr && kr <= kSpecMaxKr)
                     {
                         int idx = row + u;
                         binSum[kr] += re[idx] * re[idx] + im[idx] * im[idx];
@@ -486,7 +506,7 @@ internal static class RealismMetrics
             }
             var xs = new List<double>();
             var ys = new List<double>();
-            for (int kr = 4; kr <= kMaxKr; kr++)
+            for (int kr = kSpecMinKr; kr <= kSpecMaxKr; kr++)
             {
                 if (binCnt[kr] > 0 && binSum[kr] > 1e-9)
                 {
@@ -494,7 +514,7 @@ internal static class RealismMetrics
                     ys.Add(Math.Log(binSum[kr] / binCnt[kr]));
                 }
             }
-            if (xs.Count >= 20)
+            if (xs.Count >= kSpecMinBins)
             {
                 double mx = 0.0, my = 0.0;
                 for (int i = 0; i < xs.Count; i++) { mx += xs[i]; my += ys[i]; }

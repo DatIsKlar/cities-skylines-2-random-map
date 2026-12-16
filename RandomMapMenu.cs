@@ -89,6 +89,9 @@ namespace RandomMap
             }
         }
 
+        private const int kMinFiltersForTabs = 1;
+        private const int kNonDefaultMapFilter = 1;
+
         /// <summary>Postfix of MenuUISystem.UpdateMaps(): append the random entries to the default tab.</summary>
         public static void AppendEntries(MenuUISystem menu)
         {
@@ -99,7 +102,9 @@ namespace RandomMap
             }
             HashSet<int> filters = s_AvailableFilters(menu)?.value;
             int selected = s_SelectedFilter(menu)?.value ?? 0;
-            if (filters != null && filters.Count > 1 && selected == 1)
+            // The vanilla map list has filter tabs when more than one is available; filter 1 is not the default tab
+            // (the one the entries belong on), so nothing is added while it is selected.
+            if (filters != null && filters.Count > kMinFiltersForTabs && selected == kNonDefaultMapFilter)
             {
                 return;
             }

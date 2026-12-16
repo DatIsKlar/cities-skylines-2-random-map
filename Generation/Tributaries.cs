@@ -126,6 +126,44 @@ namespace RandomMap.Generation
             m_HeadStepKept = 0;
             int rejected = 0;
 
+            // Gates per pass (cells of the 56 m trace grid; "many" = density >= 1.5). mouthAcc: catchment a mouth cell needs to be a
+            // candidate; minAcc: catchment the creek is followed upstream down to; apart / minLen: metres between mouths / least length.
+            //   1 tributary   mouthAcc 60 (many 28)                 minAcc 9   apart 1800 (many 700)  minLen 1000 (many 900)  at most `want`
+            //   1 torrent     mouthAcc 16 (12 if no tributary fit)  minAcc 6 (4 if none)  apart 900  minLen 600 (450 if none)  at most 2 (many 4)
+            //   2 head stream mouthAcc 8, within 1200 m of the spring minAcc 5   apart 250   minLen 350   headWant 0-3 by density
+            //   3 side stream mouthAcc 20 (many 14)                 minAcc 12 (PlaceCreeks default)  apart 500  minLen 600  0-2 per tributary (long ones only)
+            // Caps on the tributary count (`want`): baseCap 10 / 5 / 2 for streams >= 1.5 / >= 1 / less, then scaled by climate.
+            int mains = PlaceTributaries(want, density, river, up, used, creeks, half, ref rejected, out int fromMouths, out int torrents);
+            int heads = PlaceHeadStreams(density, ref rng, river, up, used, creeks, half, ref rejected, out int headCand);
+            int sides = PlaceSideStreams(mains, density, ref rng, river, up, used, creeks, half, ref rejected);
+
+            if (creeks.Count == 0)
+            {
+                m_Creeks = null;
+                m_CkGrid = null;
+                Log($"tributaries: none fit ({fromMouths} side streams reach the river; {rejected} rejected: {m_CkWhy[kWhyShort]} short, " +
+                    $"{m_CkWhy[kWhyBlocked]} blocked by roads/edge/start, {m_CkWhy[kWhyFarFromLine]} far from the line, {m_CkWhy[kWhyBackwater]} backwater, {m_CkWhy[kWhyLittleFall]} too little fall, {m_CkWhy[kWhyTooDeep]} too deep a cut, {m_CkWhy[kWhyPerched]} perched on a hillside or too steep)");
+                return;
+            }
+            Log($"streams: {mains} tributaries{(torrents > 0 ? " (short torrents)" : "")} (wanted {want} for {onMap / 1000f:F1} km of river), {heads} head streams{(headCand >= 0 ? $" (of {headCand} candidates)" : "")}, {sides} side streams " +
+                $"(density {density:F1}; {rejected} candidates rejected)");
+            if (m_HeadStepMoved + m_HeadStepKept > 0)
+            {
+                Log($"creek head step: {m_HeadStepMoved} springs moved below a step, {m_HeadStepKept} kept (too short to move)");
+            }
+            if (m_CkSeaCut + m_CkSeaRefused + m_CkSeaDrained > 0)
+            {
+                Log($"creek sea avoidance: {m_CkSeaCut} creeks cut above the sea, {m_CkSeaRefused} refused" + (m_CkSeaDrained > 0 ? $", {m_CkSeaDrained} drained (dry lower stretch kept)" : ""));
+            }
+        }
+
+        /// <summary>
+        /// BuildTributaries pass 1: tributaries of the river, then (when fewer fitted than wanted) short torrents. Returns how many fitted.
+        /// </summary>
+        private int PlaceTributaries(int want, float density, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
+            ref int rejected, out int fromMouths, out int torrents)
+        {
+            int n = kTraceRes;
             // 1. Tributaries of the river: cells off the river draining into it, inside the map, biggest first.
             var mouths = new List<int>();
             for (int c = 0; c < n * n; c++)
@@ -140,12 +178,12 @@ namespace RandomMap.Generation
                     }
                 }
             }
-            int fromMouths = mouths.Count;
-            int mains = Place(mouths, want, density >= 1.5f ? 700f : 1800f, density >= 1.5f ? 900f : 1000f, null, "tributary", river, up, used, creeks, half, ref rejected, minAcc: 9);
+            fromMouths = mouths.Count;
+            int mains = PlaceCreeks(mouths, want, density >= 1.5f ? 700f : 1800f, density >= 1.5f ? 900f : 1000f, null, "tributary", river, up, used, creeks, half, ref rejected, minAcc: 9);
             // Fewer fitted than wanted (mountains: the side valleys are short and steep, and run out of catchment within a
             // kilometre): a second try for short torrents from smaller catchments (P3.4: also tops up when some tributaries fitted but fewer than
             // wanted; then a little stricter: 16+ cells at the mouth, 6+ upstream, 600 m, so flat valleys get no pits).
-            int torrents = 0;
+            torrents = 0;
             if (mains < want && (mains == 0 || !m_Req.Flag(Flags.NoTorrentTopup)))
             {
                 var small = new List<int>();
@@ -161,12 +199,23 @@ namespace RandomMap.Generation
                         }
                     }
                 }
-                torrents = Place(small, Math.Min(want - mains, density >= 1.5f ? 4 : 2), 900f, mains == 0 ? 450f : 600f, null, "torrent", river, up, used, creeks, half, ref rejected, minAcc: mains == 0 ? 4 : 6);
+                torrents = PlaceCreeks(small, Math.Min(want - mains, density >= 1.5f ? 4 : 2), 900f, mains == 0 ? 450f : 600f, null, "torrent", river, up, used, creeks, half, ref rejected, minAcc: mains == 0 ? 4 : 6);
                 mains += torrents;
             }
+            return mains;
+        }
 
+        /// <summary>
+        /// BuildTributaries pass 2: a river rising at a spring gathers short head streams in its first kilometre. Returns how many fitted;
+        /// headCand is the candidate count (-1: no spring head, so none looked for).
+        /// </summary>
+        private int PlaceHeadStreams(float density, ref Rng rng, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
+            ref int rejected, out int headCand)
+        {
+            int n = kTraceRes;
             // 2. Head streams: a river rising at a spring gathers two or three short streams in its first kilometre.
-            int heads = 0, headCand = -1;
+            int heads = 0;
+            headCand = -1;
             if (m_RvSpring && !m_RvLakeHead && !m_RvHollowHead)
             {
                 int headWant = density >= 1.5f ? 2 + rng.Next(2) : density >= 1f ? 1 + rng.Next(2) : rng.NextFloat() < 0.5f ? 1 : 0;
@@ -185,9 +234,16 @@ namespace RandomMap.Generation
                     }
                 }
                 headCand = hm.Count;
-                heads = Place(hm, headWant, 250f, 350f, null, "head stream", river, up, used, creeks, half, ref rejected, minAcc: 5);
+                heads = PlaceCreeks(hm, headWant, 250f, 350f, null, "head stream", river, up, used, creeks, half, ref rejected, minAcc: 5);
             }
+            return heads;
+        }
 
+        /// <summary>BuildTributaries pass 3: side streams of the longer tributaries (creeks[0..mains)). Returns how many fitted.</summary>
+        private int PlaceSideStreams(int mains, float density, ref Rng rng, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
+            ref int rejected)
+        {
+            int n = kTraceRes;
             // 3. Side streams of the longer tributaries.
             int sides = 0;
             for (int t = 0; t < mains; t++)
@@ -229,34 +285,16 @@ namespace RandomMap.Generation
                         }
                     }
                 }
-                sides += Place(sm, sw, 500f, 600f, parent, $"side stream of tributary {t + 1}", mine, up, used, creeks, half, ref rejected);
+                sides += PlaceCreeks(sm, sw, 500f, 600f, parent, $"side stream of tributary {t + 1}", mine, up, used, creeks, half, ref rejected);
             }
-
-            if (creeks.Count == 0)
-            {
-                m_Creeks = null;
-                m_CkGrid = null;
-                Log($"tributaries: none fit ({fromMouths} side streams reach the river; {rejected} rejected: {m_CkWhy[kWhyShort]} short, " +
-                    $"{m_CkWhy[kWhyBlocked]} blocked by roads/edge/start, {m_CkWhy[kWhyFarFromLine]} far from the line, {m_CkWhy[kWhyBackwater]} backwater, {m_CkWhy[kWhyLittleFall]} too little fall, {m_CkWhy[kWhyTooDeep]} too deep a cut, {m_CkWhy[kWhyPerched]} perched on a hillside or too steep)");
-                return;
-            }
-            Log($"streams: {mains} tributaries{(torrents > 0 ? " (short torrents)" : "")} (wanted {want} for {onMap / 1000f:F1} km of river), {heads} head streams{(headCand >= 0 ? $" (of {headCand} candidates)" : "")}, {sides} side streams " +
-                $"(density {density:F1}; {rejected} candidates rejected)");
-            if (m_HeadStepMoved + m_HeadStepKept > 0)
-            {
-                Log($"creek head step: {m_HeadStepMoved} springs moved below a step, {m_HeadStepKept} kept (too short to move)");
-            }
-            if (m_CkSeaCut + m_CkSeaRefused + m_CkSeaDrained > 0)
-            {
-                Log($"creek sea avoidance: {m_CkSeaCut} creeks cut above the sea, {m_CkSeaRefused} refused" + (m_CkSeaDrained > 0 ? $", {m_CkSeaDrained} drained (dry lower stretch kept)" : ""));
-            }
+            return sides;
         }
 
         /// <summary>
         /// Up to `want` creeks from the mouth cells (sorted biggest first here), mouths `apart` m apart, each at least
         /// `minLen` long, joining `parent` (null: the river). `stop` marks what they join. Returns how many fitted.
         /// </summary>
-        private int Place(List<int> mouths, int want, float apart, float minLen, Creek parent, string what, bool[] stop,
+        private int PlaceCreeks(List<int> mouths, int want, float apart, float minLen, Creek parent, string what, bool[] stop,
             int[] up, bool[] used, List<Creek> creeks, float half, ref int rejected, int minAcc = 12)
         {
             int n = kTraceRes;
@@ -293,8 +331,10 @@ namespace RandomMap.Generation
                     cells.Add(cur);
                     cur = up[cur];
                 }
+                // Ended with catchment to spare (by the river, a used cell or something built), not by running out of it.
+                bool endedEarly = cur >= 0 && m_TrAcc[cur] >= minAcc;
                 // Stop 150 m short of whatever ended it, so the spring is not on a road's embankment.
-                if (cells.Count > 3 && cur >= 0 && m_TrAcc[cur] >= minAcc)
+                if (cells.Count > 3 && endedEarly)
                 {
                     cells.RemoveRange(cells.Count - 3, 3);
                 }
@@ -306,7 +346,7 @@ namespace RandomMap.Generation
                 if (cells.Count * kTraceCell < minLen)
                 {
                     rejected++;
-                    m_CkWhy[cur >= 0 && m_TrAcc[cur] >= minAcc && !stop[cur] && !used[cur] ? kWhyBlocked : kWhyShort]++;
+                    m_CkWhy[endedEarly && !stop[cur] && !used[cur] ? kWhyBlocked : kWhyShort]++;
                     continue;
                 }
                 Creek ck = MakeCreek(cells, half, parent, minLen);
@@ -494,21 +534,21 @@ namespace RandomMap.Generation
             // The trace grid's 56 m cells and the rounding cut across spurs: back onto the valley floor.
             SnapToValleyFloor(xs, zs);
 
-            // Resample every 25 m.
+            // Resample every kCreekStep (25 m).
             var px = new List<float> { xs[0] };
             var pz = new List<float> { zs[0] };
             float carry = 0f;
             for (int i = 0; i + 1 < xs.Count; i++)
             {
                 float len = Dist(xs[i], zs[i], xs[i + 1], zs[i + 1]);
-                float t = 25f - carry;
+                float t = kCreekStep - carry;
                 while (t <= len)
                 {
                     px.Add(xs[i] + (xs[i + 1] - xs[i]) * t / len);
                     pz.Add(zs[i] + (zs[i + 1] - zs[i]) * t / len);
-                    t += 25f;
+                    t += kCreekStep;
                 }
-                carry = len - (t - 25f);
+                carry = len - (t - kCreekStep);
             }
             px.Add(xs[xs.Count - 1]);
             pz.Add(zs[zs.Count - 1]);
@@ -530,12 +570,12 @@ namespace RandomMap.Generation
                 // Window: the first 200 m (shorter on a short creek, but 100 m at least).
                 int win = Math.Max(4, Math.Min(8, cnt / 2));
                 int first = 0;
-                while (first < 40 && first + win + 2 < cnt && (gg[first] - gg[first + win]) > 0.02f * 25f * win)
+                while (first < 40 && first + win + 2 < cnt && (gg[first] - gg[first + win]) > 0.02f * kCreekStep * win)
                 {
                     first++;
                 }
-                if (first > 0 && first + win + 2 < cnt && (gg[first] - gg[first + win]) <= 0.02f * 25f * win
-                    && (cnt - first) * 25f >= Math.Max(150f, minLen - 200f))
+                if (first > 0 && first + win + 2 < cnt && (gg[first] - gg[first + win]) <= 0.02f * kCreekStep * win
+                    && (cnt - first) * kCreekStep >= MinTrimmedLen(minLen))
                 {
                     px.RemoveRange(0, first);
                     pz.RemoveRange(0, first);
@@ -549,7 +589,7 @@ namespace RandomMap.Generation
                 {
                     last--;
                 }
-                if (last < cnt - 1 && (last + 1) * 25f >= Math.Max(300f, minLen - 200f))
+                if (last < cnt - 1 && (last + 1) * kCreekStep >= MinWetLen(minLen))
                 {
                     // Runs on until the ground has fallen 3.5 m below the trimmed end, so the bed's end is no pit that fills up.
                     int e = last;
@@ -595,7 +635,7 @@ namespace RandomMap.Generation
                 }
                 if (f >= 0 && (lastKeep < 0 || lastKeep >= f))
                 {
-                    if (f * 25f < Math.Max(300f, minLen - 200f))
+                    if (f * kCreekStep < MinWetLen(minLen))
                     {
                         m_CkSeaRefused++;
                         return null;
@@ -653,7 +693,7 @@ namespace RandomMap.Generation
                     idx = k;
                 }
             }
-            if (idx < 0 || idx * 25f < Math.Max(300f, minLen - 200f))
+            if (idx < 0 || idx * kCreekStep < MinWetLen(minLen))
             {
                 m_CkSeaRefused++;
                 return null;
@@ -695,6 +735,14 @@ namespace RandomMap.Generation
             return false;
         }
 
+        /// <summary>The spacing of a creek course's points (m): MakeCreek resamples to it, and the length gates below count points of it.</summary>
+        private const float kCreekStep = 25f;
+        /// <summary>The least wet length (m) a creek needs to be kept: 300 m, or 200 m under its asked-for length if that is more.
+        /// The same gate for the sea cut, the sea drain, the head-step spring move and the mouth trim.</summary>
+        private static float MinWetLen(float minLen) => Math.Max(300f, minLen - 200f);
+        /// <summary>The least length (m) left after the spring is moved below a steep head: like MinWetLen but 150 m (intentionally looser).</summary>
+        private static float MinTrimmedLen(float minLen) => Math.Max(150f, minLen - 200f);
+
         private Creek FitCourse(List<float> px, List<float> pz, float riverSurf, float jx, float jz, float jw, List<int> cells, float half, float minLen)
         {
             // Where the course is perched near its head, the spring moves down below that stretch.
@@ -703,15 +751,22 @@ namespace RandomMap.Generation
             List<float> origX = headStep ? new List<float>(px) : null, origZ = headStep ? new List<float>(pz) : null;
             int stepMoves = 0;
             float stepFirst = 0f;
+            // The creek's own cells with their catchment (the same on every attempt).
+            var cellAcc = new Dictionary<int, int>();
+            foreach (int c in cells)
+            {
+                cellAcc[c] = m_TrAcc[c];
+            }
             for (int attempt = 0; ; attempt++)
             {
-                Creek ck = Profile(px, pz, riverSurf, jx, jz, jw, CatchmentAlong(px, pz, cells, half), headStep, out int perched);
+                Creek ck = Profile(px, pz, riverSurf, jx, jz, jw, CatchmentAlong(px, pz, cellAcc, half), headStep, out int perched);
                 if (ck != null && perched < 0)
                 {
                     // Over 3 % in the first 100 m even after the spring moved down: the game's water does not hold on such a
-                    // bed (a dry scar, with a stronger source too), so no creek here.
+                    // bed (a dry scar, with a stronger source too), so no creek here. Only creeks shorter than 500 m
+                    // (N * 25 m) are dropped; a longer creek with the same steep head is kept.
                     int hk = Math.Min(4, ck.N - 1);
-                    if (!m_Req.Flag(Flags.NoCreekFit) && ck.N * 25f < 500f && (ck.Bed[0] - ck.Bed[hk]) > 0.03f * Math.Max(25f, Dist(ck.X[0], ck.Z[0], ck.X[hk], ck.Z[hk])))
+                    if (!m_Req.Flag(Flags.NoCreekFit) && ck.N * kCreekStep < 500f && (ck.Bed[0] - ck.Bed[hk]) > 0.03f * Math.Max(25f, Dist(ck.X[0], ck.Z[0], ck.X[hk], ck.Z[hk])))
                     {
                         m_CkWhy[kWhyPerched]++;
                         return null;
@@ -728,14 +783,14 @@ namespace RandomMap.Generation
                 }
                 bool atStep = headStep && m_HeadStepCut;
                 int cut = perched + 2;
-                if ((px.Count - cut) * 25f < Math.Max(300f, minLen - 200f) || attempt >= 6)
+                if ((px.Count - cut) * kCreekStep < MinWetLen(minLen) || attempt >= 6)
                 {
                     if (atStep)
                     {
                         // Moving the spring (further) would leave too short a creek: the course as it came in is fitted by the old
                         // rules alone (exactly what it gets without the flag).
                         m_HeadStepKept++;
-                        Log($"creek head step: spring ({sx0:F0},{sz0:F0}) kept, step {m_HeadStepPct:P1} over 50 m at {m_HeadStepAt:F0} m, moving it would leave {(px.Count - cut) * 25f:F0} m (after {stepMoves} move(s))");
+                        Log($"creek head step: spring ({sx0:F0},{sz0:F0}) kept, step {m_HeadStepPct:P1} over 50 m at {m_HeadStepAt:F0} m, moving it would leave {(px.Count - cut) * kCreekStep:F0} m (after {stepMoves} move(s))");
                         headStep = false;
                         stepMoves = 0;
                         px.Clear();
@@ -771,14 +826,9 @@ namespace RandomMap.Generation
 
         /// <summary>Catchment (km2) at each point of the course (spring first), from the trace grid's drainage of the
         /// creek's own cells, never shrinking downstream.</summary>
-        private float[] CatchmentAlong(List<float> px, List<float> pz, List<int> cells, float half)
+        private float[] CatchmentAlong(List<float> px, List<float> pz, Dictionary<int, int> acc, float half)
         {
             int n = kTraceRes;
-            var acc = new Dictionary<int, int>();
-            foreach (int c in cells)
-            {
-                acc[c] = m_TrAcc[c];
-            }
             float cellKm2 = kTraceCell * kTraceCell / 1e6f;
             var area = new float[px.Count];
             float run = 1f;
@@ -1089,7 +1139,7 @@ namespace RandomMap.Generation
                     float tx = ck.X[k + 1] - ck.X[k - 1], tz = ck.Z[k + 1] - ck.Z[k - 1];
                     float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
                     float off = ck.W[k] + 50f;
-                    foreach (float side in new[] { -1f, 1f })
+                    foreach (float side in kSides)
                     {
                         float bx = ck.X[k] - tz / tl * off * side, bz = ck.Z[k] + tx / tl * off * side;
                         RiverSample rv = SampleRiver(bx, bz);

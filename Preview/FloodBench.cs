@@ -59,6 +59,7 @@ internal static class FloodBench
             {
                 nameCount.TryGetValue(c.m_Name, out int idx);
                 nameCount[c.m_Name] = idx + 1;
+                // Only "erosion" is always numbered ("erosion#1"); any other repeated case name starts at "#2".
                 string name = c.m_Name + (idx > 0 || c.m_Name == "erosion" ? "#" + (idx + 1) : "");
                 int n = c.m_N;
                 var tOld = new List<double>();
@@ -103,6 +104,7 @@ internal static class FloodBench
                 }
                 else
                 {
+                    bucketCols = "\t-\t-\t-\t-\t-\t-\t-"; // no bucket run for fills: pad to the header's 17 columns
                     float[] fO = null, fN = null;
                     for (int r = -2; r < reps; r++)
                     {

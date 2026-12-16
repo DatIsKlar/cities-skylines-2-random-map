@@ -613,17 +613,7 @@ namespace RandomMap.Generation
             Log($"river: {picks.Count} streams cross the map; picked one with a {acc[exitCell] * kTraceCell * kTraceCell / 1e6f:F0} km^2 catchment, " +
                 $"{pick.inMap / 1000f:F1} km on the map, {(pick.spring ? "rising on it" : "flowing in")}{(preferSpring ? " (spring preferred)" : "")}, " +
                 $"leaving it at ({-half + (exitCell % n + 0.5f) * kTraceCell:F0},{-half + (exitCell / n + 0.5f) * kTraceCell:F0})");
-            void Trace(List<int> course)
-            {
-                m_Out.m_RiverTrace = new float[course.Count * 3];
-                for (int k = 0; k < course.Count; k++)
-                {
-                    m_Out.m_RiverTrace[3 * k] = -half + (course[k] % n + 0.5f) * kTraceCell;
-                    m_Out.m_RiverTrace[3 * k + 1] = -half + (course[k] / n + 0.5f) * kTraceCell;
-                    m_Out.m_RiverTrace[3 * k + 2] = h[course[k]];
-                }
-            }
-            Trace(pickPath);
+            RecordRiverTrace(pickPath, h);
             BuildRiverLine(pickPath, h, acc, isSea, exitX, exitZ);
             if (m_RvCount < 2)
             {
@@ -641,7 +631,7 @@ namespace RandomMap.Generation
                 digLake = pick.lake;
                 pickPath = pick.path;
                 pickAbove = pick.above;
-                Trace(pickPath);
+                RecordRiverTrace(pickPath, h);
                 BuildRiverLine(pickPath, h, acc, isSea, exitX, exitZ);
                 if (m_RvCount < 2)
                 {
@@ -712,61 +702,7 @@ namespace RandomMap.Generation
                     // floor wide enough): try the other streams, the heaviest first, up to three, on the same terms. Only
                     // streams without a head lake or a hollow above them (their setup is the plain one); if none fits,
                     // the first river is restored from a snapshot of every field.
-                    int tried = 0;
-                    var before = m_Req.m_CheckRetryRestore ? FingerprintState() : null;
-                    SavedField[] all = CaptureAllState();
-                    foreach (int k in Enumerable.Range(0, picks.Count).Where(k => k != chosen && !picks[k].lake).OrderByDescending(k => picks[k].weight))
-                    {
-                        if (tried >= 3)
-                        {
-                            break;
-                        }
-                        var alt = picks[k];
-                        if (alt.spring && alt.above != null && FindHollowAbove(alt.above, h, out _, out _) >= 0)
-                        {
-                            continue;
-                        }
-                        tried++;
-                        if (DebugRiver) Log($"river: re-pick try {tried}: {alt.inMap / 1000f:F1} km, spring {alt.spring}");
-                        // Clear previous attempt's valley, river-surface, and lake fields so BuildRiverLine / Shape
-                        // evaluate each candidate on uncarved terrain instead of the earlier attempt's valley.
-                        m_RvField = null;
-                        m_ValleyF = m_ValleyG = null;
-                        m_BankW = m_BankWL = null;
-                        m_RaiseW = m_RaiseWL = null;
-                        m_SurfW = m_SurfWL = m_SurfWW = m_SurfWH = m_SurfWG = null;
-                        m_TlMask = m_TlDeep = m_TlDam = null;
-                        m_HlMask = null;
-                        m_RvHollowHead = m_RvLakeHead = m_RvIntoLake = false;
-                        float ax = TraceX(alt.exit), az = TraceZ(alt.exit);
-                        Trace(alt.path);
-                        BuildRiverLine(alt.path, h, acc, isSea, ax, az);
-                        if (m_RvCount < 2 || m_RvHollowHead)
-                        {
-                            continue;
-                        }
-                        BuildRiverField();
-                        BuildValleyField();
-                        m_TlMask = null;
-                        if (TryTerminalLake())
-                        {
-                            Log($"river: no lake on the first stream; the stream with a {acc[alt.exit] * kTraceCell * kTraceCell / 1e6f:F0} km^2 catchment, {alt.inMap / 1000f:F1} km on the map, ends in one");
-                            BuildRiverField();
-                            m_RvIntoLake = true;
-                            pickPath = alt.path;
-                            pickAbove = alt.above;
-                            break;
-                        }
-                    }
-                    if (!m_RvIntoLake && tried > 0)
-                    {
-                        RestoreAllState(all);
-                        if (before != null)
-                        {
-                            m_Out.m_RetryRestoreDiff = ChangedFields(before, FingerprintState());
-                        }
-                        Log($"river: no lake on {tried} other stream(s) either; back to the first");
-                    }
+                    RetryTerminalLakeOnOtherStreams(picks, chosen, h, acc, isSea, ref pickPath, ref pickAbove);
                 }
             }
             BuildRavine(pickAbove, acc, h);
@@ -776,6 +712,85 @@ namespace RandomMap.Generation
             m_Out.m_RiverLineHalfWidth = (float[])m_RvW.Clone();
             m_Out.m_RiverLakeHead = m_RvLakeHead;
             m_Out.m_RiverIntoLake = m_RvIntoLake;
+        }
+
+        /// <summary>
+        /// A lake was asked for and the river picked has none: try the other streams, the heaviest first, up to three, on the same
+        /// terms. Only streams without a head lake or a hollow above them (their setup is the plain one); if none fits, the first
+        /// river is restored from a snapshot of every field. A stream that fits replaces pickPath / pickAbove.
+        /// </summary>
+        private void RetryTerminalLakeOnOtherStreams(List<(int exit, List<int> path, double weight, float inMap, bool spring, List<int> above, bool lake)> picks,
+            int chosen, float[] h, int[] acc, bool[] isSea, ref List<int> pickPath, ref List<int> pickAbove)
+        {
+            int tried = 0;
+            var before = m_Req.m_CheckRetryRestore ? FingerprintState() : null;
+            SavedField[] all = CaptureAllState();
+            foreach (int k in Enumerable.Range(0, picks.Count).Where(k => k != chosen && !picks[k].lake).OrderByDescending(k => picks[k].weight))
+            {
+                if (tried >= 3)
+                {
+                    break;
+                }
+                var alt = picks[k];
+                if (alt.spring && alt.above != null && FindHollowAbove(alt.above, h, out _, out _) >= 0)
+                {
+                    continue;
+                }
+                tried++;
+                if (DebugRiver) Log($"river: re-pick try {tried}: {alt.inMap / 1000f:F1} km, spring {alt.spring}");
+                // Clear previous attempt's valley, river-surface, and lake fields so BuildRiverLine / Shape
+                // evaluate each candidate on uncarved terrain instead of the earlier attempt's valley.
+                m_RvField = null;
+                m_ValleyF = m_ValleyG = null;
+                m_BankW = m_BankWL = null;
+                m_RaiseW = m_RaiseWL = null;
+                m_SurfW = m_SurfWL = m_SurfWW = m_SurfWH = m_SurfWG = null;
+                m_TlMask = m_TlDeep = m_TlDam = null;
+                m_HlMask = null;
+                m_RvHollowHead = m_RvLakeHead = m_RvIntoLake = false;
+                float ax = TraceX(alt.exit), az = TraceZ(alt.exit);
+                RecordRiverTrace(alt.path, h);
+                BuildRiverLine(alt.path, h, acc, isSea, ax, az);
+                if (m_RvCount < 2 || m_RvHollowHead)
+                {
+                    continue;
+                }
+                BuildRiverField();
+                BuildValleyField();
+                m_TlMask = null;
+                if (TryTerminalLake())
+                {
+                    Log($"river: no lake on the first stream; the stream with a {acc[alt.exit] * kTraceCell * kTraceCell / 1e6f:F0} km^2 catchment, {alt.inMap / 1000f:F1} km on the map, ends in one");
+                    BuildRiverField();
+                    m_RvIntoLake = true;
+                    pickPath = alt.path;
+                    pickAbove = alt.above;
+                    break;
+                }
+            }
+            if (!m_RvIntoLake && tried > 0)
+            {
+                RestoreAllState(all);
+                if (before != null)
+                {
+                    m_Out.m_RetryRestoreDiff = ChangedFields(before, FingerprintState());
+                }
+                Log($"river: no lake on {tried} other stream(s) either; back to the first");
+            }
+        }
+
+        /// <summary>The traced course (world x, z and trace height per cell) for the self-test and the preview.</summary>
+        private void RecordRiverTrace(List<int> course, float[] h)
+        {
+            int n = kTraceRes;
+            float half = GenRequest.kWorldHalf;
+            m_Out.m_RiverTrace = new float[course.Count * 3];
+            for (int k = 0; k < course.Count; k++)
+            {
+                m_Out.m_RiverTrace[3 * k] = -half + (course[k] % n + 0.5f) * kTraceCell;
+                m_Out.m_RiverTrace[3 * k + 1] = -half + (course[k] / n + 0.5f) * kTraceCell;
+                m_Out.m_RiverTrace[3 * k + 2] = h[course[k]];
+            }
         }
 
         /// <summary>

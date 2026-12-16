@@ -239,6 +239,20 @@ namespace RandomMap.Generation
             m_RvField = seg;
         }
 
+        // BuildValleyField gates (m unless noted), all measured from the channel's edge (r.m_W) where it says "bank".
+        /// <summary>The floodplain's flattening reaches this far past the bank on a wide valley (halved towards a spring, by m_Narrow).</summary>
+        private const float kVfFloodSpan = 250f;
+        /// <summary>The valley floor is flattened fully up to this far past the channel's edge; the floodplain span then eases it out.</summary>
+        private const float kVfBankOffset = 60f;
+        /// <summary>Cells closer than this (plus the channel half-width) are exact; farther ones take the blurred field (350 m, wider under valley-catchment).</summary>
+        private const float kVfFixedSpan = 350f;
+        /// <summary>Young valley: m_Narrow below From flattens a fifth, above To all of it.</summary>
+        private const float kVfYoungFrom = 0.4f, kVfYoungTo = 0.85f;
+        /// <summary>The banks' water-level mask falls off between these distances past the channel's edge.</summary>
+        private const float kVfBankMaskInner = 150f, kVfBankMaskOuter = 450f;
+        /// <summary>The level field is kept unblurred within this far of the channel's edge.</summary>
+        private const float kVfNearChannel = 100f;
+
         /// <summary>
         /// The valley as two smooth fields, so the terrain has no seams where the nearest river piece changes (taking
         /// the nearest piece made cliffs at bends). Exact within 350 m of the channel (the floodplain), blurred
@@ -291,7 +305,7 @@ namespace RandomMap.Generation
                         continue;
                     }
                     float v = SmoothStep(0f, r.m_ValleyW, r.m_D);
-                    float fpSpan = 250f * (0.5f + 0.5f * r.m_Narrow);
+                    float fpSpan = kVfFloodSpan * (0.5f + 0.5f * r.m_Narrow);
                     float terraceRaise = 0f;
                     if (valleyCatch)
                     {
@@ -304,7 +318,7 @@ namespace RandomMap.Generation
                         fpSpan += (catchFp - fpSpan) * lakeFade;
                         if (fpSpan > 150f && soft > 0.32f && r.m_Gorge < 0.35f && r.m_Surface > 0.8f)
                         {
-                            float fpOuter = r.m_W + 60f + fpSpan;
+                            float fpOuter = r.m_W + kVfBankOffset + fpSpan;
                             float gate = SmoothStep(150f, 220f, fpSpan) * SmoothStep(0.32f, 0.48f, soft)
                                          * (1f - SmoothStep(0.15f, 0.35f, r.m_Gorge)) * SmoothStep(0.8f, 1.8f, r.m_Surface);
                             float th = Clamp(3.5f + 4.5f * soft * SmoothStep(150f, 360f, fpSpan), 0f, 8.5f);
@@ -317,10 +331,10 @@ namespace RandomMap.Generation
                         float lakeFade = 1f - SmoothStep(0.3f, 1.5f, r.m_Fill);
                         fpSpan *= 1f + ((1.08f - 0.78f * rock) - 1f) * lakeFade;
                     }
-                    float keep = (0.1f + 0.9f * v) * SmoothStep(r.m_W + 60f, r.m_W + 60f + fpSpan, r.m_D);
+                    float keep = (0.1f + 0.9f * v) * SmoothStep(r.m_W + kVfBankOffset, r.m_W + kVfBankOffset + fpSpan, r.m_D);
                     // Near a spring the valley is young: a fifth of the flattening at the spring, all of it ~2.5 km
-                    // below (m_Narrow 0.4 -> 0.85). Full flattening sank the hills over a spring.
-                    float young = 0.2f + 0.8f * SmoothStep(0.4f, 0.85f, r.m_Narrow);
+                    // below (m_Narrow kVfYoungFrom -> kVfYoungTo). Full flattening sank the hills over a spring.
+                    float young = 0.2f + 0.8f * SmoothStep(kVfYoungFrom, kVfYoungTo, r.m_Narrow);
                     // In a gorge the land round it stays (no valley flattened through the ridge).
                     f[i] = exactF[i] = (1f - keep) * r.m_Valley * young * (1f - r.m_Gorge);
                     g[i] = exactG[i] = f[i] * (Floodplain(r.m_W) + r.m_Surface + terraceRaise);
@@ -329,7 +343,7 @@ namespace RandomMap.Generation
                     rwl[i] = exactRwl[i] = rw[i] * (Floodplain(r.m_W) + r.m_Surface);
                     if (r.m_Surface > 0.3f)
                     {
-                        bw[i] = exactBw[i] = 1f - SmoothStep(r.m_W + 150f, r.m_W + 450f, r.m_D);
+                        bw[i] = exactBw[i] = 1f - SmoothStep(r.m_W + kVfBankMaskInner, r.m_W + kVfBankMaskOuter, r.m_D);
                         bwl[i] = exactBwl[i] = bw[i] * (Floodplain(r.m_W) + r.m_Surface);
                     }
                     sw[i] = 1f;
@@ -337,8 +351,8 @@ namespace RandomMap.Generation
                     sww[i] = exactSww[i] = r.m_W;
                     swh[i] = exactSwh[i] = r.m_Head;
                     swg[i] = exactSwg[i] = r.m_Gorge;
-                    nearChannel[i] = r.m_D < r.m_W + 100f;
-                    fixedCell[i] = r.m_D < r.m_W + (valleyCatch ? Math.Max(350f, fpSpan + 90f) : 350f);
+                    nearChannel[i] = r.m_D < r.m_W + kVfNearChannel;
+                    fixedCell[i] = r.m_D < r.m_W + (valleyCatch ? Math.Max(kVfFixedSpan, fpSpan + 90f) : kVfFixedSpan);
                 }
             });
             // The level field: blurred everywhere but within 100 m of the channel.
@@ -426,21 +440,29 @@ namespace RandomMap.Generation
         }
 
         /// <summary>BoxBlur over [x0..x1] x [z0..z1] only, same taps and order; dst outside is untouched.</summary>
-        private static void BoxBlurBox(float[] src, float[] dst, int n, int r, bool rows, int x0, int x1, int z0, int z1)
+        private static void BoxBlurBox(float[] src, float[] dst, int n, int r, bool rows, int x0, int x1, int z0, int z1) =>
+            BoxBlurRect(src, dst, n, n, r, rows, x0, x1, z0, z1);
+
+        /// <summary>
+        /// One pass (rows: along x, else along z) of a box blur of radius r over a w x h grid, for the cells [x0..x1] x [z0..z1];
+        /// dst outside is untouched. Each output sums its taps from low to high index (the order is part of the result).
+        /// </summary>
+        private static void BoxBlurRect(float[] src, float[] dst, int w, int h, int r, bool rows, int x0, int x1, int z0, int z1)
         {
             int a0 = rows ? z0 : x0, a1 = rows ? z1 : x1, b0 = rows ? x0 : z0, b1 = rows ? x1 : z1;
+            int last = (rows ? w : h) - 1;
             Parallel.For(a0, a1 + 1, a =>
             {
                 for (int b = b0; b <= b1; b++)
                 {
                     float sum = 0f;
                     int count = 0;
-                    for (int k = Math.Max(0, b - r); k <= Math.Min(n - 1, b + r); k++)
+                    for (int k = Math.Max(0, b - r); k <= Math.Min(last, b + r); k++)
                     {
-                        sum += rows ? src[a * n + k] : src[k * n + a];
+                        sum += rows ? src[a * w + k] : src[k * w + a];
                         count++;
                     }
-                    if (rows) dst[a * n + b] = sum / count; else dst[b * n + a] = sum / count;
+                    if (rows) dst[a * w + b] = sum / count; else dst[b * w + a] = sum / count;
                 }
             });
         }

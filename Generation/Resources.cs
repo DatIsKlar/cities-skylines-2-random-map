@@ -15,6 +15,8 @@ namespace RandomMap.Generation
         // Deposit generation tuning constants.
         private const float kDepositFillRatio = 0.9f, kDepositGoalRatio = 0.96f, kDepositTol = 0.015f;
         private const float kDepositMinRad = 400f, kDepositMaxRad = 2600f, kDepositEdgeMargin = 400f;
+        // Typical deposit radius (metres) used to size how many deposits a total area needs.
+        private const double kDepositRefRadius = 2400.0;
         private const float kDepositSepScale = 1.25f, kDepositInitGap = 600f, kDepositRimFade = 0.82f;
         private const float kDepositScaleMin = 0.6f, kDepositScaleMax = 1.6f;
         private const int kDepositMaxIters = 8;
@@ -373,7 +375,7 @@ namespace RandomMap.Generation
             float cellSize = 2f * kHalf / cr;
             float area = cells * cellSize * cellSize / kDepositFillRatio;
             int want = minCount + rng.Next(maxCount - minCount + 1);
-            want = Math.Max(want, (int)Math.Ceiling(area / (float)(Math.PI * 2400.0 * 2400.0)));
+            want = Math.Max(want, (int)Math.Ceiling(area / (float)(Math.PI * kDepositRefRadius * kDepositRefRadius)));
             var weights = new float[want];
             float wsum = 0f;
             for (int k = 0; k < want; k++)

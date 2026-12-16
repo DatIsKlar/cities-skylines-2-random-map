@@ -12,7 +12,7 @@ namespace RandomMap.Generation
         /// the relief, broken up by slow noise so a plain can have a rocky inlier and a range a sedimentary basin.
         /// Also the distance (m) of every cell to fresh water.
         /// </summary>
-        private float[] BuildGeology(float[] alt, float[] slopes, float[] wets, float low, out float[] dFresh, bool useHardness = false)
+        private float[] BuildGeology(float[] alt, float[] slopes, float[] wets, float low, out float[] dFresh, bool useHardness)
         {
             const int cr = GenResult.kCellResolution;
             float cellSize = 2f * kHalf / cr;

@@ -21,6 +21,10 @@ namespace RandomMap.Generation
         /// <summary>The slope the valley depth is calibrated at, along a 100 km2 trunk.</summary>
         private const float kLsTrunkSlope = 0.02f;
         private const float kLsFloodEps = 0.002f;
+        /// <summary>Light diffusion of the carved depth (every third step): the share of the gap to the 8-neighbour mean closed each time.</summary>
+        private const float kLsDiffuse = 0.12f;
+        /// <summary>The talus angle (degrees) the solver holds the carved slopes to.</summary>
+        private const double kLsTalusDeg = 35.0;
 
         /// <summary>
         /// Uniform cubic B-spline sample of the delta grid (C2, so no kinks at the 56 m nodes where bilinear showed up as a
@@ -160,7 +164,7 @@ namespace RandomMap.Generation
             float maxCut = 1.6f * d100 + 10f;
             // Valley depth d = c sqrt(A) S / r at equilibrium  ->  c for d100 at A = 100 km2 (1e8 m2), S = kLsTrunkSlope.
             float c0 = d100 * kLsRelax / (kLsTrunkSlope * 1e4f);
-            float talus = (float)Math.Tan(35.0 * Math.PI / 180.0);
+            float talus = (float)Math.Tan(kLsTalusDeg * Math.PI / 180.0);
 
             var h = (float[])he.Clone();
             var fillDepth = new float[cells];
@@ -171,7 +175,7 @@ namespace RandomMap.Generation
             var zf = new float[cells];
             float cellArea = cell * cell;
             long floodMs = 0, routeMs = 0, stepMs = 0;
-            var heap = new MinHeap(n * 8);
+            var heap = new MinHeap(cells);
             var done = new bool[cells];
             var d2 = new float[cells];
 
@@ -336,7 +340,7 @@ namespace RandomMap.Generation
                                 int j = (r + kDz[k]) * n + c + kDx[k];
                                 sum += h[j] - he[j];
                             }
-                            d2[i] = 0.12f * (sum * 0.125f - d);
+                            d2[i] = kLsDiffuse * (sum * 0.125f - d);
                         }
                     });
                     for (int i = 0; i < cells; i++)
@@ -344,7 +348,8 @@ namespace RandomMap.Generation
                         if (d2[i] != 0f)
                         {
                             float nh = h[i] + d2[i];
-                            h[i] = nh > he[i] ? he[i] : nh;
+                            float lo = Math.Min(he[i], Math.Max(0.5f, he[i] - maxCut));
+                            h[i] = nh > he[i] ? he[i] : nh < lo ? lo : nh;
                         }
                     }
                 }

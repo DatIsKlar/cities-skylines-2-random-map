@@ -773,7 +773,7 @@ internal static class SelfTest
         return failures == 0 ? 0 : 1;
     }
 
-    /// Every switch in Flags.Known (not the legacy no-ops, not the numeric keys) must be asked for with Flag(...) somewhere
+    /// Every switch in Flags.Known (not the legacy no-ops, not the numeric keys) must be asked for with Flag(...) or CachedFlag(ref field, ...) somewhere
     /// in Generation/*.cs, else setting it silently does nothing. Read from the source: many flags are only reached with
     /// certain maps or other flags, so no set of generated maps would read them all. Returns the number of failures.
     private static int CheckFlagsRead()
@@ -791,11 +791,11 @@ internal static class SelfTest
         }
         // Line comments removed, so a commented-out read does not count.
         string src = string.Join("\n", System.IO.Directory.GetFiles(gen, "*.cs").Select(f => System.IO.File.ReadAllText(f)));
-        src = System.Text.RegularExpressions.Regex.Replace(src, "//.*", "");
+        src = StripComments(src);
         var constants = typeof(Flags).GetFields().Where(f => f.IsLiteral && f.FieldType == typeof(string))
             .ToLookup(f => (string)f.GetRawConstantValue(), f => f.Name);
-        var switches = Flags.Known.Where(k => !k.Legacy && !k.Numeric).Select(k => k.Name).ToList();
-        var unread = switches.Where(name => !constants[name].Any(c => System.Text.RegularExpressions.Regex.IsMatch(src, $@"\bFlag\(\s*Flags\.{c}\b"))).ToList();
+        var switches = Flags.Known.Where(k => !k.Numeric).Select(k => k.Name).ToList();
+        var unread = switches.Where(name => !constants[name].Any(c => System.Text.RegularExpressions.Regex.IsMatch(src, $@"\b(?:Cached)?Flag\(\s*(?:ref\s+\w+\s*,\s*)?Flags\.{c}\b"))).ToList();
         Console.WriteLine(unread.Count == 0 ? $"  ok   flags read: all {switches.Count} switches are read by the generator"
             : $"  FAIL flags read: in Flags.Known but never read by the generator: {string.Join(", ", unread)}");
         return unread.Count == 0 ? 0 : 1;
@@ -864,6 +864,10 @@ internal static class SelfTest
         return ok ? 0 : 1;
     }
 
+    /// <summary>Source text without // and /* */ comments; string and char literals are kept whole (a "//" inside one is not a comment).</summary>
+    private static string StripComments(string src) =>
+        System.Text.RegularExpressions.Regex.Replace(src, @"(""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*')|//[^\r\n]*|/\*[\s\S]*?\*/", "$1");
+
     // Detector kinds in Sweep.cs: the fixed names plus the net kinds built as name + "-xxx" (each exists for the road and the rail).
     // Counted from the source when it is found next to the binary, else the last known count.
     private static int CountKinds()
@@ -874,7 +878,7 @@ internal static class SelfTest
             {
                 if (System.IO.File.Exists(p))
                 {
-                    string src = System.Text.RegularExpressions.Regex.Replace(System.IO.File.ReadAllText(p), "//.*", "");
+                    string src = StripComments(System.IO.File.ReadAllText(p));
                     int fixedKinds = System.Text.RegularExpressions.Regex.Matches(src, "Add\\(\\(\"([a-z0-9-]+)\"").Select(x => x.Groups[1].Value).Distinct().Count();
                     int netKinds = System.Text.RegularExpressions.Regex.Matches(src, "Add\\(\\(name \\+ \"-([a-z0-9-]+)\"").Select(x => x.Groups[1].Value).Distinct().Count();
                     return fixedKinds + 2 * netKinds;
@@ -1011,14 +1015,13 @@ internal static class SelfTest
         var oldPlan = g.m_Planned.ToList();   // the base map has its own avenue and railway: set them aside, the faults supply theirs
         g.m_Planned.Clear();
         g.m_Planned.AddRange(nets);
-        PlannedNet road0 = nets.FirstOrDefault(q => q.m_Kind == PlannedKind.Road);
-        if (road0 != null && !nets.Any(q => q.m_Kind == PlannedKind.Rail))
+        PlannedNet road = nets.FirstOrDefault(q => q.m_Kind == PlannedKind.Road);
+        if (road != null && !nets.Any(q => q.m_Kind == PlannedKind.Rail))
         {
             // A quiet railway 600 m off the avenue's start, so that no-railway stays silent for the road faults.
-            float rx = road0.m_X[0], rz = road0.m_Z[0] + 600f, ry = Program.SamplePublic(g, rx, rz) + 10f;
+            float rx = road.m_X[0], rz = road.m_Z[0] + 600f, ry = Program.SamplePublic(g, rx, rz) + 10f;
             g.m_Planned.Add(Net(g, PlannedKind.Rail, new[] { (rx, rz), (rx + 100f, rz) }, 1, ry));
         }
-        PlannedNet road = nets.FirstOrDefault(q => q.m_Kind == PlannedKind.Road);
         if (startAtRoad && road != null)
         {
             g.m_StartCentre = new[] { road.m_X[0], road.m_Z[0] };

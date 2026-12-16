@@ -13,7 +13,6 @@ namespace RandomMap.Generation
     {
         private const float kHeadlandPush = 0.26f;
         private const float kShoreDetailAmp = 0.24f;
-        private const float kRiaRise = 0.35f / 680f;
 
         private bool m_FCoastMouths, m_FCoastHeadlands, m_FCoastRias, m_FCoastArchipelago, m_FCoastLagoons, m_HasLagoons, m_InletsDone;
         private bool m_FNeedHardLayer, m_FNeedCoastDetail;
@@ -31,6 +30,7 @@ namespace RandomMap.Generation
             m_FCoastRias = !m_Req.Flag(Flags.NoCoastRias);
             m_FCoastArchipelago = !m_Req.Flag(Flags.NoCoastArchipelago);
             m_FCoastLagoons = !m_Req.Flag(Flags.NoCoastLagoons);
+            // Key off m_FCoastLagoons before the lagoon rollout so m_FNeedHardLayer stays independent of the dice roll (D25).
             m_FNeedCoastDetail = m_P.m_Sea != SeaMode.None && (m_FCoastHeadlands || (m_FCoastArchipelago && m_P.m_Archipelago) || m_FCoastLagoons);
             m_FNeedHardLayer = m_FHardnessErosion || m_FNeedCoastDetail;
 
@@ -78,7 +78,7 @@ namespace RandomMap.Generation
         private void RecordRiverSeaMouth()
         {
             m_HasSeaMouth = false;
-            if (!m_FCoastMouths || m_P.m_Sea == SeaMode.None || m_RvCount < 2)
+            if (!m_FCoastMouths || m_P.m_Sea == SeaMode.None || m_RvCount < 2 || m_RvIntoLake)
             {
                 return;
             }
@@ -87,10 +87,12 @@ namespace RandomMap.Generation
             {
                 if (m_RvSurf[i] > 0.35f)
                 {
-                    int mi = Math.Min(m_RvCount - 1, i + 1);
-                    m_MouthX = m_RvX[mi];
-                    m_MouthZ = m_RvZ[mi];
-                    m_HasSeaMouth = true;
+                    if (i + 1 < m_RvCount && m_RvSurf[i + 1] <= 0.35f)
+                    {
+                        m_MouthX = m_RvX[i + 1];
+                        m_MouthZ = m_RvZ[i + 1];
+                        m_HasSeaMouth = true;
+                    }
                     return;
                 }
             }
@@ -235,6 +237,21 @@ namespace RandomMap.Generation
             return land + lift;
         }
 
+        // River mouth softening: cliffs fade back in over kMouthCliffFrom..To metres from the mouth, and a marsh / beach
+        // apron stands within kMouthApronFrom..To of it.
+        private const float kMouthCliffFrom = 320f, kMouthCliffTo = 950f, kMouthApronFrom = 180f, kMouthApronTo = 720f;
+
+        /// <summary>At a river mouth, replaces cliffs with a gentle bay-head beach / estuarine apron (no effect elsewhere).</summary>
+        private void ApplyMouthSoftening(float x, float z, ref float cliff, ref float marsh)
+        {
+            if (m_FCoastMouths && m_HasSeaMouth)
+            {
+                float dm = Dist(x, z, m_MouthX, m_MouthZ);
+                cliff *= SmoothStep(kMouthCliffFrom, kMouthCliffTo, dm);
+                marsh = Math.Max(marsh, 0.65f * (1f - SmoothStep(kMouthApronFrom, kMouthApronTo, dm)));
+            }
+        }
+
         /// <summary>
         /// Geology- and relief-driven shore kind (cliffs on resistant upland headlands, beaches/marshes in soft
         /// embayments and gentle plains, with cliffs suppressed at river mouths).
@@ -246,15 +263,7 @@ namespace RandomMap.Generation
             cliff = SmoothStep(0.46f, 0.78f, hardScore) * relief;
             marsh = (1f - SmoothStep(0.14f, 0.40f, hardScore)) * (1f - 0.55f * relief);
 
-            if (m_FCoastMouths && m_HasSeaMouth)
-            {
-                // River mouth: replace cliffs with a gentle bay-head beach / estuarine apron.
-                float dm = Dist(x, z, m_MouthX, m_MouthZ);
-                float mouthKeep = SmoothStep(320f, 950f, dm);
-                cliff *= mouthKeep;
-                float apron = 1f - SmoothStep(180f, 720f, dm);
-                marsh = Math.Max(marsh, 0.65f * apron);
-            }
+            ApplyMouthSoftening(x, z, ref cliff, ref marsh);
         }
     }
 }

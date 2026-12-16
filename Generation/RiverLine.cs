@@ -9,6 +9,8 @@ namespace RandomMap.Generation
         private static readonly float[] kBankOffsets = { 70f, 90f, 120f, 180f, 240f };
         private static readonly float[] kBankOffsetsLine = { 0f, 70f, 90f, 120f, 180f, 240f }; // default; flag no-bank-cap-line uses kBankOffsets
         private static readonly float[] kSides = { -1f, 1f };
+        /// <summary>Vertices (50 m apart, so 2 km of river) kept at the head: the spring moves down to at least this far above the outlet, and a head lake leaves at least this many.</summary>
+        private const int kHeadKeepVerts = 40;
 
         /// <summary>Grid path -> smooth line with water surface, width and the spring or mouth.</summary>
         /// <param name="exitX">Where the chosen stream leaves the map or reaches the sea; a spring stays at least 4 km above it.</param>
@@ -38,6 +40,87 @@ namespace RandomMap.Generation
             m_LineAboveZ = hookZ.Concat(zs.GetRange(0, first)).ToList();
             PopulateRiverArrays(path, h, acc, xs, zs, along, land, rawBowl, target, surf, first, last, entryAt);
             LogRiverCourse(xs, zs, h, land, surf, first, toSea, highExit, outlet);
+        }
+
+        /// <summary>Between first entry and last exit the line stays 30 m inside the edge; smoothed, it crossed back and forth.
+        /// Clamped runs that end in sharp corners are trimmed (river-edge-bend).</summary>
+        private void ClampRiverLineInsideEdge(List<float> xs, List<float> zs)
+        {
+            int fi = 0, li = xs.Count - 1;
+            while (fi < xs.Count && !InMap(xs[fi], zs[fi], 0f))
+            {
+                fi++;
+            }
+            while (li >= 0 && !InMap(xs[li], zs[li], 0f))
+            {
+                li--;
+            }
+            bool edgeBend = !m_Req.Flag(Flags.NoRiverEdgeBend);
+            bool[] clamped = edgeBend ? new bool[xs.Count] : null;
+            bool anyClamped = false;
+            for (int i = fi + 1; i < li; i++)
+            {
+                float cx = Clamp(xs[i], -kHalf + 30f, kHalf - 30f), cz = Clamp(zs[i], -kHalf + 30f, kHalf - 30f);
+                if (cx != xs[i] || cz != zs[i])
+                {
+                    anyClamped = true;
+                    if (edgeBend)
+                    {
+                        clamped[i] = true;
+                    }
+                }
+                xs[i] = cx;
+                zs[i] = cz;
+            }
+            if (edgeBend)
+            {
+                // Trim clamped edge runs that end in sharp corners (> 55 degrees; detector threshold is 60).
+                int headRun = fi;
+                while (headRun + 1 < li && clamped[headRun + 1])
+                {
+                    headRun++;
+                }
+                int lastClamped = li - 1;
+                while (lastClamped > headRun && li - lastClamped <= 3 && !clamped[lastClamped])
+                {
+                    lastClamped--;
+                }
+                int tail = lastClamped;
+                while (tail - 1 > headRun && clamped[tail - 1])
+                {
+                    tail--;
+                }
+                List<float> lxs = xs, lzs = zs;
+                float TurnAt(int k)
+                {
+                    if (k < 1 || k + 1 >= lxs.Count)
+                    {
+                        return 0f;
+                    }
+                    float ax = lxs[k] - lxs[k - 1], az = lzs[k] - lzs[k - 1], cx2 = lxs[k + 1] - lxs[k], cz2 = lzs[k + 1] - lzs[k];
+                    float la = (float)Math.Sqrt(ax * ax + az * az), lc = (float)Math.Sqrt(cx2 * cx2 + cz2 * cz2);
+                    return la < 1f || lc < 1f ? 0f : (float)(Math.Acos(Clamp((ax * cx2 + az * cz2) / (la * lc), -1f, 1f)) * 180.0 / Math.PI);
+                }
+                bool tailCorner = TurnAt(tail) > 55f, headCorner = TurnAt(headRun) > 55f;
+                if (tailCorner && li == xs.Count - 1 && lastClamped > headRun && clamped[lastClamped] && li - lastClamped <= 3 && lastClamped - tail >= 1)
+                {
+                    Log($"river: line ends {xs.Count - 1 - tail} vertices earlier, at the edge (river-edge-bend)");
+                    xs.RemoveRange(tail + 1, xs.Count - tail - 1);
+                    zs.RemoveRange(tail + 1, zs.Count - tail - 1);
+                }
+                if (headCorner && headRun > fi + 1 && xs.Count - headRun > 40)
+                {
+                    xs.RemoveRange(0, headRun);
+                    zs.RemoveRange(0, headRun);
+                    Log($"river: line starts {headRun} vertices later, at the edge (river-edge-bend)");
+                }
+                // Clamping interior vertices onto the convex playable box can create sharp corners at mid-river
+                // edge grazes or single-vertex clamps; re-limiting bends pulls corners strictly inward.
+                if (anyClamped)
+                {
+                    LimitBends(xs, zs, kMinBendRadius);
+                }
+            }
         }
 
         private void SmoothAndClampRiverPath(List<int> path, float[] h, int[] acc, bool[] isSea,
@@ -71,84 +154,7 @@ namespace RandomMap.Generation
             Resample(xs, zs, 50f);
             SnapToValleyFloor(xs, zs);
             LimitBends(xs, zs, kMinBendRadius);
-            // Between first entry and last exit the line stays 30 m inside the edge; smoothed, it crossed back and forth.
-            {
-                int fi = 0, li = xs.Count - 1;
-                while (fi < xs.Count && !InMap(xs[fi], zs[fi], 0f))
-                {
-                    fi++;
-                }
-                while (li >= 0 && !InMap(xs[li], zs[li], 0f))
-                {
-                    li--;
-                }
-                bool edgeBend = !m_Req.Flag(Flags.NoRiverEdgeBend);
-                bool[] clamped = edgeBend ? new bool[xs.Count] : null;
-                bool anyClamped = false;
-                for (int i = fi + 1; i < li; i++)
-                {
-                    float cx = Clamp(xs[i], -kHalf + 30f, kHalf - 30f), cz = Clamp(zs[i], -kHalf + 30f, kHalf - 30f);
-                    if (cx != xs[i] || cz != zs[i])
-                    {
-                        anyClamped = true;
-                        if (edgeBend)
-                        {
-                            clamped[i] = true;
-                        }
-                    }
-                    xs[i] = cx;
-                    zs[i] = cz;
-                }
-                if (edgeBend)
-                {
-                    // Trim clamped edge runs that end in sharp corners (> 55 degrees; detector threshold is 60).
-                    int headRun = fi;
-                    while (headRun + 1 < li && clamped[headRun + 1])
-                    {
-                        headRun++;
-                    }
-                    int lastClamped = li - 1;
-                    while (lastClamped > headRun && li - lastClamped <= 3 && !clamped[lastClamped])
-                    {
-                        lastClamped--;
-                    }
-                    int tail = lastClamped;
-                    while (tail - 1 > headRun && clamped[tail - 1])
-                    {
-                        tail--;
-                    }
-                    List<float> lxs = xs, lzs = zs;
-                    float TurnAt(int k)
-                    {
-                        if (k < 1 || k + 1 >= lxs.Count)
-                        {
-                            return 0f;
-                        }
-                        float ax = lxs[k] - lxs[k - 1], az = lzs[k] - lzs[k - 1], cx2 = lxs[k + 1] - lxs[k], cz2 = lzs[k + 1] - lzs[k];
-                        float la = (float)Math.Sqrt(ax * ax + az * az), lc = (float)Math.Sqrt(cx2 * cx2 + cz2 * cz2);
-                        return la < 1f || lc < 1f ? 0f : (float)(Math.Acos(Clamp((ax * cx2 + az * cz2) / (la * lc), -1f, 1f)) * 180.0 / Math.PI);
-                    }
-                    bool tailCorner = TurnAt(tail) > 55f, headCorner = TurnAt(headRun) > 55f;
-                    if (tailCorner && li == xs.Count - 1 && lastClamped > headRun && clamped[lastClamped] && li - lastClamped <= 3 && lastClamped - tail >= 1)
-                    {
-                        Log($"river: line ends {xs.Count - 1 - tail} vertices earlier, at the edge (river-edge-bend)");
-                        xs.RemoveRange(tail + 1, xs.Count - tail - 1);
-                        zs.RemoveRange(tail + 1, zs.Count - tail - 1);
-                    }
-                    if (headCorner && headRun > fi + 1 && xs.Count - headRun > 40)
-                    {
-                        xs.RemoveRange(0, headRun);
-                        zs.RemoveRange(0, headRun);
-                        Log($"river: line starts {headRun} vertices later, at the edge (river-edge-bend)");
-                    }
-                    // Clamping interior vertices onto the convex playable box can create sharp corners at mid-river
-                    // edge grazes or single-vertex clamps; re-limiting bends pulls corners strictly inward.
-                    if (anyClamped)
-                    {
-                        LimitBends(xs, zs, kMinBendRadius);
-                    }
-                }
-            }
+            ClampRiverLineInsideEdge(xs, zs);
             // Drop leading points heading more than 80 degrees off the first kilometre's direction (the top of the
             // traced path wanders, and the river started in a J).
             hookX = new List<float>();
@@ -406,18 +412,20 @@ namespace RandomMap.Generation
             m_RvSpring = InMap(xs[0], zs[0], 500f);
             if (m_RvSpring)
             {
-                int town = 0;
-                float townD = float.MaxValue;
+                // The line vertex closest to where the chosen stream leaves the map or reaches the sea.
+                int exitAt = 0;
+                float exitDist = float.MaxValue;
                 for (int i = 0; i < m; i++)
                 {
                     float d = Dist(xs[i], zs[i], exitX, exitZ);
-                    if (d < townD)
+                    if (d < exitDist)
                     {
-                        townD = d;
-                        town = i;
+                        exitDist = d;
+                        exitAt = i;
                     }
                 }
-                int limit = Math.Max(0, Math.Min(mouth - 1, town - (int)(4000f / 50f)));
+                // The spring stays 4 km (80 vertices of 50 m) above the exit; not the kHeadKeepVerts below.
+                int limit = Math.Max(0, Math.Min(mouth - 1, exitAt - (int)(4000f / 50f)));
                 int pick = -1;
                 float minGap = float.MaxValue;
                 int minAt = 0;
@@ -491,7 +499,7 @@ namespace RandomMap.Generation
                     first = 0;
                 }
                 // Move down to where the first 400 m fall at most 95 % of kRiverMaxGradeHead, down to 2 km above the outlet if need be.
-                int lowest = Math.Max(limit, Math.Min(m - 1, outlet) - 40);
+                int lowest = Math.Max(limit, Math.Min(m - 1, outlet) - kHeadKeepVerts);
                 while (first < lowest && !m_RvHollowHead)
                 {
                     int k = first;
@@ -516,7 +524,7 @@ namespace RandomMap.Generation
                         $"under the natural land; {land[first] - land[pick]:F0} m higher than where its water meets the land)");
                 }
                 // Further down, where a head lake fits (TryHeadLake); keep at least 2 km of river.
-                first = Math.Max(first, Math.Min(first + headSkip, m - 41));
+                first = Math.Max(first, Math.Min(first + headSkip, m - kHeadKeepVerts - 1));
             }
             else
             {
@@ -721,7 +729,7 @@ namespace RandomMap.Generation
 
 
         /// <summary>The valley's half-width per vertex (m_RvValleyW): the style's, narrower towards a spring.</summary>
-        private void ValleyWidths(bool hardGorge = false, bool valleyCatch = false)
+        private void ValleyWidths(bool hardGorge, bool valleyCatch)
         {
             m_RvValleyW = new float[m_RvCount];
             float styleScale = Clamp(m_P.m_ValleyWidth / 0.25f, 0.55f, 1.45f);

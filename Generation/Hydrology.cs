@@ -7,6 +7,10 @@ namespace RandomMap.Generation
     public sealed partial class TerrainGenerator
     {
         private const float kSourceSpacing = 700f;
+        /// <summary>The most (m) between a river's water sources: PlaceRiverSources' first gap, and the cap on every later one.</summary>
+        private const float kRiverSourceSpacing = 320f;
+        /// <summary>Water may rise this far back above m_ElevCap (deck - TerrainFitting.kElevClearance) under a bridge: the pair leaves 5 m below the deck.</summary>
+        private const float kBridgeFillSlack = 3f;
         private const float kMinSourceDepth = 1.5f;
         private const int kMaxSourcesPerLake = 3;
         private const float kWaterEps = 0.3f, kRiverBandPad = 40f, kCreekBandPad = 20f;
@@ -220,10 +224,11 @@ namespace RandomMap.Generation
                         // A railway or road in a cutting: the water must stay below the track, not the ground beside it.
                         basin.m_Floor = Math.Min(basin.m_Floor, m_CutFloor[c] + sea);
                     }
-                    // Under a bridge nothing may fill or flood above 5 m below the deck. Filling the clearance cut buried viaducts.
+                    // Under a bridge nothing may fill or flood above 5 m below the deck (m_ElevCap is deck - kElevClearance, TerrainFitting.cs,
+                    // plus kBridgeFillSlack). Filling the clearance cut buried viaducts.
                     if (m_ElevW[c] > 0.5f)
                     {
-                        basin.m_Floor = Math.Min(basin.m_Floor, m_ElevCap[c] + 3f + sea);
+                        basin.m_Floor = Math.Min(basin.m_Floor, m_ElevCap[c] + kBridgeFillSlack + sea);
                     }
                     if (basin.m_Floor < f0)
                     {
@@ -761,43 +766,21 @@ namespace RandomMap.Generation
         /// <summary>Distance (up to reach) to the closest cell with no planned water whose ground lies below level.</summary>
         private float DryBelowRadius(int cx, int cz, float level, float reach, float[] hy, float[] planned)
         {
-            int n = kCtrlRes;
-            int r = (int)(reach / kCtrlCell) + 1;
-            float best = reach + 10f;
-            for (int dz = -r; dz <= r; dz++)
-            {
-                int z = cz + dz;
-                if (z < 0 || z >= n)
-                {
-                    continue;
-                }
-                for (int dx = -r; dx <= r; dx++)
-                {
-                    int x = cx + dx;
-                    if (x < 0 || x >= n)
-                    {
-                        continue;
-                    }
-                    int i = z * n + x;
-                    if (hy[i] < level && planned[i] <= hy[i])
-                    {
-                        float d = (float)Math.Sqrt(dx * dx + dz * dz) * kCtrlCell;
-                        if (d < best)
-                        {
-                            best = d;
-                        }
-                    }
-                }
-            }
-            return best;
+            return NearestWhere(cx, cz, (int)(reach / kCtrlCell) + 1, reach + 10f, i => hy[i] < level && planned[i] <= hy[i]);
         }
 
         /// <summary>Distance to the closest cell outside this water body that lies below its level.</summary>
         private float SafeRadius(int cx, int cz, float level, float[] hy, float[] surface)
         {
+            return NearestWhere(cx, cz, (int)(560f / kCtrlCell), 560f, i => hy[i] < level && Math.Abs(surface[i] - level) > 0.01f);
+        }
+
+        /// <summary>The distance (m) from control cell (cx, cz) to the closest cell within `r` cells (a square) for which `test(index)` holds,
+        /// or `init` if none is closer. The callers differ in `r` (reach + 1 ring vs a fixed 560 m) and `init`.</summary>
+        private float NearestWhere(int cx, int cz, int r, float init, Func<int, bool> test)
+        {
             int n = kCtrlRes;
-            int r = (int)(560f / kCtrlCell);
-            float best = 560f;
+            float best = init;
             for (int dz = -r; dz <= r; dz++)
             {
                 int z = cz + dz;
@@ -812,8 +795,7 @@ namespace RandomMap.Generation
                     {
                         continue;
                     }
-                    int i = z * n + x;
-                    if (hy[i] < level && Math.Abs(surface[i] - level) > 0.01f)
+                    if (test(z * n + x))
                     {
                         float d = (float)Math.Sqrt(dx * dx + dz * dz) * kCtrlCell;
                         if (d < best)
@@ -839,7 +821,7 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            float spacing = 320f;
+            float spacing = kRiverSourceSpacing;
             float run = 1e9f;
             int sources = 0, first = -1;
             bool probePending = false;
@@ -870,7 +852,7 @@ namespace RandomMap.Generation
                         float off = m_RvW[i] + 150f;
                         m_Out.m_RiverProbes.Add(new[] { x, z, m_RvSurf[i] });
                         // Not where a bend of the river comes back within reach: that bank is its channel.
-                        foreach (float side in new[] { -1f, 1f })
+                        foreach (float side in kSides)
                         {
                             float bx = x - tz / tl * off * side, bz = z + tx / tl * off * side;
                             RiverSample near = SampleRiver(bx, bz);
@@ -907,7 +889,7 @@ namespace RandomMap.Generation
                 // Not over dry ground below the river's level (a lower lake hollow beside it), or it tops that lake up.
                 radius = Math.Max(15f, Math.Min(radius, DryBelowRadius(cx, cz, sea + surface - 0.3f, radius, hy, planned) - 10f));
                 run = 0f;
-                spacing = Math.Min(320f, 1.5f * radius);
+                spacing = Math.Min(kRiverSourceSpacing, 1.5f * radius);
                 probePending = sources++ % 2 == 0;
                 if (surface > 0f)
                 {

@@ -41,12 +41,7 @@ namespace RandomMap.Generation
             {
                 exitAt = m - 1;
             }
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                int a = path[i - 1], b = path[i];
-                along[i] = along[i - 1] + (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
-            }
+            float[] along = PathAlong(path, m);
             for (int i = 0; i < exitAt; i++)
             {
                 if (along[exitAt] - along[i] < 4000f)
@@ -107,12 +102,11 @@ namespace RandomMap.Generation
             {
                 return -1;
             }
-            float Step(int a, int b) => (a % n != b % n && a / n != b / n ? kDiag3 : 1f) * kTraceCell;
             int top = m - 1;
             float up = 0f;
             while (top > 0)
             {
-                up += Step(above[top - 1], above[top]);
+                up += PathStep(above[top - 1], above[top]);
                 if (up > 2500f)
                 {
                     break;
@@ -199,13 +193,13 @@ namespace RandomMap.Generation
                 int oc = above[j];
                 if (!InMap(-half + (oc % n + 0.5f) * kTraceCell, -half + (oc / n + 0.5f) * kTraceCell, 800f))
                 {
-                    return -1;
+                    continue;
                 }
                 // The fall below the outlet, down to the head at most (the head passed the steepness test itself).
                 float run = 0f, fall = 0f;
                 for (int q = j; q + 1 < m && run < 400f; q++)
                 {
-                    run += Step(above[q], above[q + 1]);
+                    run += PathStep(above[q], above[q + 1]);
                     fall = Math.Max(fall, h[oc] - h[above[q + 1]]);
                 }
                 if (fall / Math.Max(400f, run) > 0.9f * kRiverMaxGradeHead)
@@ -214,7 +208,7 @@ namespace RandomMap.Generation
                     {
                         Log($"river: hollow above the head left out: the course falls {fall:F0} m in {run:F0} m below its outlet");
                     }
-                    return -1;
+                    continue;
                 }
                 area = count * kTraceCell * kTraceCell;
                 depth = deepest;

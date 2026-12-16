@@ -33,6 +33,9 @@ namespace RandomMap.Systems
         /// <summary>The <see cref="s_Load"/> the build-order countdown was started in.</summary>
         private static int s_ArmedLoad;
 
+        /// <summary>Frames to wait after a load before the build orders it made are cleaned up.</summary>
+        private const int kBuildOrderFrames = 5;
+
         /// <summary>Frames until the build orders are cleaned up; -1 when idle. Set through <see cref="ArmCleanup"/>.</summary>
         private static int s_FramesToWait = -1;
 
@@ -89,7 +92,7 @@ namespace RandomMap.Systems
         public static void ArmCleanup()
         {
             s_ArmedLoad = s_Load;
-            s_FramesToWait = 5;
+            s_FramesToWait = kBuildOrderFrames;
         }
 
         /// <summary>

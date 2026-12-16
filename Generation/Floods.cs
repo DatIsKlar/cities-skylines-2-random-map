@@ -36,40 +36,29 @@ namespace RandomMap.Generation
                 }
             }
             // Neighbour offsets in the order of kDx/kDz (the order is part of the result).
-            int o0 = 1, o1 = -1, o2 = n, o3 = -n, o4 = n + 1, o5 = -n + 1, o6 = n - 1, o7 = -n - 1;
+            var off = new[] { 1, -1, n, -n, n + 1, -n + 1, n - 1, -n - 1 };
             while (heap.Count > 0)
             {
                 heap.Pop(out float _, out int c);
                 order[count++] = c;
                 int cz = c / n, cx = c - cz * n;
-                if (cx > 0 && cz > 0 && cx < n - 1 && cz < n - 1)
-                {
-                    int nb = c + o0;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o1;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o2;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o3;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o4;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o5;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o6;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    nb = c + o7;
-                    if (!done[nb]) { done[nb] = true; parent[nb] = c; heap.Push(h[nb], nb); }
-                    continue;
-                }
+                bool interior = cx > 0 && cz > 0 && cx < n - 1 && cz < n - 1;
                 for (int k = 0; k < 8; k++)
                 {
-                    int nx = cx + kDx[k], nz = cz + kDz[k];
-                    if (nx < 0 || nz < 0 || nx >= n || nz >= n)
+                    int nb;
+                    if (interior)
                     {
-                        continue;
+                        nb = c + off[k];
                     }
-                    int nb = nz * n + nx;
+                    else
+                    {
+                        int nx = cx + kDx[k], nz = cz + kDz[k];
+                        if (nx < 0 || nz < 0 || nx >= n || nz >= n)
+                        {
+                            continue;
+                        }
+                        nb = nz * n + nx;
+                    }
                     if (done[nb])
                     {
                         continue;

@@ -32,17 +32,7 @@ namespace RandomMap.Generation
             float sea = m_Req.m_SeaLevel;
 
             // Shared chamfer distances to fresh water and sea on the 1024 control grid (~10 ms).
-            var dFresh = new float[n * n];
-            var dSea = new float[n * n];
-            for (int i = 0; i < n * n; i++)
-            {
-                bool wet = m_Surface[i] > m_Hydro[i] + 0.15f;
-                bool isSea = wet && m_Surface[i] <= sea + 0.6f;
-                dFresh[i] = wet && !isSea ? 0f : float.MaxValue;
-                dSea[i] = isSea ? 0f : float.MaxValue;
-            }
-            Chamfer(dFresh, n, kCtrlCell);
-            Chamfer(dSea, n, kCtrlCell);
+            BuildFreshSeaDistances(0.15f, sea, out float[] dFresh, out float[] dSea);
 
             // Upsampled hardness grid (reuses fast 256-grid hardness evaluation).
             float[] hardGrid = BuildHardnessCtrlGrid(n);
@@ -141,7 +131,7 @@ namespace RandomMap.Generation
                     {
                         tierGrid[i] = 2; // large outcrop
                     }
-                    else if (riverBank >= ridge && riverBank >= rockyCoast)
+                    else if (riverBank >= ridge && riverBank >= rockyCoast && riverBank >= scree)
                     {
                         tierGrid[i] = 0; // small river boulder
                     }
@@ -164,7 +154,8 @@ namespace RandomMap.Generation
             }
             const float kRockStep = 22f; // jittered 22 m grid
             float cellArea = kCtrlCell * kCtrlCell;
-            float target = Clamp((float)(sumP * 0.16 * biomeScale), 3500f * biomeScale, kMaxProceduralRocks);
+            // prob[] already includes biomeScale, so sumP * 0.16 scales linearly with biomeScale (matching the floor).
+            float target = Clamp((float)(sumP * 0.16), 3500f * biomeScale, kMaxProceduralRocks);
             float expected = (float)(sumP * cellArea / (kRockStep * kRockStep));
             float keepFactor = expected > 1f ? Math.Min(1f, target / expected) : 1f;
 
@@ -206,17 +197,22 @@ namespace RandomMap.Generation
             Log($"procedural rocks: {m_Out.m_RockX.Count} placements (small {tierCounts[0]}, medium {tierCounts[1]}, large {tierCounts[2]})");
         }
 
+        private static void ClassifyRegion(RegionChoice reg, out bool arid, out bool desert, out bool alpine, out bool med, out bool trop)
+        {
+            arid = reg == RegionChoice.Desert || reg == RegionChoice.DryHills || reg == RegionChoice.Australian;
+            desert = reg == RegionChoice.Desert;
+            alpine = reg == RegionChoice.Alpine || reg == RegionChoice.Fjords || reg == RegionChoice.Subarctic || reg == RegionChoice.Highlands;
+            med = reg == RegionChoice.Mediterranean;
+            trop = reg == RegionChoice.Tropical || reg == RegionChoice.Subtropical;
+        }
+
         private void BuildPlayableSurfaceSplat(float[] dFresh, float[] dSea, float[] hardGrid, float sea)
         {
             int n = kCtrlRes;
             var splat = new byte[n * n * 4];
             RegionChoice reg = m_Out.m_Region;
             Biome b = m_Out.m_Biome;
-            bool arid = reg == RegionChoice.Desert || reg == RegionChoice.DryHills || reg == RegionChoice.Australian;
-            bool desert = reg == RegionChoice.Desert;
-            bool alpine = reg == RegionChoice.Alpine || reg == RegionChoice.Fjords || reg == RegionChoice.Subarctic || reg == RegionChoice.Highlands;
-            bool med = reg == RegionChoice.Mediterranean;
-            bool trop = reg == RegionChoice.Tropical || reg == RegionChoice.Subtropical;
+            ClassifyRegion(reg, out bool arid, out bool desert, out bool alpine, out bool med, out bool trop);
             float treeLine = b != null ? b.m_TreeLine : 550f;
             float northSign = b != null && b.m_South ? -1f : 1f;
             float[] forest = m_Out.m_Forest;
@@ -395,11 +391,7 @@ namespace RandomMap.Generation
 
             RegionChoice reg = m_Out.m_Region;
             Biome b = m_Out.m_Biome;
-            bool arid = reg == RegionChoice.Desert || reg == RegionChoice.DryHills || reg == RegionChoice.Australian;
-            bool desert = reg == RegionChoice.Desert;
-            bool alpine = reg == RegionChoice.Alpine || reg == RegionChoice.Fjords || reg == RegionChoice.Subarctic || reg == RegionChoice.Highlands;
-            bool med = reg == RegionChoice.Mediterranean;
-            bool trop = reg == RegionChoice.Tropical || reg == RegionChoice.Subtropical;
+            ClassifyRegion(reg, out bool arid, out bool desert, out bool alpine, out bool med, out bool trop);
             float treeLine = b != null ? b.m_TreeLine : 550f;
 
             var surfNoise = new Noise(m_Req.m_Seed ^ 0x5F1A7);
@@ -418,7 +410,7 @@ namespace RandomMap.Generation
                     float e1, e2, e3, e4;
                     if (Math.Abs(wx) < kHalf && Math.Abs(wz) < kHalf)
                     {
-                        // Average 4x4 block from playable 1024 splat (exact agreement inside ±7168 m).
+                        // One texel of the playable 1024 splat (exact agreement inside ±7168 m).
                         int px = Clamp((int)((wx + kHalf) / (2f * kHalf) * pn), 0, pn - 1);
                         int pz = Clamp((int)((wz + kHalf) / (2f * kHalf) * pn), 0, pn - 1);
                         int po = (pz * pn + px) * 4;

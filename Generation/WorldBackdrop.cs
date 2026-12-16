@@ -296,7 +296,7 @@ namespace RandomMap.Generation
                 {
                     breach[i] = Math.Max(0f, g[i] - targetH[i]);
                 }
-                FlareChamferVNotchScaled(breach, n, 0.34f, cell);
+                FlareVNotchScaled(breach, n, cell, _ => 0.34f);
                 for (int i = 0; i < total; i++)
                 {
                     breach[i] = g[i] > 0.4f ? Math.Min(breach[i] * keep[i], g[i] - 0.4f) : 0f;
@@ -378,24 +378,25 @@ namespace RandomMap.Generation
             return delta;
         }
 
-        private static void FlareChamferVNotchScaled(float[] breach, int n, float sideSlope, float cell)
+        /// <summary>Two-pass max-flare: each cell rises to its neighbours' value minus slopeAt(cell) * cell (x 1.414 on diagonals).</summary>
+        private static void FlareVNotchScaled(float[] v0, int n, float cell, Func<int, float> slopeAt)
         {
-            float sCard = sideSlope * cell, sDiag = sCard * kDiag;
             for (int z = 0; z < n; z++)
             {
                 int row = z * n;
                 for (int x = 0; x < n; x++)
                 {
                     int i = row + x;
-                    float v = breach[i];
-                    if (x > 0) v = Math.Max(v, breach[i - 1] - sCard);
+                    float sCard = slopeAt(i) * cell, sDiag = sCard * kDiag;
+                    float v = v0[i];
+                    if (x > 0) v = Math.Max(v, v0[i - 1] - sCard);
                     if (z > 0)
                     {
-                        v = Math.Max(v, breach[i - n] - sCard);
-                        if (x > 0) v = Math.Max(v, breach[i - n - 1] - sDiag);
-                        if (x + 1 < n) v = Math.Max(v, breach[i - n + 1] - sDiag);
+                        v = Math.Max(v, v0[i - n] - sCard);
+                        if (x > 0) v = Math.Max(v, v0[i - n - 1] - sDiag);
+                        if (x + 1 < n) v = Math.Max(v, v0[i - n + 1] - sDiag);
                     }
-                    breach[i] = v;
+                    v0[i] = v;
                 }
             }
             for (int z = n - 1; z >= 0; z--)
@@ -404,57 +405,16 @@ namespace RandomMap.Generation
                 for (int x = n - 1; x >= 0; x--)
                 {
                     int i = row + x;
-                    float v = breach[i];
-                    if (x + 1 < n) v = Math.Max(v, breach[i + 1] - sCard);
+                    float sCard = slopeAt(i) * cell, sDiag = sCard * kDiag;
+                    float v = v0[i];
+                    if (x + 1 < n) v = Math.Max(v, v0[i + 1] - sCard);
                     if (z + 1 < n)
                     {
-                        v = Math.Max(v, breach[i + n] - sCard);
-                        if (x + 1 < n) v = Math.Max(v, breach[i + n + 1] - sDiag);
-                        if (x > 0) v = Math.Max(v, breach[i + n - 1] - sDiag);
+                        v = Math.Max(v, v0[i + n] - sCard);
+                        if (x + 1 < n) v = Math.Max(v, v0[i + n + 1] - sDiag);
+                        if (x > 0) v = Math.Max(v, v0[i + n - 1] - sDiag);
                     }
-                    breach[i] = v;
-                }
-            }
-        }
-
-        private static void FlareHardnessVNotchScaled(float[] e, float[] hardGrid, int n, float cell)
-        {
-            for (int z = 0; z < n; z++)
-            {
-                int row = z * n;
-                for (int x = 0; x < n; x++)
-                {
-                    int i = row + x;
-                    float slope = 0.18f + 0.28f * hardGrid[i];
-                    float sCard = slope * cell, sDiag = sCard * kDiag;
-                    float v = e[i];
-                    if (x > 0) v = Math.Max(v, e[i - 1] - sCard);
-                    if (z > 0)
-                    {
-                        v = Math.Max(v, e[i - n] - sCard);
-                        if (x > 0) v = Math.Max(v, e[i - n - 1] - sDiag);
-                        if (x + 1 < n) v = Math.Max(v, e[i - n + 1] - sDiag);
-                    }
-                    e[i] = v;
-                }
-            }
-            for (int z = n - 1; z >= 0; z--)
-            {
-                int row = z * n;
-                for (int x = n - 1; x >= 0; x--)
-                {
-                    int i = row + x;
-                    float slope = 0.18f + 0.28f * hardGrid[i];
-                    float sCard = slope * cell, sDiag = sCard * kDiag;
-                    float v = e[i];
-                    if (x + 1 < n) v = Math.Max(v, e[i + 1] - sCard);
-                    if (z + 1 < n)
-                    {
-                        v = Math.Max(v, e[i + n] - sCard);
-                        if (x + 1 < n) v = Math.Max(v, e[i + n + 1] - sDiag);
-                        if (x > 0) v = Math.Max(v, e[i + n - 1] - sDiag);
-                    }
-                    e[i] = v;
+                    v0[i] = v;
                 }
             }
         }
@@ -488,7 +448,7 @@ namespace RandomMap.Generation
                     e[i] = Math.Min(18f + 26f * soft, 6.8f * strength * erod * a * sPow) * keep[i];
                 }
             });
-            FlareHardnessVNotchScaled(e, hardGrid, n, cell);
+            FlareVNotchScaled(e, n, cell, i => 0.18f + 0.28f * hardGrid[i]);
             for (int i = 0; i < e.Length; i++)
             {
                 e[i] = h[i] > 0.4f ? Math.Min(e[i] * keep[i], h[i] - 0.4f) : 0f;
@@ -517,110 +477,19 @@ namespace RandomMap.Generation
             }
             int total = n * n;
             float areaRatio = (cell / kCtrlCell) * (cell / kCtrlCell);
-            var iceAcc = new float[total];
-            bool anySnow = false;
-            for (int i = 0; i < total; i++)
-            {
-                float s = SmoothStep(snowLine - 60f, snowLine + 120f, h[i]);
-                if (s > 0.01f)
-                {
-                    iceAcc[i] = s * areaRatio;
-                    anySnow = true;
-                }
-            }
-            if (!anySnow)
+            var iceAcc = AccumulateIceFlux(h, parent, total, snowLine, areaRatio, 0.97f);
+            if (iceAcc == null)
             {
                 return;
-            }
-            int qt = BuildDrainOrder(parent, out int[] ord);
-            for (int k = 0; k < qt; k++)
-            {
-                int u = ord[k];
-                float ice = iceAcc[u];
-                if (ice <= 0f)
-                {
-                    continue;
-                }
-                int p = parent[u];
-                if (p >= 0)
-                {
-                    float ablate = h[p] < snowLine - 180f ? 0.97f : 1.0f;
-                    iceAcc[p] += ice * ablate;
-                }
             }
 
             float maxR = 154f / cell; // ~154 m half-width in grid cells
             int minAcc = Math.Max(4, (int)(22f / areaRatio));
-            var dist = new float[total];
-            var axisH = new float[total];
-            var axisW = new float[total];
-            bool anyAxis = false;
-            for (int i = 0; i < total; i++)
-            {
-                if (iceAcc[i] >= 18f && acc[i] >= minAcc && keep[i] > 0.18f && h[i] > 3f)
-                {
-                    dist[i] = 0f;
-                    axisH[i] = h[i];
-                    axisW[i] = SmoothStep(15f, 180f, iceAcc[i]);
-                    anyAxis = true;
-                }
-                else
-                {
-                    dist[i] = maxR + 2f;
-                }
-            }
-            if (!anyAxis)
+            if (!SeedGlacialAxes(iceAcc, acc, keep, h, total, minAcc, maxR, out float[] dist, out float[] axisH, out float[] axisW))
             {
                 return;
             }
-
-            const float aStep = 1f, bStep = 1.4142f;
-            for (int z = 0; z < n; z++)
-            {
-                int row = z * n;
-                for (int x = 0; x < n; x++)
-                {
-                    int i = row + x;
-                    float bd = dist[i];
-                    int src = -1;
-                    if (x > 0 && dist[i - 1] + aStep < bd) { bd = dist[i - 1] + aStep; src = i - 1; }
-                    if (z > 0)
-                    {
-                        if (dist[i - n] + aStep < bd) { bd = dist[i - n] + aStep; src = i - n; }
-                        if (x > 0 && dist[i - n - 1] + bStep < bd) { bd = dist[i - n - 1] + bStep; src = i - n - 1; }
-                        if (x < n - 1 && dist[i - n + 1] + bStep < bd) { bd = dist[i - n + 1] + bStep; src = i - n + 1; }
-                    }
-                    if (src >= 0 && bd <= maxR)
-                    {
-                        dist[i] = bd;
-                        axisH[i] = axisH[src];
-                        axisW[i] = axisW[src];
-                    }
-                }
-            }
-            for (int z = n - 1; z >= 0; z--)
-            {
-                int row = z * n;
-                for (int x = n - 1; x >= 0; x--)
-                {
-                    int i = row + x;
-                    float bd = dist[i];
-                    int src = -1;
-                    if (x < n - 1 && dist[i + 1] + aStep < bd) { bd = dist[i + 1] + aStep; src = i + 1; }
-                    if (z < n - 1)
-                    {
-                        if (dist[i + n] + aStep < bd) { bd = dist[i + n] + aStep; src = i + n; }
-                        if (x < n - 1 && dist[i + n + 1] + bStep < bd) { bd = dist[i + n + 1] + bStep; src = i + n + 1; }
-                        if (x > 0 && dist[i + n - 1] + bStep < bd) { bd = dist[i + n - 1] + bStep; src = i + n - 1; }
-                    }
-                    if (src >= 0 && bd <= maxR)
-                    {
-                        dist[i] = bd;
-                        axisH[i] = axisH[src];
-                        axisW[i] = axisW[src];
-                    }
-                }
-            }
+            ChamferGlacialAxes(dist, axisH, axisW, n, maxR);
 
             var gCut = new float[total];
             Parallel.For(1, n - 1, z =>

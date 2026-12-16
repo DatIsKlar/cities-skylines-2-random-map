@@ -11,6 +11,8 @@ internal static partial class Program
 {
     private const float kPlayableHalf = GenRequest.kPlayableHalf;
     private const float kPlayableSize = 2f * kPlayableHalf;
+    /// <summary>A point clamped 1 m inside the playable edge, so a sample taken there stays on the map.</summary>
+    private const float kClampInset = kPlayableHalf - 1f;
 
     /// <summary>
     /// Ground cells a source would flood outside its planned lake or river: cells within its radius, below its level,
@@ -122,6 +124,12 @@ internal static partial class Program
         foreach (string line in File.ReadAllLines(path))
         {
             string[] f = line.Split('\t');
+            // Fields each row type reads (f[1]..f[n]); a short row is a clear error, not an IndexOutOfRangeException.
+            int fields = f[0] switch { "sea" or "hilliness" or "water" => 1, "range" => 2, "seg" => 8, _ => 0 };
+            if (f.Length <= fields)
+            {
+                throw new ArgumentException($"{path}: '{f[0]}' row has {f.Length - 1} field(s), needs at least {fields}");
+            }
             switch (f[0])
             {
                 case "sea": req.m_SeaLevel = float.Parse(f[1], ci); break;

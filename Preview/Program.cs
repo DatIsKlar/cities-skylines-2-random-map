@@ -165,7 +165,7 @@ internal static partial class Program
                 {
                     float x = dres.m_RiverLineX[i], z = dres.m_RiverLineZ[i];
                     if (i > 0) al += (float)Math.Sqrt((x - dres.m_RiverLineX[i - 1]) * (x - dres.m_RiverLineX[i - 1]) + (z - dres.m_RiverLineZ[i - 1]) * (z - dres.m_RiverLineZ[i - 1]));
-                    bool inmap = Math.Abs(x) < 7168f && Math.Abs(z) < 7168f;
+                    bool inmap = Math.Abs(x) < kPlayableHalf && Math.Abs(z) < kPlayableHalf;
                     float fin = inmap ? Sample(dres, x, z) - dsea : float.NaN, bank = float.NaN;
                     if (inmap && i > 0 && i + 1 < m)
                     {
@@ -178,7 +178,7 @@ internal static partial class Program
                             float top = float.MinValue;
                             for (float off = 30f; off <= 150f; off += 30f)
                             {
-                                float qx = Math.Clamp(x - tz / tl * (hw + off) * side, -7167f, 7167f), qz = Math.Clamp(z + tx / tl * (hw + off) * side, -7167f, 7167f);
+                                float qx = Math.Clamp(x - tz / tl * (hw + off) * side, -kClampInset, kClampInset), qz = Math.Clamp(z + tx / tl * (hw + off) * side, -kClampInset, kClampInset);
                                 top = Math.Max(top, Sample(dres, qx, qz) - dsea);
                             }
                             bank = Math.Min(bank, top);
@@ -207,7 +207,7 @@ internal static partial class Program
             {
                 for (int xi = 0; xi < 512; xi++)
                 {
-                    bw.Write(Sample(dres, -7168f + (xi + 0.5f) * 28f, -7168f + (zi + 0.5f) * 28f) - dsea);
+                    bw.Write(Sample(dres, -kPlayableHalf + (xi + 0.5f) * 28f, -kPlayableHalf + (zi + 0.5f) * 28f) - dsea);
                 }
             }
         }
@@ -220,7 +220,7 @@ internal static partial class Program
             float cx = dres.m_RiverLineX[k0], cz = dres.m_RiverLineZ[k0];
             string[] env = (Environment.GetEnvironmentVariable("CROP") ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (env.Length == 2) { cx = float.Parse(env[0], cid); cz = float.Parse(env[1], cid); }
-            float step = 14336f / dres.m_Resolution;
+            float step = kPlayableSize / dres.m_Resolution;
             using (var fs = new FileStream(args[1] + ".crop", FileMode.Create))
             using (var bw = new BinaryWriter(fs))
             {
@@ -256,13 +256,13 @@ internal static partial class Program
             return 0;
         }
         int hn = hres.m_HydroResolution;
-        float hcell = 14336f / hn;
+        float hcell = kPlayableSize / hn;
         int points = args.Length > hb ? int.Parse(args[hb], cih) : 12;
         int every = args.Length > hb + 1 ? int.Parse(args[hb + 1], cih) : 1;
         for (int i = 0; i < Math.Min(points, hres.m_RiverLineX.Length); i += every)
         {
             float x = hres.m_RiverLineX[i], z = hres.m_RiverLineZ[i];
-            int c = Math.Clamp((int)((z + 7168f) / hcell), 0, hn - 1) * hn + Math.Clamp((int)((x + 7168f) / hcell), 0, hn - 1);
+            int c = Math.Clamp((int)((z + kPlayableHalf) / hcell), 0, hn - 1) * hn + Math.Clamp((int)((x + kPlayableHalf) / hcell), 0, hn - 1);
             float g = Sample(hres, x, z) - hreq.m_SeaLevel;
             float w = hres.m_WaterSurface[c] > -1e6f ? hres.m_WaterSurface[c] - hreq.m_SeaLevel : float.NaN;
             float near = float.MaxValue;
@@ -366,15 +366,31 @@ internal static partial class Program
                     if (c - sreq.m_SeaLevel > 150f) up150++;
                     if (c - sreq.m_SeaLevel > 400f) up400++;
                 }
+            if (land == 0)
+            {
+                Console.WriteLine($"{st} {sreq.m_Seed} ({sres.m_Recipe}): no land");
+                continue;
+            }
             Console.WriteLine($"{st} {sreq.m_Seed} ({sres.m_Recipe}): flat (<10%) {100.0 * flat / land:F0}% | steeper than 50% {100.0 * s50 / land:F1}%, 100% {100.0 * s100 / land:F1}%, 150% {100.0 * s150 / land:F1}% | above 150 m {100.0 * up150 / land:F0}%, above 400 m {100.0 * up400 / land:F0}% | highest {top:F0} m");
         }
         return 0;
+    }
+
+    /// <summary>A seed argument; anything else is an argument error (exit 2), not an uncaught FormatException.</summary>
+    private static int ParseSeedArg(string text)
+    {
+        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seed))
+        {
+            throw new ArgumentException($"bad seed '{text}'");
+        }
+        return seed;
     }
 
     private static int CmdResources(string[] args)
     {
         // resources <style> <seed...>: deposits at the richest base maps' amounts (oil 7.55e7, ore 6.73e7) and a
         // poor one; how much of the target the game's scaling reaches.
+        if (args.Length < 2) throw new ArgumentException("usage: resources <style> <seed...>");
         MapStyle rst = Enum.Parse<MapStyle>(args[1], true);
         foreach (float cells in new[] { 7550f, 1400f })
         {
@@ -382,7 +398,7 @@ internal static partial class Program
             {
                 GenRequest rreq = SyntheticRequest();
                 rreq.m_Style = rst;
-                rreq.m_Seed = int.Parse(args[a], CultureInfo.InvariantCulture);
+                rreq.m_Seed = ParseSeedArg(args[a]);
                 rreq.m_WorldResolution = 0;
                 rreq.m_OwnConnections = true; rreq.m_ChooseStart = true; rreq.m_StartTileCount = Math.Max(1, rreq.m_StartAreas.Count); rreq.m_Constraints.Clear();
                 rreq.m_OreCells = cells;
@@ -424,12 +440,12 @@ internal static partial class Program
         {
             GenRequest creq = SyntheticRequest();
             creq.m_Style = MapStyle.Archipelago;
-            creq.m_Seed = int.Parse(sd, CultureInfo.InvariantCulture);
+            creq.m_Seed = ParseSeedArg(sd);
             creq.m_WorldResolution = 0;
             creq.m_OwnConnections = true; creq.m_ChooseStart = true; creq.m_StartTileCount = 9; creq.m_Constraints.Clear();
             GenResult cres = TerrainGenerator.Generate(creq);
             int n = cres.m_HydroResolution;
-            float cell = 14336f / n;
+            float cell = kPlayableSize / n;
             // Label islands (dry cells above sea, 4-connected).
             var label = new int[n * n];
             int islands = 0;
@@ -437,7 +453,7 @@ internal static partial class Program
             for (int i = 0; i < n * n; i++)
             {
                 float g0 = Sample(cres, -kPlayableHalf + (i % n + 0.5f) * cell, -kPlayableHalf + (i / n + 0.5f) * cell);
-                if (label[i] != 0 || g0 < creq.m_SeaLevel || (cres.m_WaterSurface[i] > float.MinValue / 2 && cres.m_WaterSurface[i] > g0)) continue;
+                if (label[i] != 0 || g0 < creq.m_SeaLevel || (cres.m_WaterSurface[i] > -1e6f && cres.m_WaterSurface[i] > g0)) continue;
                 islands++;
                 int size = 0;
                 var q = new Queue<int>();
@@ -456,7 +472,7 @@ internal static partial class Program
                         int nb = nz * n + nx;
                         if (label[nb] != 0) continue;
                         float g = Sample(cres, -kPlayableHalf + (nx + 0.5f) * cell, -kPlayableHalf + (nz + 0.5f) * cell);
-                        if (g < creq.m_SeaLevel || (cres.m_WaterSurface[nb] > float.MinValue / 2 && cres.m_WaterSurface[nb] > g)) continue;
+                        if (g < creq.m_SeaLevel || (cres.m_WaterSurface[nb] > -1e6f && cres.m_WaterSurface[nb] > g)) continue;
                         label[nb] = islands;
                         q.Enqueue(nb);
                     }
@@ -470,6 +486,7 @@ internal static partial class Program
             foreach (int a in big)
             {
                 float best = float.MaxValue, bestDepth = 0f;
+                // Every third cell only: a gap narrower than the sampling can be missed, so the widths are approximate.
                 for (int i = 0; i < n * n; i += 3)
                 {
                     if (label[i] != a) continue;
@@ -484,7 +501,7 @@ internal static partial class Program
                             if (x < 0 || z < 0 || x >= n || z >= n) break;
                             int c = z * n + x;
                             if (label[c] == a) { deepest = 0f; continue; }
-                            float g = Sample(cres, -7168f + (x + 0.5f) * cell, -7168f + (z + 0.5f) * cell);
+                            float g = Sample(cres, -kPlayableHalf + (x + 0.5f) * cell, -kPlayableHalf + (z + 0.5f) * cell);
                             if (label[c] != 0 && big.Contains(label[c]))
                             {
                                 float len = st * cell;
@@ -527,19 +544,20 @@ internal static partial class Program
             }
             else if (args[i] == "--constraints")
             {
+                if (i + 1 >= args.Length) throw new ArgumentException("--constraints needs a file name");
                 constraintFile = args[++i];
             }
             else if (args[i] == "all")
             {
                 styles.AddRange(new[] { MapStyle.Island, MapStyle.Archipelago, MapStyle.Coast, MapStyle.RiverValley, MapStyle.Mountains, MapStyle.Lakes });
             }
-            else if (!char.IsDigit(args[i][0]) && Enum.TryParse(args[i], true, out MapStyle s))
+            else if (args[i].Length > 0 && !char.IsDigit(args[i][0]) && Enum.TryParse(args[i], true, out MapStyle s))
             {
                 styles.Add(s);
             }
             else
             {
-                seeds.Add(int.Parse(args[i], CultureInfo.InvariantCulture));
+                seeds.Add(ParseSeedArg(args[i]));
             }
         }
         if (styles.Count == 0 && specJobs.Count == 0) styles.Add(MapStyle.Island);
@@ -548,31 +566,29 @@ internal static partial class Program
 
         foreach ((MapStyle style, int seed) in renderJobs)
         {
+            // MIX="sea=Island ..." as before, or Style:seed[:mix] specs as arguments. Without --own the vanilla constraints
+            // stay (not the sweep's map); with --own it is the sweep's request except the world map (kept) and TreeTarget 200000.
+            MapSpec rspec = seedMix.TryGetValue((style, seed), out string rmix) ? MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture), rmix) : MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture));
+            GenRequest req = rspec.BuildRequest(new MapSpecOptions { Own = own, FlatWorld = false, TreeTarget = own ? 200000 : -1, ConstraintsFile = constraintFile });
+            var sw = Stopwatch.StartNew();
+            GenResult res = TerrainGenerator.Generate(req);
+            Console.WriteLine($"== {style} seed {seed}: {sw.ElapsedMilliseconds} ms");
+            Console.WriteLine(rspec.HashLine(res) + (own ? "" : " (no --own: not the sweep's map)"));
+            string dumpNet = Environment.GetEnvironmentVariable("DUMP_NET");
+            if (dumpNet != null)
             {
-                // MIX="sea=Island ..." as before, or Style:seed[:mix] specs as arguments. Without --own the vanilla constraints
-                // stay (not the sweep's map); with --own it is the sweep's request except the world map (kept) and TreeTarget 200000.
-                MapSpec rspec = seedMix.TryGetValue((style, seed), out string rmix) ? MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture), rmix) : MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture));
-                GenRequest req = rspec.BuildRequest(new MapSpecOptions { Own = own, FlatWorld = false, TreeTarget = own ? 200000 : -1, ConstraintsFile = constraintFile });
-                var sw = Stopwatch.StartNew();
-                GenResult res = TerrainGenerator.Generate(req);
-                Console.WriteLine($"== {style} seed {seed}: {sw.ElapsedMilliseconds} ms");
-                Console.WriteLine(rspec.HashLine(res) + (own ? "" : " (no --own: not the sweep's map)"));
-                string dumpNet = Environment.GetEnvironmentVariable("DUMP_NET");
-                if (dumpNet != null)
+                foreach (PlannedNet net in res.m_Planned)
                 {
-                    foreach (PlannedNet net in res.m_Planned)
-                    {
-                        if (net.m_Kind.ToString() != dumpNet) continue;
-                        for (int k = 0; k < net.Count; k++)
-                            Console.WriteLine($"   pt {k,3} ({net.m_X[k],6:F0},{net.m_Z[k],6:F0}) y {net.m_Y[k] - req.m_SeaLevel,7:F1} ground {net.m_Y[k] - net.m_Elevation[k] - req.m_SeaLevel,7:F1} e {net.m_Elevation[k],6:F1} mode {net.m_Mode[k]}");
-                    }
+                    if (net.m_Kind.ToString() != dumpNet) continue;
+                    for (int k = 0; k < net.Count; k++)
+                        Console.WriteLine($"   pt {k,3} ({net.m_X[k],6:F0},{net.m_Z[k],6:F0}) y {net.m_Y[k] - req.m_SeaLevel,7:F1} ground {net.m_Y[k] - net.m_Elevation[k] - req.m_SeaLevel,7:F1} e {net.m_Elevation[k],6:F1} mode {net.m_Mode[k]}");
                 }
-                foreach (string line in res.m_Log) Console.WriteLine("   " + line);
-                if (Environment.GetEnvironmentVariable("DUMP_PONDS") == "1") DumpPonds(res, req.m_SeaLevel);
-                string path = Path.Combine(outDir, rspec.FileStem() + ".png");
-                Render(req, res, path);
-                Console.WriteLine("   -> " + path);
             }
+            foreach (string line in res.m_Log) Console.WriteLine("   " + line);
+            if (Environment.GetEnvironmentVariable("DUMP_PONDS") == "1") DumpPonds(res, req.m_SeaLevel);
+            string path = Path.Combine(outDir, rspec.FileStem() + ".png");
+            Render(req, res, path);
+            Console.WriteLine("   -> " + path);
         }
         return 0;
     }
@@ -592,7 +608,7 @@ internal static partial class Program
             for (int x = 0; x < n; x++)
             {
                 int c = z * n + x;
-                float g = Sample(res, -7168f + (x + 0.5f) * cell, -7168f + (z + 0.5f) * cell);
+                float g = Sample(res, -kPlayableHalf + (x + 0.5f) * cell, -kPlayableHalf + (z + 0.5f) * cell);
                 if (g < seaLevel - 0.2f && res.m_WaterSurface[c] < g) belowSea++;
             }
         Console.WriteLine($"   dry cells below sea level: {belowSea}");
@@ -617,25 +633,36 @@ internal static partial class Program
             }
             if (count < 4) continue;
             LakeSource l = res.m_Lakes[owner[start]];
-            Console.WriteLine($"   pond {count * cell * cell / 1e6f:F3} km2 at ({-7168f + (sx / count + 0.5f) * cell:F0},{-7168f + (sz / count + 0.5f) * cell:F0}) from source #{owner[start]} at ({l.m_X:F0},{l.m_Z:F0}) level {l.m_Level:F1} radius {l.m_Radius:F0}");
+            Console.WriteLine($"   pond {count * cell * cell / 1e6f:F3} km2 at ({-kPlayableHalf + (sx / count + 0.5f) * cell:F0},{-kPlayableHalf + (sz / count + 0.5f) * cell:F0}) from source #{owner[start]} at ({l.m_X:F0},{l.m_Z:F0}) level {l.m_Level:F1} radius {l.m_Radius:F0}");
         }
     }
 
     // ------------------------------------------------------------------ rendering
+
+    /// <summary>Every (resolution / P)-th height in both directions: the P x P grid the renders shade.</summary>
+    private static float[] DownsampleHeights(GenResult res, int P)
+    {
+        int f = res.m_Resolution / P;
+        var h = new float[P * P];
+        for (int z = 0; z < P; z++)
+        {
+            for (int x = 0; x < P; x++)
+            {
+                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
+            }
+        }
+        return h;
+    }
 
     private static void Render(GenRequest req, GenResult res, string path)
     {
         const int P = 1024;
         const int W = P + 512;
         var img = new byte[W * P * 3];
-        int f = res.m_Resolution / P;
-        var h = new float[P * P];
-        for (int z = 0; z < P; z++)
-            for (int x = 0; x < P; x++)
-                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
+        float[] h = DownsampleHeights(res, P);
 
         float sea = req.m_SeaLevel;
-        float cell = 14336f / P;
+        float cell = kPlayableSize / P;
         for (int z = 0; z < P; z++)
         {
             for (int x = 0; x < P; x++)
@@ -754,17 +781,9 @@ internal static partial class Program
     {
         const int P = 512, W = 2 * P;
         var img = new byte[W * W * 3];
-        int f = res.m_Resolution / P;
-        var h = new float[P * P];
-        for (int z = 0; z < P; z++)
-        {
-            for (int x = 0; x < P; x++)
-            {
-                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
-            }
-        }
+        float[] h = DownsampleHeights(res, P);
         int hn = res.m_HydroResolution;
-        float cell = 14336f / P;
+        float cell = kPlayableSize / P;
         int cr = GenResult.kCellResolution;
         for (int panel = 0; panel < 4; panel++)
         {
@@ -808,12 +827,8 @@ internal static partial class Program
     {
         const int P = 2048;
         var img = new byte[P * P * 3];
-        int f = res.m_Resolution / P;
-        var h = new float[P * P];
-        for (int z = 0; z < P; z++)
-            for (int x = 0; x < P; x++)
-                h[z * P + x] = res.m_Heights[(z * f) * res.m_Resolution + x * f];
-        float cell = 14336f / P;
+        float[] h = DownsampleHeights(res, P);
+        float cell = kPlayableSize / P;
         for (int z = 0; z < P; z++)
         {
             for (int x = 0; x < P; x++)
@@ -833,8 +848,8 @@ internal static partial class Program
         bool kinds = res.m_Biome != null && res.m_TreeKind.Count == res.m_TreeX.Count;
         for (int i = 0; i < res.m_TreeX.Count; i++)
         {
-            int px = (int)((res.m_TreeX[i] + 7168f) / 14336f * P);
-            int pz = (int)((res.m_TreeZ[i] + 7168f) / 14336f * P);
+            int px = (int)((res.m_TreeX[i] + kPlayableHalf) / kPlayableSize * P);
+            int pz = (int)((res.m_TreeZ[i] + kPlayableHalf) / kPlayableSize * P);
             if (px < 0 || pz < 0 || px >= P || pz >= P) continue;
             var c = kinds ? cols[res.m_TreeKind[i] % cols.Length] : Lerp((0.1f, 0.5f, 0.1f), (0.8f, 0.5f, 0.1f), res.m_TreeSpecies[i]);
             Put(img, P, px, P - 1 - pz, c);
@@ -849,7 +864,7 @@ internal static partial class Program
         Console.WriteLine("   -> " + path);
     }
 
-    private static int ToPx(float v) => (int)((v + 7168f) / 14336f * 1024f);
+    private static int ToPx(float v) => (int)((v + kPlayableHalf) / kPlayableSize * 1024f);
 
     private static float Shade(float[] h, int n, int x, int z, float cell)
     {
