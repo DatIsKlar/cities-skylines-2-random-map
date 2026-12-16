@@ -28,11 +28,6 @@ namespace RandomMap.Generation
         public const string NoBankCapLine = "no-bank-cap-line";
         public const string NoTorrentHeadStep = "no-torrent-head-step";
         public const string NoBucketFlood = "no-bucket-flood";
-        public const string HydroBase = "hydrobase";
-        public const string HydroKeepErosion = "hydrobase-erosion";
-        // Parked A1b sub-flags (reports/closed/A1b plan 2026-12-10.md), all only read with hydrobase on.
-        public const string HbShore = "hb-shore";
-        public const string HbLakes = "hb-lakes";
         // Rail routing (reports/closed/Rail routing items 2+6 2026-12-10.md; rail-valley-cost default since 2026-12-15).
         public const string NoRailValleyCost = "no-rail-valley-cost";
         public const string NoRailTunnelCross = "no-rail-tunnel-cross";
@@ -55,9 +50,7 @@ namespace RandomMap.Generation
         public const string NoFertileFallback = "no-fertile-fallback";
         // Short-river terminal lake retries (reports/closed/Erosion images + D5 2026-12-10.md), default since 2026-12-10.
         public const string NoTlShortRivers = "no-tl-short-rivers";
-        // Retry restore and exit-own-level (reports/closed/Full audit 2026-12-10.md): retry-restore-all and narrow exit-own-level default since 2026-12-11,
-        // wide exit-own-level stays opt-in.
-        public const string NoRetryRestoreAll = "no-retry-restore-all";
+        // Retry restore and exit-own-level (reports/closed/Full audit 2026-12-10.md): wide exit-own-level stays opt-in.
         public const string ExitOwnLevel = "exit-own-level";
         public const string NoExitOwnLevelNarrow = "no-exit-own-level-narrow";
         // Independent custom-mix RNG streams (reports/closed/Full audit 2026-12-10.md), default since 2026-12-11.
@@ -90,54 +83,39 @@ namespace RandomMap.Generation
         public const string NoRouteWaterAvoid = "no-route-water-avoid";
         public const string NoRoadBridgeCost = "no-road-bridge-cost";
         public const string NoRailBridgeLimit = "no-rail-bridge-limit";
-        /// <summary>Old ENABLE names (opt-in until 2026-12-09, now the default behaviour): still accepted, no effect (the generator never
-        /// reads them), so old autotest lines / mix strings keep working. <see cref="LegacyNoOp"/> tells callers to log a note.</summary>
-        public const string LegacyBluffFadeLong = "bluff-fade-long";
-        public const string LegacyBankCapLine = "bank-cap-line";
-        public const string LegacyTorrentHeadStep = "torrent-head-step";
-        public const string LegacyBucketFlood = "bucket-flood";
-        // Opt-in until 2026-12-10, default since (switch off with the matching no-*):
-        public const string LegacyCreekSeaAvoid = "creek-sea-avoid";
-        public const string LegacyCreekSeaDrain = "creek-sea-drain";
-        public const string LegacyRailTunnelCross = "rail-tunnel-cross";
-        public const string LegacyPillarFallback = "pillar-fallback";
-        public const string LegacyErosionSmooth = "erosion-smooth";
-        public const string LegacyRiverEdgeBend = "river-edge-bend";
-        public const string LegacyDryBelowSeaRaise = "dry-below-sea-raise";
-        public const string LegacyTlShortRivers = "tl-short-rivers";
-        public const string LegacyFertileFallback = "fertile-fallback";
-        public const string LegacyRoadTunnelCross = "road-tunnel-cross";
-        public const string LegacySpringHighPick = "spring-high-pick";
-        public const string LegacyLakeHeadFix = "lake-head-fix";
-        // Opt-in until 2026-12-11, default since:
-        public const string LegacyRetryRestoreAll = "retry-restore-all";
-        public const string LegacyExitOwnLevelNarrow = "exit-own-level-narrow";
-        public const string LegacyMixOwnStreams = "mix-own-streams";
-        // Opt-in until 2026-12-15 (Phases 5-9 + 11), default since (switch off with no-*):
-        public const string LegacyRailValleyCost = "rail-valley-cost";
-        public const string LegacyRouteLakes = "route-lakes";
-        public const string LegacyRouteFilled = "route-filled";
-        public const string LegacyHardnessErosion = "hardness-erosion";
-        public const string LegacyHardnessResources = "hardness-resources";
-        public const string LegacyHardnessGorge = "hardness-gorge";
-        public const string LegacySlopeDiffusion = "slope-diffusion";
-        public const string LegacyValleyCatchment = "valley-catchment";
-        public const string LegacyAlluvialFans = "alluvial-fans";
-        public const string LegacyTalusScree = "talus-scree";
-        public const string LegacyReliefRanges = "relief-ranges";
-        public const string LegacyReliefBasins = "relief-basins";
-        public const string LegacyReliefEscarpments = "relief-escarpments";
-        public const string LegacyCoastMouths = "coast-mouths";
-        public const string LegacyCoastHeadlands = "coast-headlands";
-        public const string LegacyCoastRias = "coast-rias";
-        public const string LegacyCoastArchipelago = "coast-archipelago";
-        public const string LegacyClimateStreams = "climate-streams";
-        public const string LegacyClimateDesert = "climate-desert";
-        public const string LegacyClimateGlacial = "climate-glacial";
-        public const string LegacyFloodplainMeanders = "floodplain-meanders";
-        public const string LegacyRouteWaterAvoid = "route-water-avoid";
-        public const string LegacyRoadBridgeCost = "road-bridge-cost";
-        public const string LegacyRailBridgeLimit = "rail-bridge-limit";
+        // Post-Phase-11 polish (Track 1, 2026-12-15): world backdrop & border forest fade, default since 2026-12-15.
+        public const string NoWorldBackdrop = "no-world-backdrop";
+        public const string NoBorderForestFade = "no-border-forest-fade";
+        // Post-Phase-11 polish (Track 3, 2026-12-15): procedural rocks & painted terrain surfaces, default since 2026-12-15.
+        public const string NoProceduralRocks = "no-procedural-rocks";
+        public const string NoPaintedSurfaces = "no-painted-surfaces";
+        // Post-Phase-11 polish (Track 4, 2026-12-16): routing & coastal lagoon polish, default since 2026-12-16.
+        public const string NoRoutePolish = "no-route-polish";
+        public const string NoCoastLagoons = "no-coast-lagoons";
+
+        /// <summary>
+        /// Retired ENABLE names (and removed no-retry-restore-all) that are now default behaviour. Kept out of
+        /// <see cref="Known"/> so they consume zero <see cref="GenRequest"/> flag-read bit slots while still being
+        /// accepted as logged no-ops by old autotest lines and scripts.
+        /// </summary>
+        private static readonly HashSet<string> s_LegacyNoOps = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "bluff-fade-long", "bank-cap-line", "torrent-head-step", "bucket-flood",
+            "creek-sea-avoid", "creek-sea-drain", "rail-tunnel-cross", "pillar-fallback",
+            "erosion-smooth", "river-edge-bend", "dry-below-sea-raise", "tl-short-rivers",
+            "fertile-fallback", "road-tunnel-cross", "spring-high-pick", "lake-head-fix",
+            "retry-restore-all", "no-retry-restore-all", "exit-own-level-narrow", "mix-own-streams",
+            "rail-valley-cost", "route-lakes", "route-filled",
+            "hardness-erosion", "hardness-resources", "hardness-gorge",
+            "slope-diffusion", "valley-catchment", "alluvial-fans", "talus-scree",
+            "relief-ranges", "relief-basins", "relief-escarpments",
+            "coast-mouths", "coast-headlands", "coast-rias", "coast-archipelago",
+            "climate-streams", "climate-desert", "climate-glacial", "floodplain-meanders",
+            "route-water-avoid", "road-bridge-cost", "rail-bridge-limit",
+            "world-backdrop", "border-forest-fade",
+            "procedural-rocks", "painted-surfaces",
+            "route-polish", "coast-lagoons",
+        };
 
         public sealed class Info
         {
@@ -167,9 +145,6 @@ namespace RandomMap.Generation
             new Info { Name = NoBankCapLine, Description = "FA (default since 2026-12-09) off: low-bank water cap samples natural ground at {70,90,120,180,240} m only (no channel line) and lowers the water at most 8 m (not 12 m): river-spills at spring heads and wide reaches return" },
             new Info { Name = NoTorrentHeadStep, Description = "torrent-head-step (default since 2026-12-09) off: a creek bed that falls steeper than 4.5 % over 50 m within 300 m of its spring keeps its spring (a small source runs dry over such a step)" },
             new Info { Name = NoBucketFlood, Description = "bucket-flood (default since 2026-12-09) off: breach floods (Erosion DrainGrid, TraceRiver) use the exact binary heap instead of the 1 cm bucket queue (slower; parent[] order within 1 cm of height differs)" },
-            new Info { Name = HydroBase, Enables = true, Description = "Parked stream-power base prototype (reports/closed/A1 prototype 2026-12-09.md): base terrain = steady-state stream power on the flow tree (HydroBase.cs), uplift from the noise land; the erosion stage is skipped (opt-in, offline experiment)" },
-            new Info { Name = HbShore, Enables = true, Description = "A1b step 1 (needs hydrobase): cells draining straight into the sea keep at least their noise-land height (no -500 m delta wall at cliff coasts, no sea-level roots)" },
-            new Info { Name = HbLakes, Enables = true, Description = "A1b step 2 (needs hydrobase): lake bowls are flat nodes in the flow tree (flood on the bowled land, lake cells at their outlet's height)" },
             new Info { Name = NoRailValleyCost, Description = "DEFAULT since 2026-12-15, this switch restores the old behaviour. Was: Rail routing item 2 (rail-valley-cost): route search bump term follows OptimalProfile bridge cost" },
             new Info { Name = NoRailTunnelCross, Description = "DEFAULT since 2026-12-10, this switch restores the old behaviour. Was: Rail routing item 2b (profile cost): a rail bridge above 10 m costs more per metre, so the profile tunnels deep crossings it used to bridge (opt-in; combine with or without rail-valley-cost)" },
             new Info { Name = NoRoadTunnelCross, Description = "DEFAULT since 2026-12-10, this switch restores the old behaviour. Was: Road tunnel lever (twin of the rail crossover): a road bridge above ~10 m costs more per metre in the profile search, so the profile dips lower and tunnels the ridges instead of bridging deep valleys high up" },
@@ -184,8 +159,6 @@ namespace RandomMap.Generation
             new Info { Name = NoDryBelowSeaRaise, Description = "DEFAULT since 2026-12-10, this switch restores the old behaviour. Was: Small fix D2: after Hydrology, dry land below sea level that no sea water touches is raised to sea + 0.3 m (dry-below-sea findings; opt-in)" },
             new Info { Name = NoFertileFallback, Description = "DEFAULT since 2026-12-10, this switch restores the old behaviour. Was: Small fix D3: when the fertility field sums to under 50, one fertile region is placed on the flattest low land (resource-missing: fertile; opt-in)" },
             new Info { Name = NoTlShortRivers, Description = "DEFAULT since 2026-12-10, this switch restores the old behaviour. Was: D5: river into a lake asked for and no lake fits the river picked: a river that rises on the map may end in a lake too, and the other streams (up to three, heaviest first) are tried before giving up (opt-in)" },
-            new Info { Name = HydroKeepErosion, Enables = true, Description = "With hydrobase: keep the erosion stage (BuildErosion) anyway" },
-            new Info { Name = NoRetryRestoreAll, Legacy = true, Description = "LEGACY NO-OP: the buggy prefix-only snapshot path was removed; full retry restore is always active" },
             new Info { Name = ExitOwnLevel, Enables = true, Description = "Audit V17: a river leaving the map at its own level is lowered at most 5 m by the minimum grade, instead of as far as sea level (long flat rivers ran out in a deep canyon) (opt-in)" },
             new Info { Name = NoExitOwnLevelNarrow, Description = "DEFAULT since 2026-12-11, this switch restores the old behaviour. Was: Narrow exit-own-level: the 5 m limit applies only when the minimum grade asks for an exit below sea level (the old code then clamps to sea level and digs a canyon); rivers lowered further but staying above sea level are unchanged. No effect with exit-own-level on" },
             new Info { Name = NoMixOwnStreams, Description = "DEFAULT since 2026-12-11, this switch restores the old behaviour. Was: Audit V13: Surprise / Custom maps roll sea, land, river and lakes from a random stream each, so changing one part keeps the others' rolls for a seed (without it one shared stream: another sea type re-rolls the land, river, lakes and warp)" },
@@ -211,49 +184,12 @@ namespace RandomMap.Generation
             new Info { Name = NoRouteWaterAvoid, Description = "DEFAULT since 2026-12-15 (Phase 11a): switches off rail/road water & lake avoidance and lake-level clearance" },
             new Info { Name = NoRoadBridgeCost, Description = "DEFAULT since 2026-12-15 (Phase 11b): switches off island road OptimalProfile and tall road viaduct penalties" },
             new Info { Name = NoRailBridgeLimit, Description = "DEFAULT since 2026-12-15 (Phase 11c): switches off rail viaduct-vs-tunnel crossover and candidate bridge penalties" },
-            new Info { Name = LegacyBluffFadeLong, Legacy = true, Enables = true, Description = "LEGACY NO-OP: C1b is the default now (switch it off with no-bluff-fade-long)" },
-            new Info { Name = LegacyBankCapLine, Legacy = true, Enables = true, Description = "LEGACY NO-OP: FA is the default now (switch it off with no-bank-cap-line)" },
-            new Info { Name = LegacyTorrentHeadStep, Legacy = true, Enables = true, Description = "LEGACY NO-OP: torrent-head-step is the default now (switch it off with no-torrent-head-step)" },
-            new Info { Name = LegacyBucketFlood, Legacy = true, Enables = true, Description = "LEGACY NO-OP: bucket-flood is the default now (switch it off with no-bucket-flood)" },
-            new Info { Name = LegacyCreekSeaAvoid, Legacy = true, Enables = true, Description = "LEGACY NO-OP: creek-sea-avoid is the default now (switch it off with no-creek-sea-avoid)" },
-            new Info { Name = LegacyCreekSeaDrain, Legacy = true, Enables = true, Description = "LEGACY NO-OP: creek-sea-drain is the default now (switch it off with no-creek-sea-drain)" },
-            new Info { Name = LegacyRailTunnelCross, Legacy = true, Enables = true, Description = "LEGACY NO-OP: rail-tunnel-cross is the default now (switch it off with no-rail-tunnel-cross)" },
-            new Info { Name = LegacyPillarFallback, Legacy = true, Enables = true, Description = "LEGACY NO-OP: pillar-fallback is the default now (switch it off with no-pillar-fallback)" },
-            new Info { Name = LegacyErosionSmooth, Legacy = true, Enables = true, Description = "LEGACY NO-OP: erosion-smooth is the default now (switch it off with no-erosion-smooth)" },
-            new Info { Name = LegacyRiverEdgeBend, Legacy = true, Enables = true, Description = "LEGACY NO-OP: river-edge-bend is the default now (switch it off with no-river-edge-bend)" },
-            new Info { Name = LegacyDryBelowSeaRaise, Legacy = true, Enables = true, Description = "LEGACY NO-OP: dry-below-sea-raise is the default now (switch it off with no-dry-below-sea-raise)" },
-            new Info { Name = LegacyFertileFallback, Legacy = true, Enables = true, Description = "LEGACY NO-OP: fertile-fallback is the default now (switch it off with no-fertile-fallback)" },
-            new Info { Name = LegacyTlShortRivers, Legacy = true, Enables = true, Description = "LEGACY NO-OP: tl-short-rivers is the default now (switch it off with no-tl-short-rivers)" },
-            new Info { Name = LegacyRoadTunnelCross, Legacy = true, Enables = true, Description = "LEGACY NO-OP: road-tunnel-cross is the default now (switch it off with no-road-tunnel-cross)" },
-            new Info { Name = LegacySpringHighPick, Legacy = true, Enables = true, Description = "LEGACY NO-OP: spring-high-pick is the default now (switch it off with no-spring-high-pick)" },
-            new Info { Name = LegacyLakeHeadFix, Legacy = true, Enables = true, Description = "LEGACY NO-OP: lake-head-fix is the default now (switch it off with no-lake-head-fix)" },
-            new Info { Name = LegacyRetryRestoreAll, Legacy = true, Enables = true, Description = "LEGACY NO-OP: retry-restore-all is the default now (switch it off with no-retry-restore-all)" },
-            new Info { Name = LegacyExitOwnLevelNarrow, Legacy = true, Enables = true, Description = "LEGACY NO-OP: exit-own-level-narrow is the default now (switch it off with no-exit-own-level-narrow)" },
-            new Info { Name = LegacyMixOwnStreams, Legacy = true, Enables = true, Description = "LEGACY NO-OP: mix-own-streams is the default now (switch it off with no-mix-own-streams)" },
-            new Info { Name = LegacyRailValleyCost, Legacy = true, Enables = true, Description = "LEGACY NO-OP: rail-valley-cost is the default now (switch off with no-rail-valley-cost)" },
-            new Info { Name = LegacyRouteLakes, Legacy = true, Enables = true, Description = "LEGACY NO-OP: route-lakes is the default now (switch off with no-route-lakes)" },
-            new Info { Name = LegacyRouteFilled, Legacy = true, Enables = true, Description = "LEGACY NO-OP: route-filled is the default now (switch off with no-route-filled)" },
-            new Info { Name = LegacyHardnessErosion, Legacy = true, Enables = true, Description = "LEGACY NO-OP: hardness-erosion is the default now (switch off with no-hardness-erosion)" },
-            new Info { Name = LegacyHardnessResources, Legacy = true, Enables = true, Description = "LEGACY NO-OP: hardness-resources is the default now (switch off with no-hardness-resources)" },
-            new Info { Name = LegacyHardnessGorge, Legacy = true, Enables = true, Description = "LEGACY NO-OP: hardness-gorge is the default now (switch off with no-hardness-gorge)" },
-            new Info { Name = LegacySlopeDiffusion, Legacy = true, Enables = true, Description = "LEGACY NO-OP: slope-diffusion is the default now (switch off with no-slope-diffusion)" },
-            new Info { Name = LegacyValleyCatchment, Legacy = true, Enables = true, Description = "LEGACY NO-OP: valley-catchment is the default now (switch off with no-valley-catchment)" },
-            new Info { Name = LegacyAlluvialFans, Legacy = true, Enables = true, Description = "LEGACY NO-OP: alluvial-fans is the default now (switch off with no-alluvial-fans)" },
-            new Info { Name = LegacyTalusScree, Legacy = true, Enables = true, Description = "LEGACY NO-OP: talus-scree is the default now (switch off with no-talus-scree)" },
-            new Info { Name = LegacyReliefRanges, Legacy = true, Enables = true, Description = "LEGACY NO-OP: relief-ranges is the default now (switch off with no-relief-ranges)" },
-            new Info { Name = LegacyReliefBasins, Legacy = true, Enables = true, Description = "LEGACY NO-OP: relief-basins is the default now (switch off with no-relief-basins)" },
-            new Info { Name = LegacyReliefEscarpments, Legacy = true, Enables = true, Description = "LEGACY NO-OP: relief-escarpments is the default now (switch off with no-relief-escarpments)" },
-            new Info { Name = LegacyCoastMouths, Legacy = true, Enables = true, Description = "LEGACY NO-OP: coast-mouths is the default now (switch off with no-coast-mouths)" },
-            new Info { Name = LegacyCoastHeadlands, Legacy = true, Enables = true, Description = "LEGACY NO-OP: coast-headlands is the default now (switch off with no-coast-headlands)" },
-            new Info { Name = LegacyCoastRias, Legacy = true, Enables = true, Description = "LEGACY NO-OP: coast-rias is the default now (switch off with no-coast-rias)" },
-            new Info { Name = LegacyCoastArchipelago, Legacy = true, Enables = true, Description = "LEGACY NO-OP: coast-archipelago is the default now (switch off with no-coast-archipelago)" },
-            new Info { Name = LegacyClimateStreams, Legacy = true, Enables = true, Description = "LEGACY NO-OP: climate-streams is the default now (switch off with no-climate-streams)" },
-            new Info { Name = LegacyClimateDesert, Legacy = true, Enables = true, Description = "LEGACY NO-OP: climate-desert is the default now (switch off with no-climate-desert)" },
-            new Info { Name = LegacyClimateGlacial, Legacy = true, Enables = true, Description = "LEGACY NO-OP: climate-glacial is the default now (switch off with no-climate-glacial)" },
-            new Info { Name = LegacyFloodplainMeanders, Legacy = true, Enables = true, Description = "LEGACY NO-OP: floodplain-meanders is the default now (switch off with no-floodplain-meanders)" },
-            new Info { Name = LegacyRouteWaterAvoid, Legacy = true, Enables = true, Description = "LEGACY NO-OP: route-water-avoid is the default now (switch off with no-route-water-avoid)" },
-            new Info { Name = LegacyRoadBridgeCost, Legacy = true, Enables = true, Description = "LEGACY NO-OP: road-bridge-cost is the default now (switch off with no-road-bridge-cost)" },
-            new Info { Name = LegacyRailBridgeLimit, Legacy = true, Enables = true, Description = "LEGACY NO-OP: rail-bridge-limit is the default now (switch off with no-rail-bridge-limit)" },
+            new Info { Name = NoWorldBackdrop, Description = "Track 1a (2026-12-15): disable full-octave eroded world backdrop & C1 delta border blend (restore old lod:true 300 m clamp)" },
+            new Info { Name = NoBorderForestFade, Description = "Track 1b (2026-12-15): disable organic forest density fade near the playable ±7168 m border" },
+            new Info { Name = NoProceduralRocks, Description = "Track 3a (2026-12-15): disable geology-driven procedural rock/boulder placement (keep thinning base-map rocks instead)" },
+            new Info { Name = NoPaintedSurfaces, Description = "Track 3b (2026-12-15): disable painted Extra1..4 terrain surfaces (clear m_UserSplatmap instead)" },
+            new Info { Name = NoRoutePolish, Description = "Track 4.1 (2026-12-16): disable shallow cutting (m_CutFloor) erosion protection and bad rail second-half viaduct trimming" },
+            new Info { Name = NoCoastLagoons, Description = "Track 4.2 (2026-12-16): disable coastal barrier spits, sandy barrier islands and sheltered lagoons on gentle/flat depositional coasts" },
         };
 
         private static readonly Dictionary<string, int> s_Index = Known.Select((k, i) => (k.Name, i)).ToDictionary(t => t.Name, t => t.i);
@@ -276,12 +212,20 @@ namespace RandomMap.Generation
         /// <summary>True for an old opt-in name that is accepted but does nothing (the change is the default now).</summary>
         public static bool LegacyNoOp(string name)
         {
+            if (name != null && s_LegacyNoOps.Contains(name))
+            {
+                return true;
+            }
             int i = IndexOf(name);
             return i >= 0 && Known[i].Legacy;
         }
 
         public static bool IsFlag(string name)
         {
+            if (name != null && s_LegacyNoOps.Contains(name))
+            {
+                return true;
+            }
             int i = IndexOf(name);
             return i >= 0 && !Known[i].Numeric;
         }

@@ -241,6 +241,11 @@ namespace RandomMap.Generation
 
         private void BuildWorld(float[] heights, int res)
         {
+            if (!m_Req.Flag(Flags.NoWorldBackdrop))
+            {
+                BuildWorldUpgraded(heights, res);
+                return;
+            }
             int wres = m_Req.m_WorldResolution;
             var world = new float[wres * wres];
             float wstep = 2f * GenRequest.kWorldHalf / wres;

@@ -84,7 +84,7 @@ namespace RandomMap.Generation
 
         // Routing flags read once per generation in PlanConnections.
         private bool m_FRailValley, m_FRailTunnelCross, m_FRoadTunnelCross, m_FPillarFallback, m_FRouteLakes, m_FRouteFilled;
-        private bool m_FRouteWaterAvoid, m_FRoadBridgeCost, m_FRailBridgeLimit;
+        private bool m_FRouteWaterAvoid, m_FRoadBridgeCost, m_FRailBridgeLimit, m_FRoutePolish;
 
         private void PlanConnections()
         {
@@ -98,6 +98,7 @@ namespace RandomMap.Generation
             m_FRouteWaterAvoid = !m_Req.Flag(Flags.NoRouteWaterAvoid);
             m_FRoadBridgeCost = !m_Req.Flag(Flags.NoRoadBridgeCost);
             m_FRailBridgeLimit = !m_Req.Flag(Flags.NoRailBridgeLimit);
+            m_FRoutePolish = !m_Req.Flag(Flags.NoRoutePolish);
             m_RouteFillLvl = null;
             m_RouteLakeLvl = null;
             m_RouteH = new float[n * n];
@@ -920,7 +921,49 @@ namespace RandomMap.Generation
             {
                 Log($"railway: cut out {removed} cells where the line came back to itself");
             }
-            return BuildNet(PlannedKind.Rail, cells, toEdge: true, fromEdge: true, anchor: viaIndex, crossing: road);
+            PlannedNet both = BuildNet(PlannedKind.Rail, cells, toEdge: true, fromEdge: true, anchor: viaIndex, crossing: road);
+            if (m_FRoutePolish && both != null)
+            {
+                RailBridgeStats(both, out float brShare, out float maxBr);
+                if (maxBr > 48f || brShare > 0.35f)
+                {
+                    PlannedNet one = BuildNet(PlannedKind.Rail, first, toEdge: true, startAtGrade: true, crossing: road);
+                    if (one != null)
+                    {
+                        RailBridgeStats(one, out float oneShare, out float oneMaxBr);
+                        bool oneCleaner = (maxBr > 48f && oneMaxBr < maxBr - 4f) || (brShare > 0.35f && oneShare < brShare - 0.05f);
+                        if (oneCleaner)
+                        {
+                            Log($"railway: dropped second half (2-sided bridge {brShare * 100f:F0}% / {maxBr:F0} m vs 1-sided {oneShare * 100f:F0}% / {oneMaxBr:F0} m)");
+                            return one;
+                        }
+                    }
+                }
+            }
+            return both;
+        }
+
+        private static void RailBridgeStats(PlannedNet net, out float bridgeShare, out float maxBridge)
+        {
+            float total = 0f, br = 0f;
+            maxBridge = 0f;
+            for (int i = 0; i + 1 < net.Count; i++)
+            {
+                float seg = Dist(net.m_X[i], net.m_Z[i], net.m_X[i + 1], net.m_Z[i + 1]);
+                total += seg;
+                if (net.m_Mode[i] == 1 || net.m_Mode[i + 1] == 1)
+                {
+                    br += seg;
+                }
+            }
+            for (int i = 0; i < net.Count; i++)
+            {
+                if (net.m_Mode[i] == 1 && net.m_Elevation[i] > maxBridge)
+                {
+                    maxBridge = net.m_Elevation[i];
+                }
+            }
+            bridgeShare = br / Math.Max(1f, total);
         }
 
         private static bool[] BuildRailAvoidMask(int n, int via, List<int> first)

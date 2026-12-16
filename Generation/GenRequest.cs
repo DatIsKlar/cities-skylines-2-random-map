@@ -354,6 +354,23 @@ namespace RandomMap.Generation
         public readonly List<float> m_TreeAge = new List<float>();
         public readonly List<float> m_TreeRotation = new List<float>();
 
+        /// <summary>
+        /// Track 3a (procedural-rocks): geology-driven rock/boulder placements (tier 0 = small boulder, 1 = medium rock,
+        /// 2 = large outcrop). Empty when flag off.
+        /// </summary>
+        public readonly List<float> m_RockX = new List<float>();
+        public readonly List<float> m_RockZ = new List<float>();
+        public readonly List<float> m_RockRot = new List<float>();
+        public readonly List<byte> m_RockTier = new List<byte>();
+
+        /// <summary>
+        /// Track 3b (painted-surfaces): Extra1..4 terrain surface weights (4 bytes/cell, 0..255) on a 1024x1024
+        /// playable grid, and pre-packed R8G8_UNorm (2 bytes/cell) on the 1024x1024 world backdrop. Null when flag off.
+        /// </summary>
+        public int m_SurfaceSplatResolution;
+        public byte[] m_SurfaceSplat;
+        public byte[] m_WorldSurfaceSplat;
+
         /// <summary>Resource fields on the game's 256 x 256 cell grid, 0..1, before calibration.</summary>
         public const int kCellResolution = 256;
         public float[] m_Fertility;

@@ -75,9 +75,6 @@ internal sealed class SweepCache
     // Compile-time switches that change what Generation/*.cs compiles to (the csproj's DefineConstants is hashed too, but a
     // -p:DefineConstants on the command line would not be).
     private const string BuildSymbols =
-#if RANDOMMAP_SIMD
-        "simd " +
-#endif
 #if DEBUG
         "debug " +
 #endif
@@ -121,7 +118,6 @@ internal sealed class SweepCache
             Add(kFormat);
             Add(System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
             Add(BuildSymbols);
-            Add("nosimd=" + Environment.GetEnvironmentVariable("RANDOMMAP_NOSIMD") + " simdmin=" + Environment.GetEnvironmentVariable("RANDOMMAP_SIMDMIN"));
             string repoRoot = Path.GetDirectoryName(preview) ?? preview;
             foreach (string f in files.OrderBy(f => f, StringComparer.Ordinal))
             {

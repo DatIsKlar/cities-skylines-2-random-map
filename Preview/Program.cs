@@ -557,7 +557,7 @@ internal static partial class Program
                 GenResult res = TerrainGenerator.Generate(req);
                 Console.WriteLine($"== {style} seed {seed}: {sw.ElapsedMilliseconds} ms");
                 Console.WriteLine(rspec.HashLine(res) + (own ? "" : " (no --own: not the sweep's map)"));
-                string dumpNet = Environment.GetEnvironmentVariable("DUMP_NET") ?? (Environment.GetEnvironmentVariable("DUMP_ROAD") == "1" ? "Road" : null);
+                string dumpNet = Environment.GetEnvironmentVariable("DUMP_NET");
                 if (dumpNet != null)
                 {
                     foreach (PlannedNet net in res.m_Planned)

@@ -682,7 +682,7 @@ namespace RandomMap.Generation
                 : $"flows in from outside the map";
             string end = toSea ? "runs into the sea" : highExit ? $"leaves the map at its own level, {surf[outlet]:F0} m above sea," : "reaches sea level 1.5 km before leaving the map";
             Log($"river course: {head}; {end} at ({xs[outlet]:F0},{zs[outlet]:F0}); {inMap * 0.05f:F1} km on the map, steepest {steepest * 1000f:F0} m/km");
-            if (m_Req.Flag(Flags.HydroBase) || s_RepairStats)
+            if (s_RepairStats)
             {
                 // Measurement only: how much the repair layers had to do on this river.
                 int pts = 0, alluv = 0, fill = 0, gorge = 0, deep = 0;

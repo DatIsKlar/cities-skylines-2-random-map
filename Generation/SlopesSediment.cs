@@ -233,6 +233,7 @@ namespace RandomMap.Generation
                 }
             });
             // Where erosion/sediment may act: 1 on open land, fading out near anything planned.
+            bool protectCuts = !m_Req.Flag(Flags.NoRoutePolish);
             keep = new float[n * n];
             var kLocal = keep;
             Parallel.For(0, n, z =>
@@ -244,6 +245,10 @@ namespace RandomMap.Generation
                     float wx = -kHalf + (x + 0.5f) * kCtrlCell;
                     float built = Math.Max(Math.Max(Mask(m_RoadMask, x, z), Mask(m_GroundW, x, z)),
                         Math.Max(Math.Max(Mask(m_TunnelW, x, z), Mask(m_ElevW, x, z)), Mask(m_StartMask, x, z)));
+                    if (protectCuts && m_CutFloor != null && m_CutFloor[i] < float.MaxValue)
+                    {
+                        built = 1f;
+                    }
                     float k = built > 0.001f ? 0f : 1f;
                     RiverSample rv = SampleRiver(wx, wz);
                     if (rv.m_Has)

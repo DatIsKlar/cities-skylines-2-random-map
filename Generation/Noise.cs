@@ -41,9 +41,6 @@ namespace RandomMap.Generation
                 m_GX[i] = kGradX[g];
                 m_GY[i] = kGradY[g];
             }
-#if RANDOMMAP_SIMD
-            InitSimd();
-#endif
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -112,16 +109,7 @@ namespace RandomMap.Generation
         /// (S3 + ((a3 + a4) + a5) vs ((S3 + a3) + a4) + a5); the two agree to float precision only.
         /// </summary>
         public float FbmSum(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)
-        {
-#if RANDOMMAP_SIMD
-            // Offline Preview build only (NoiseSimd.cs): the octaves' samples in vector lanes, bit-identical to the loop below.
-            if (SimdEnabled && o1 - o0 >= SimdMinOctaves && o1 - o0 <= kSimdLanes && o1 <= kOffsets)
-            {
-                return FbmSumSimd(x, y, o0, o1, lacunarity, gain);
-            }
-#endif
-            return FbmSumScalar(x, y, o0, o1, lacunarity, gain);
-        }
+            => FbmSumScalar(x, y, o0, o1, lacunarity, gain);
 
         /// <summary>The scalar FbmSum loop (what the game runs; the reference for the offline vector path).</summary>
         public float FbmSumScalar(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)

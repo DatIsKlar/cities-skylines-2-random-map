@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Threading.Tasks;
 using Colossal.UI.Binding;
 using Game.UI;
 using RandomMap.Generation;
@@ -10,8 +12,9 @@ namespace RandomMap.Systems
 {
     /// <summary>
     /// The generator panel's link to the mod (the panel is UI/RandomMap.mjs, shown in the new-game screen when the
-    /// "Random Map" entry is selected). "randomMap.panel" is the panel's state as JSON (settings plus choice lists);
-    /// "randomMap.set"(key, value) changes one setting and saves. The same settings are on the options page.
+    /// "Random Map" entry is selected). "randomMap.panel" is the panel's state as JSON (settings, choice lists,
+    /// blurbs, shareable map code); "randomMap.preview" streams the async 2D shaded-relief map preview;
+    /// "randomMap.set"(key, value) changes one setting and saves.
     /// </summary>
     public partial class RandomMapUISystem : UISystemBase
     {
@@ -32,16 +35,78 @@ namespace RandomMap.Systems
         private List<string> m_BaseMaps;
         private string m_CachedKey;
         private string m_CachedState;
+        private int m_CodeFeedbackSeq;
+        private string m_CodeFeedback = string.Empty;
+
+        // Async 2D preview state (one worker at a time; main thread only reads finished JSON in OnUpdate).
+        private ValueBinding<string> m_PreviewBinding;
+        private readonly object m_PreviewLock = new object();
+        private bool m_PreviewRunning;
+        private string m_LastPreviewKey;
+        private string m_PendingPreviewKey;
+        private PreviewSpec m_PendingPreviewSpec;
+        private string m_CompletedPreviewJson;
+
+        private struct PreviewSpec
+        {
+            public string Key;
+            public MapStyle Preset;
+            public SeaChoice Sea;
+            public LandChoice Land;
+            public RiverChoice River;
+            public LakeChoice Lakes;
+            public RegionChoice Region;
+            public StreamChoice Streams;
+            public float Hilliness;
+            public float WaterAmount;
+            public float ResourceAmount;
+            public bool OwnConnections;
+            public int Seed;
+        }
 
         protected override void OnCreate()
         {
             base.OnCreate();
             AddUpdateBinding(new GetterValueBinding<string>("randomMap", "panel", BuildState));
+            AddBinding(m_PreviewBinding = new ValueBinding<string>("randomMap", "preview", "{}"));
+            AddBinding(new ValueBinding<string>("randomMap", "thumbnail", BuildThumbnailSafe()));
             AddBinding(new TriggerBinding<string, string>("randomMap", "set", OnSet));
+            AddBinding(new TriggerBinding<string>("randomMap", "requestPreview", OnRequestPreview));
 #if DEV_BUILD
             AddBinding(m_Probe = new ValueBinding<string>("randomMap", "probe", string.Empty));
             AddBinding(new TriggerBinding<string>("randomMap", "probeReport", OnProbeReport));
 #endif
+        }
+
+        private static string BuildThumbnailSafe()
+        {
+            try
+            {
+                return PreviewImage.GetCardThumbnailDataUrl();
+            }
+            catch (Exception e)
+            {
+                Mod.Log.Warn(e, "Building custom Random Map card thumbnail failed.");
+                return string.Empty;
+            }
+        }
+
+        protected override void OnUpdate()
+        {
+            base.OnUpdate();
+            string ready = null;
+            lock (m_PreviewLock)
+            {
+                if (m_CompletedPreviewJson != null)
+                {
+                    ready = m_CompletedPreviewJson;
+                    m_CompletedPreviewJson = null;
+                }
+            }
+            if (ready != null && m_PreviewBinding != null)
+            {
+                m_PreviewBinding.Update(ready);
+            }
         }
 
 #if DEV_BUILD
@@ -98,12 +163,35 @@ namespace RandomMap.Systems
             {
                 case MapStyle.Surprise: return "Every part rolled at random: any sea, land, river and lakes.";
                 case MapStyle.Island: return "One large island in open sea. The road arrives by tunnel; ships and planes.";
-                case MapStyle.Archipelago: return "A main island and several smaller ones, with narrow shallow channels to bridge.";
-                case MapStyle.Coast: return "Land along the sea, with a ship lane to the coast.";
-                case MapStyle.RiverValley: return "A wide valley with a river running across the map.";
-                case MapStyle.Mountains: return "High mountain ranges round a basin; half the maps get a river.";
-                case MapStyle.Lakes: return "Gentle land full of lakes.";
-                default: return "Your own mix: set each part, or leave it on Random.";
+                case MapStyle.Archipelago: return "Fractured rocky islands with sheltered sounds and narrow channels to bridge.";
+                case MapStyle.Coast: return "Land along the sea, with headlands, bays, and a ship lane to the coast.";
+                case MapStyle.RiverValley: return "A wide alluvial valley with a meandering river running across the map.";
+                case MapStyle.Mountains: return "Directional mountain ranges round a basin; half the maps get a river.";
+                case MapStyle.Lakes: return "Gentle lakeland full of basins and interconnected ponds.";
+                default: return "Your own mix: set Sea, Land, River and Lakes below, or leave any on Random.";
+            }
+        }
+
+        private static string RegionInfo(RegionChoice region)
+        {
+            switch (region)
+            {
+                case RegionChoice.BaseMap: return "Keeps the chosen base map's climate, ground textures, and tree species.";
+                case RegionChoice.Random: return "Picks one of the 13 world regions from the seed.";
+                case RegionChoice.Boreal: return "Cool northern spruce, pine and birch forests, glacial lakes and shield ore.";
+                case RegionChoice.Subarctic: return "Low tree line, open tundra scrub, ice-scoured lakes and polar seasons.";
+                case RegionChoice.Fjords: return "Steep coastal mountains, deep glacial inlets, spruce and cool polar climate.";
+                case RegionChoice.Alpine: return "High mountain valleys, glacial U-troughs, spruce slopes and snowy winters.";
+                case RegionChoice.Highlands: return "Wind-swept moors, rugged uplands, sparse pine/birch and cool wet weather.";
+                case RegionChoice.Continental: return "Four distinct seasons, mixed oak/maple/pine woods and fertile river plains.";
+                case RegionChoice.Mediterranean: return "Warm dry summers, sunny coastal hills, cypress, olive and pine groves.";
+                case RegionChoice.Subtropical: return "Warm humid hills, dense streams and lush broad-leaf and bamboo-like woods.";
+                case RegionChoice.Tropical: return "Hot year-round, palms along beaches, heavy rain and dense stream networks.";
+                case RegionChoice.Australian: return "Red-earth bushland, open eucalyptus/dry woodland and sparse seasonal washes.";
+                case RegionChoice.Desert: return "Red rock canyons, dry arroyos, flat salt-pan playas, cactus and river oases.";
+                case RegionChoice.Prairie: return "Wide open plains, rich farmland, sedimentary oil basins and riverside trees.";
+                case RegionChoice.DryHills: return "Arid ranchland, ochre slopes, shaded-side woods and dry piedmont washes.";
+                default: return string.Empty;
             }
         }
 
@@ -133,6 +221,14 @@ namespace RandomMap.Systems
             return m_BaseMaps;
         }
 
+        private static string MakePreviewKey(RandomMapSetting s, int seed)
+        {
+            int hills = (int)Math.Round(s.Hilliness * 100f);
+            int water = (int)Math.Round(s.WaterAmount * 100f);
+            int res = (int)Math.Round(s.ResourceAmount * 100f);
+            return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{res}|{s.OwnConnections}|{seed}";
+        }
+
         private string BuildState()
         {
             RandomMapSetting s = Mod.Settings;
@@ -147,12 +243,31 @@ namespace RandomMap.Systems
             int water = (int)Math.Round(s.WaterAmount * 100f);
             int resources = (int)Math.Round(s.ResourceAmount * 100f);
             int forest = (int)Math.Round(s.ForestAmount * 100f);
-            string key = $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{resources}|{forest}|{seed}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{s.OwnConnections}|{baseMaps.Count}";
+            string previewKey = MakePreviewKey(s, seed);
+            string key = $"{previewKey}|{forest}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{baseMaps.Count}|{m_CodeFeedbackSeq}";
             if (key == m_CachedKey && m_CachedState != null)
             {
                 return m_CachedState;
             }
-            var sb = new StringBuilder(2048);
+            string mapCode = MapCode.Encode(new MapCode.Data
+            {
+                Preset = s.Preset,
+                Sea = s.Sea,
+                Land = s.Land,
+                River = s.River,
+                Lakes = s.Lakes,
+                Region = s.Region,
+                Streams = s.Streams,
+                Hilliness = s.Hilliness,
+                WaterAmount = s.WaterAmount,
+                ResourceAmount = s.ResourceAmount,
+                ForestAmount = s.ForestAmount,
+                OwnConnections = s.OwnConnections,
+                Seed = seed,
+                BaseMap = s.BaseMap,
+            });
+
+            var sb = new StringBuilder(2560);
             sb.Append('{');
             Prop(sb, "preset", s.Preset.ToString());
             Prop(sb, "presetInfo", PresetInfo(s.Preset));
@@ -174,6 +289,7 @@ namespace RandomMap.Systems
             Options(sb, "rivers", kRiverNames);
             Options(sb, "lakeOptions", kLakeNames);
             Prop(sb, "region", s.Region.ToString());
+            Prop(sb, "regionInfo", RegionInfo(s.Region));
             Prop(sb, "streams", s.Streams.ToString());
             Options(sb, "streamOptions", kStreamNames);
             sb.Append("\"regions\":[");
@@ -194,6 +310,10 @@ namespace RandomMap.Systems
             Num(sb, "seed", seed);
             sb.Append("\"fixedSeed\":").Append(fixedSeed ? "true" : "false").Append(',');
             Num(sb, "lastSeed", s.LastSeed);
+            Prop(sb, "mapCode", mapCode);
+            Prop(sb, "codeFeedback", m_CodeFeedback);
+            Num(sb, "codeFeedbackSeq", m_CodeFeedbackSeq);
+            Prop(sb, "previewKey", previewKey);
             Prop(sb, "baseMap", s.BaseMap);
             var maps = new List<string>(baseMaps.Count + 1) { RandomMapSetting.kAnyBaseMap };
             maps.AddRange(baseMaps);
@@ -218,6 +338,160 @@ namespace RandomMap.Systems
             m_CachedKey = key;
             m_CachedState = sb.ToString();
             return m_CachedState;
+        }
+
+        private void OnRequestPreview(string forceFlag)
+        {
+            RandomMapSetting s = Mod.Settings;
+            if (s == null)
+            {
+                return;
+            }
+            int seed = s.UpcomingSeed();
+            string key = MakePreviewKey(s, seed);
+            bool force = forceFlag == "force";
+            var spec = new PreviewSpec
+            {
+                Key = key,
+                Preset = s.Preset,
+                Sea = s.Sea,
+                Land = s.Land,
+                River = s.River,
+                Lakes = s.Lakes,
+                Region = s.Region,
+                Streams = s.Streams,
+                Hilliness = s.Hilliness,
+                WaterAmount = s.WaterAmount,
+                ResourceAmount = s.ResourceAmount,
+                OwnConnections = s.OwnConnections,
+                Seed = seed,
+            };
+
+            bool startNow = false;
+            lock (m_PreviewLock)
+            {
+                if (!force && !m_PreviewRunning && key == m_LastPreviewKey)
+                {
+                    return;
+                }
+                m_PendingPreviewKey = key;
+                m_PendingPreviewSpec = spec;
+                if (!m_PreviewRunning)
+                {
+                    m_PreviewRunning = true;
+                    startNow = true;
+                }
+            }
+            if (startNow)
+            {
+                Task.Run(PreviewWorkerLoop);
+            }
+        }
+
+        private void PreviewWorkerLoop()
+        {
+            while (true)
+            {
+                PreviewSpec spec;
+                lock (m_PreviewLock)
+                {
+                    if (m_PendingPreviewKey == null)
+                    {
+                        m_PreviewRunning = false;
+                        return;
+                    }
+                    spec = m_PendingPreviewSpec;
+                    m_PendingPreviewKey = null;
+                }
+                string json = BuildPreviewJson(spec);
+                lock (m_PreviewLock)
+                {
+                    // Only publish if no newer request has superseded this one.
+                    if (m_PendingPreviewKey == null)
+                    {
+                        m_LastPreviewKey = spec.Key;
+                        m_CompletedPreviewJson = json;
+                        m_PreviewRunning = false;
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static string BuildPreviewJson(PreviewSpec spec)
+        {
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                const float sea = 40f;
+                var req = new GenRequest
+                {
+                    m_Seed = spec.Seed,
+                    m_Style = spec.Preset,
+                    m_Sea = spec.Sea,
+                    m_Land = spec.Land,
+                    m_River = spec.River,
+                    m_Lakes = spec.Lakes,
+                    m_Region = spec.Region,
+                    m_Streams = GenRequest.StreamDensity(spec.Streams),
+                    m_SeaLevel = sea,
+                    m_MinHeight = 0f,
+                    m_MaxHeight = 4096f,
+                    m_Hilliness = spec.Hilliness,
+                    m_WaterAmount = spec.WaterAmount,
+                    m_Resolution = 1024,
+                    m_WorldResolution = 0,
+                    m_TreeTarget = 0,
+                    m_OwnConnections = spec.OwnConnections,
+                    m_ChooseStart = spec.OwnConnections,
+                    m_StartTileCount = 9,
+                };
+                req.SetFlag(Flags.NoProceduralRocks);
+                req.SetFlag(Flags.NoPaintedSurfaces);
+                GenResult res = TerrainGenerator.Generate(req);
+                string dataUrl = PreviewImage.RenderResultDataUrl(res, sea, 256);
+                sw.Stop();
+
+                var parts = new List<string>(4)
+                {
+                    string.Format(CultureInfo.InvariantCulture, "Land {0:P0}", res.m_LandFraction),
+                };
+                if (res.m_Lakes != null && res.m_Lakes.Count > 0)
+                {
+                    parts.Add(res.m_Lakes.Count == 1 ? "1 lake" : $"{res.m_Lakes.Count} lakes");
+                }
+                if (res.m_RiverLineX != null && res.m_RiverLineX.Length > 1)
+                {
+                    parts.Add("River");
+                }
+                if (res.m_Biome != null)
+                {
+                    parts.Add(res.m_Biome.m_Name);
+                }
+                string summary = string.Join(" · ", parts);
+                string recipe = string.IsNullOrEmpty(res.m_Recipe) ? RandomMapMenu.StyleName(res.m_Style) : res.m_Recipe;
+
+                var sb = new StringBuilder(dataUrl.Length + 256);
+                sb.Append('{');
+                Prop(sb, "key", spec.Key);
+                Prop(sb, "status", "ok");
+                Prop(sb, "image", dataUrl);
+                Prop(sb, "summary", summary);
+                Prop(sb, "recipe", recipe);
+                Num(sb, "ms", (int)sw.ElapsedMilliseconds);
+                sb.Append("\"seed\":").Append(spec.Seed.ToString(CultureInfo.InvariantCulture)).Append('}');
+                return sb.ToString();
+            }
+            catch (Exception e)
+            {
+                Mod.Log.Warn(e, "map generator preview failed");
+                var sb = new StringBuilder(128);
+                sb.Append('{');
+                Prop(sb, "key", spec.Key);
+                Prop(sb, "status", "error");
+                sb.Append("\"image\":\"\"}");
+                return sb.ToString();
+            }
         }
 
         private static void Prop(StringBuilder sb, string key, string value)
@@ -347,6 +621,48 @@ namespace RandomMap.Systems
                             s.NextSeed = shown;
                         }
                         break;
+                    case "code":
+                        if (MapCode.TryDecode(value, out MapCode.Data d))
+                        {
+                            s.Preset = d.Preset;
+                            if (d.Preset == MapStyle.Custom)
+                            {
+                                s.Sea = d.Sea;
+                                s.Land = d.Land;
+                                s.River = d.River;
+                                s.Lakes = d.Lakes;
+                            }
+                            s.Region = d.Region;
+                            s.Streams = d.Streams;
+                            s.Hilliness = d.Hilliness;
+                            s.WaterAmount = d.WaterAmount;
+                            s.ResourceAmount = d.ResourceAmount;
+                            s.ForestAmount = d.ForestAmount;
+                            s.OwnConnections = d.OwnConnections;
+                            s.BaseMap = string.IsNullOrEmpty(d.BaseMap) ? RandomMapSetting.kAnyBaseMap : d.BaseMap;
+                            s.Seed = d.Seed.ToString(ci);
+                            m_CodeFeedback = "Applied";
+                            m_CodeFeedbackSeq++;
+                        }
+                        else
+                        {
+                            m_CodeFeedback = "Invalid code";
+                            m_CodeFeedbackSeq++;
+                            return;
+                        }
+                        break;
+                    case "reset":
+                    {
+                        int lastSeed = s.LastSeed;
+                        string lastRecord = s.LastMapRecord;
+                        s.SetDefaults();
+                        s.LastSeed = lastSeed;
+                        s.LastMapRecord = lastRecord;
+                        s.NextSeed = RandomMapSetting.RollSeed();
+                        m_CodeFeedback = "Defaults restored";
+                        m_CodeFeedbackSeq++;
+                        break;
+                    }
                     case "baseMap":
                         s.BaseMap = value;
                         break;

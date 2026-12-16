@@ -169,11 +169,10 @@ namespace RandomMap.Generation
             m_LapAt = 0;
             Lap("start");
             BuildInlets();
+            m_InletsDone = true;
             Lap("inlets");
             BuildLandShape();
             Lap("landshape");
-            BuildHydroBase();
-            Lap("hydrobase");
             if (m_P.m_River)
             {
                 TraceRiver();
@@ -258,10 +257,12 @@ namespace RandomMap.Generation
             BuildResources();
             Lap("resources");
             Log($"resources {sw.ElapsedMilliseconds} ms");
+            BuildSurfaceDetail();
 
             if (m_Req.m_WorldResolution > 0)
             {
                 BuildWorld(heights, res);
+                BuildWorldSurfaceSplat();
                 Lap("world");
                 Log($"world map {sw.ElapsedMilliseconds} ms");
             }
@@ -958,13 +959,6 @@ namespace RandomMap.Generation
                         Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1),
                         Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1));
                 }
-                if (m_HydroBase != null)
-                {
-                    // Steady-state stream-power land minus noise land (HydroBase.cs), same fade at the shore.
-                    h += SmoothStep(0f, 0.05f, land) * BSplineN(m_HydroBase, kTraceRes,
-                        Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1),
-                        Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1));
-                }
                 if (!lod)
                 {
                     // Finest octave 46 m across (was 39 m at *45).
@@ -1046,7 +1040,12 @@ namespace RandomMap.Generation
                     break;
             }
 
-            return m_Inlets != null ? InletLand(x, z, land) : land;
+            land = m_Inlets != null ? InletLand(x, z, land) : land;
+            if (m_HasLagoons && m_InletsDone)
+            {
+                land = ApplyCoastLagoons(land, x, z, px, pz, coastRock);
+            }
+            return land;
         }
 
         private static float FadeIslandEdges(float land, float px, float pz, float qx, float qz)

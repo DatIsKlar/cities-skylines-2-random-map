@@ -267,20 +267,34 @@ namespace RandomMap.Generation
             m_Surface[c] > m_Hydro[c] - kTreeDryMargin || m_RoadMask[c] > kTreeRoadMaskMax
             || m_GroundW[c] > kTreeGroundWMax || m_WaterW[c] > kTreeWaterWMax;
 
+        private static float BorderForestFadeFactor(float wx, float wz, float noise)
+        {
+            float edge = kHalf - Math.Max(Math.Abs(wx), Math.Abs(wz));
+            return SmoothStep(20f, 340f, edge + 140f * noise);
+        }
+
         private float[] BuildDefaultForest(float sea)
         {
             int n = kCtrlRes;
+            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             var forest = new float[n * n];
             Parallel.For(0, n, z =>
             {
+                float wz = -kHalf + (z + 0.5f) * kCtrlCell;
                 for (int x = 0; x < n; x++)
                 {
                     if (!SampleForestCell(x, z, n, sea, out float a, out float slope, out _, out float noise))
                     {
                         continue;
                     }
-                    forest[z * n + x] = SmoothStep(0.12f, 0.38f, noise) * (1f - SmoothStep(750f, 1150f, a)) * (1f - SmoothStep(0.55f, 0.95f, slope))
-                                        * SmoothStep(0.5f, 2f, a);
+                    float v = SmoothStep(0.12f, 0.38f, noise) * (1f - SmoothStep(750f, 1150f, a)) * (1f - SmoothStep(0.55f, 0.95f, slope))
+                              * SmoothStep(0.5f, 2f, a);
+                    if (borderFade)
+                    {
+                        float wx = -kHalf + (x + 0.5f) * kCtrlCell;
+                        v *= BorderForestFadeFactor(wx, wz, noise);
+                    }
+                    forest[z * n + x] = v;
                 }
             });
             return forest;
@@ -469,6 +483,7 @@ namespace RandomMap.Generation
             int steps = (int)(2f * kHalf / kTreeSpacing);
             var rng = new Rng(m_Req.m_Seed ^ kTreeRngSalt);
             var species = new Noise(m_Req.m_Seed ^ kTreeSpeciesNoiseSalt);
+            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             for (int gz = 0; gz < steps; gz++)
             {
                 for (int gx = 0; gx < steps; gx++)
@@ -486,6 +501,14 @@ namespace RandomMap.Generation
                         continue;
                     }
                     float f = forest[c] > 0f ? forest[c] : (m_Hydro[c] - m_Req.m_SeaLevel > 1f ? kMeadow : 0f);
+                    if (borderFade && f > 0f)
+                    {
+                        float edge = kHalf - Math.Max(Math.Abs(x), Math.Abs(z));
+                        if (edge < 260f)
+                        {
+                            f *= SmoothStep(10f, 260f, edge);
+                        }
+                    }
                     if (keepRoll >= f * keepFactor)
                     {
                         continue;

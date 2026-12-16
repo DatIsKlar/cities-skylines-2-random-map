@@ -3,19 +3,21 @@
  *
  * Id: RandomMap
  * Author: DatIsKlar
- * Version: 1.0.0
+ * Version: 1.1.0
  * Dependencies:
  */
 
 /*
- * The map generator panel. When the "Random Map" entry is selected in the new-game screen, the generator's
- * choices (preset, sea/land/river/lakes, sliders, base map, seed, roads) appear at the top of its detail column.
+ * The map generator panel. When the "Random Map" entry is selected in the new-game screen, CS2's generic
+ * placeholder banner is replaced by a compact live 2D topographic map preview + the generator controls
+ * (preset, collapsible custom parts, region + description, sliders, base map, seed, shareable map code, roads).
  *
  * MapDetail is wrapped to mark (via a React context) that the selected map is ours; DetailSection is wrapped to
- * put the panel above its content when that mark is set. Other uses of DetailSection are untouched.
+ * hide the generic preview banner and place the generator panel above the map info. Other uses of DetailSection
+ * are untouched.
  *
- * State comes from C# (RandomMapUISystem) as one JSON string, "randomMap.panel"; changes go back through
- * "randomMap.set"(key, value), which saves the mod's settings (the same ones as on its options page).
+ * State comes from C# (RandomMapUISystem) on "randomMap.panel" (JSON) and "randomMap.preview" (async 2D PNG);
+ * changes go back through "randomMap.set"(key, value) and "randomMap.requestPreview"(mode).
  *
  * Plain JS on purpose (no JSX, no bundler): the game exposes React and its APIs on window. An error boundary
  * keeps a failing panel from breaking the new-game screen.
@@ -23,15 +25,15 @@
 
 const GENERATOR_ID = "RandomMap.Generator";
 const MAP_DETAIL = "game-ui/menu/components/new-game-screen/map-detail/map-detail.tsx";
+const MAP_ITEM = "game-ui/menu/components/new-game-screen/map-grid/map-item.tsx";
 const DETAIL_SECTION = "game-ui/menu/components/shared/detail-section/detail-section.tsx";
-
-const TEXT_INPUT = "game-ui/common/input/text/text-input.tsx";
 
 let React;
 let API;
 let panel$;
+let preview$;
+let thumb$;
 let Field;
-let TextInput;
 let OursContext;
 
 /*
@@ -40,6 +42,7 @@ let OursContext;
  * element can be found, else through the same handler.
  */
 let probeRows = {};
+let probeMeta = { previewStatus: "idle", hasPreviewImage: false, mapCode: "", preset: "" };
 const probeErrors = [];
 
 function slug(label) {
@@ -69,25 +72,108 @@ function set(key, value) {
     API.trigger("randomMap", "set", key, String(value));
 }
 
+function copyTextToClipboard(text) {
+    try {
+        if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) {
+        /* fall through */
+    }
+    try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand && document.execCommand("copy");
+        document.body.removeChild(ta);
+        return !!ok;
+    } catch (e) {
+        return false;
+    }
+}
+
 const styles = {
-    panel: { display: "flex", flexDirection: "column", marginBottom: "12rem" },
+    panel: { display: "flex", flexDirection: "column", marginBottom: "10rem" },
+    previewCard: {
+        display: "flex", flexDirection: "row", alignItems: "stretch",
+        margin: "8rem 20rem 6rem 20rem", padding: "10rem",
+        borderRadius: "6rem", backgroundColor: "rgba(12, 16, 22, 0.58)",
+        border: "1rem solid rgba(255, 255, 255, 0.12)",
+    },
+    previewImgWrap: {
+        width: "160rem", height: "160rem", flexShrink: 0, position: "relative",
+        borderRadius: "4rem", overflow: "hidden",
+        backgroundColor: "rgba(18, 28, 40, 0.90)",
+        border: "1rem solid rgba(255, 255, 255, 0.16)",
+        display: "flex", alignItems: "center", justifyContent: "center",
+    },
+    previewImg: { width: "160rem", height: "160rem", display: "block" },
+    previewBadge: {
+        position: "absolute", left: "6rem", bottom: "6rem",
+        padding: "2rem 7rem", borderRadius: "3rem",
+        backgroundColor: "rgba(10, 14, 20, 0.78)", color: "#dce6f2", fontSize: "12rem",
+    },
+    previewInfoCol: {
+        flex: 1, marginLeft: "14rem", display: "flex", flexDirection: "column",
+        justifyContent: "space-between", minWidth: 0,
+    },
+    previewTopRow: {
+        display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+    },
     heading: {
-        margin: "16rem 24rem 6rem 24rem", fontSize: "18rem", textTransform: "uppercase",
+        fontSize: "16rem", textTransform: "uppercase",
         color: "var(--menuTitleNormal)", letterSpacing: "1rem",
     },
-    info: { margin: "0 24rem 10rem 24rem", fontSize: "14rem", lineHeight: 1.4, opacity: 0.8 },
+    previewRecipe: {
+        fontSize: "14rem", color: "#eef2f6", lineHeight: 1.3, marginTop: "4rem",
+    },
+    previewSummary: {
+        fontSize: "13rem", color: "#b8c7d8", lineHeight: 1.35, marginTop: "4rem",
+    },
+    legend: {
+        display: "flex", flexDirection: "row", flexWrap: "wrap", alignItems: "center",
+        fontSize: "11rem", color: "#9eb0c4", marginTop: "6rem",
+    },
+    legendItem: { display: "flex", flexDirection: "row", alignItems: "center", marginRight: "10rem" },
+    swatch: { width: "8rem", height: "8rem", borderRadius: "2rem", marginRight: "4rem", display: "inline-block" },
+    previewActions: {
+        display: "flex", flexDirection: "row", alignItems: "center", marginTop: "8rem",
+    },
+    info: { margin: "0 24rem 6rem 24rem", fontSize: "13rem", lineHeight: 1.35, opacity: 0.78 },
+    customGroup: {
+        margin: "2rem 12rem 6rem 12rem", padding: "4rem 0",
+        borderRadius: "4rem", backgroundColor: "rgba(255, 255, 255, 0.03)",
+        border: "1rem solid rgba(255, 255, 255, 0.07)",
+    },
     cycler: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
     arrow: {
-        width: "28rem", height: "28rem", display: "flex", alignItems: "center", justifyContent: "center",
-        borderRadius: "4rem", backgroundColor: "rgba(255,255,255,0.08)", cursor: "pointer", fontSize: "18rem",
+        width: "26rem", height: "26rem", display: "flex", alignItems: "center", justifyContent: "center",
+        borderRadius: "4rem", backgroundColor: "rgba(255,255,255,0.09)", cursor: "pointer", fontSize: "17rem",
         margin: "0 4rem",
     },
-    value: { minWidth: "150rem", textAlign: "center", padding: "0 6rem" },
+    value: { minWidth: "146rem", textAlign: "center", padding: "0 6rem" },
     dim: { opacity: 0.55 },
     button: {
-        padding: "3rem 10rem", margin: "0 0 0 6rem", borderRadius: "4rem", backgroundColor: "rgba(255,255,255,0.10)",
-        cursor: "pointer", fontSize: "14rem",
+        padding: "4rem 10rem", margin: "0 0 0 6rem", borderRadius: "4rem",
+        backgroundColor: "rgba(255,255,255,0.11)", border: "1rem solid rgba(255,255,255,0.14)",
+        color: "#eef2f6", cursor: "pointer", fontSize: "13rem",
     },
+    smallBtn: {
+        padding: "3rem 9rem", margin: "0 6rem 0 0", borderRadius: "4rem",
+        backgroundColor: "rgba(255,255,255,0.11)", border: "1rem solid rgba(255,255,255,0.14)",
+        color: "#eef2f6", cursor: "pointer", fontSize: "12rem",
+    },
+    darkInput: {
+        height: "26rem", padding: "2rem 8rem", borderRadius: "4rem",
+        backgroundColor: "rgba(14, 18, 24, 0.86)", color: "#eef2f6",
+        border: "1rem solid rgba(255, 255, 255, 0.22)", fontSize: "14rem",
+    },
+    feedback: { fontSize: "12rem", color: "#8ad49c", marginLeft: "6rem" },
+    feedbackErr: { fontSize: "12rem", color: "#f08a80", marginLeft: "6rem" },
 };
 
 /** "‹ value ›": arrows step through options; clicking the value steps forward. */
@@ -138,11 +224,7 @@ function Row(label, control) {
     return h(Field, { label }, tagged);
 }
 
-/**
- * The seed: a box showing the seed the next map will use (typed, or rolled in advance), a dice for a new
- * one, and whether it stays for every map or changes after each. A typed seed is taken when the box loses
- * focus or Enter is pressed; anything that is not a positive number puts the shown seed back.
- */
+/** Dark-styled seed box: typed seed is committed on blur or Enter. */
 function SeedBox({ seed }) {
     const [text, setText] = React.useState(String(seed));
     const [editing, setEditing] = React.useState(false);
@@ -162,10 +244,12 @@ function SeedBox({ seed }) {
             setText(String(seed));
         }
     };
-    const props = {
+    return h("input", {
+        type: "text",
+        id: "rm-seed-input",
         value: text,
         maxLength: 10,
-        style: { width: "130rem", textAlign: "right" },
+        style: { ...styles.darkInput, width: "124rem", textAlign: "right" },
         onFocus: () => setEditing(true),
         onChange: (e) => setText(e.target.value),
         onBlur: commit,
@@ -178,42 +262,200 @@ function SeedBox({ seed }) {
                 }
             }
         },
+    });
+}
+
+/** Dark-styled shareable map code box with Copy button & paste-to-apply. */
+function CodeBox({ code, feedback, feedbackSeq }) {
+    const [text, setText] = React.useState(code || "");
+    const [editing, setEditing] = React.useState(false);
+    const [copied, setCopied] = React.useState(false);
+    const [shownFb, setShownFb] = React.useState("");
+    const inputRef = React.useRef(null);
+
+    React.useEffect(() => {
+        if (!editing) {
+            setText(code || "");
+        }
+    }, [code, editing]);
+
+    React.useEffect(() => {
+        if (!feedbackSeq || !feedback) {
+            return;
+        }
+        setShownFb(feedback);
+        const t = setTimeout(() => setShownFb(""), 2600);
+        return () => clearTimeout(t);
+    }, [feedback, feedbackSeq]);
+
+    const commit = () => {
+        setEditing(false);
+        const trimmed = text.trim();
+        if (trimmed && trimmed !== code) {
+            set("code", trimmed);
+        } else {
+            setText(code || "");
+        }
     };
-    return TextInput ? h(TextInput, props) : h("input", { ...props, type: "text" });
+
+    const onCopy = () => {
+        playSound("select-item");
+        copyTextToClipboard(code || "");
+        if (inputRef.current && typeof inputRef.current.select === "function") {
+            inputRef.current.select();
+        }
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+    };
+
+    return h("div", { style: { display: "flex", flexDirection: "column", alignItems: "flex-end" } },
+        h("div", { style: styles.cycler },
+            h("input", {
+                ref: inputRef,
+                type: "text",
+                id: "rm-code-input",
+                value: text,
+                maxLength: 80,
+                style: { ...styles.darkInput, width: "228rem", fontSize: "11.5rem", textAlign: "left" },
+                onFocus: () => setEditing(true),
+                onChange: (e) => setText(e.target.value),
+                onBlur: commit,
+                onKeyDown: (e) => {
+                    if (e.keyCode === 13) {
+                        if (e.currentTarget && typeof e.currentTarget.blur === "function") {
+                            e.currentTarget.blur();
+                        } else {
+                            commit();
+                        }
+                    }
+                },
+            }),
+            h("div", {
+                id: "rm-code-copy",
+                style: styles.button,
+                onClick: onCopy,
+                onMouseEnter: () => playSound("hover-item"),
+            }, copied ? "Copied" : "Copy")),
+        shownFb
+            ? h("div", { style: shownFb.indexOf("Invalid") >= 0 ? styles.feedbackErr : styles.feedback }, shownFb)
+            : null);
+}
+
+/** Compact live 2D shaded-relief map preview banner (replaces CS2's giant generic placeholder). */
+function PreviewBanner({ s, preview }) {
+    const stale = !preview || preview.key !== s.previewKey;
+    const hasImg = !!(preview && preview.image);
+    const loadingText = !hasImg ? "Generating preview..." : "Updating...";
+
+    return h("div", { style: styles.previewCard, id: "rm-preview-card" },
+        h("div", { style: styles.previewImgWrap },
+            hasImg
+                ? h("img", { src: preview.image, style: styles.previewImg, id: "rm-preview-img" })
+                : h("div", { style: { fontSize: "12rem", color: "#9eb0c4", textAlign: "center", padding: "12rem" } }, "Rendering map..."),
+            stale ? h("div", { style: styles.previewBadge }, loadingText) : null),
+        h("div", { style: styles.previewInfoCol },
+            h("div", null,
+                h("div", { style: styles.previewTopRow },
+                    h("div", { style: styles.heading }, "Map generator"),
+                    h("div", {
+                        id: "rm-reset-btn",
+                        style: { ...styles.smallBtn, margin: 0 },
+                        onClick: () => set("reset", ""),
+                        onMouseEnter: () => playSound("hover-item"),
+                    }, "Reset")),
+                h("div", { style: styles.previewRecipe },
+                    preview && preview.recipe ? preview.recipe : s.preset),
+                h("div", { style: styles.previewSummary },
+                    preview && preview.summary ? preview.summary : "Preview matches the upcoming seed #" + s.seed),
+                h("div", { style: styles.legend },
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#ec4e48" } }), "Start"),
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#f6cc44" } }), "Highway"),
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#e0e4ee" } }), "Rail"))),
+            h("div", { style: styles.previewActions },
+                h("div", {
+                    id: "rm-preview-btn",
+                    style: styles.smallBtn,
+                    onClick: () => {
+                        playSound("select-item");
+                        API.trigger("randomMap", "requestPreview", "force");
+                    },
+                    onMouseEnter: () => playSound("hover-item"),
+                }, "Refresh"),
+                h("div", {
+                    id: "rm-roll-top",
+                    style: styles.smallBtn,
+                    onClick: () => set("dice", ""),
+                    onMouseEnter: () => playSound("hover-item"),
+                }, "New seed"))));
 }
 
 function GeneratorPanel() {
     probeRows = {};
     const json = API.useValue(panel$);
+    const previewJson = API.useValue(preview$);
     let s = null;
     try {
         s = json ? JSON.parse(json) : null;
     } catch (e) {
         s = null;
     }
+    let preview = null;
+    try {
+        preview = previewJson ? JSON.parse(previewJson) : null;
+    } catch (e) {
+        preview = null;
+    }
+
+    const previewKey = s ? s.previewKey : "";
+    React.useEffect(() => {
+        if (!previewKey) return;
+        const timer = setTimeout(() => {
+            try {
+                API.trigger("randomMap", "requestPreview", "auto");
+            } catch (e) {
+                /* silent */
+            }
+        }, 380);
+        return () => clearTimeout(timer);
+    }, [previewKey]);
+
     if (!s) {
         return null;
     }
+
+    probeMeta = {
+        previewStatus: preview && preview.status ? preview.status : "pending",
+        hasPreviewImage: !!(preview && preview.image && preview.image.indexOf("data:image/png;base64,") === 0),
+        previewKeyMatches: !!(preview && preview.key === s.previewKey),
+        mapCode: s.mapCode || "",
+        preset: s.preset || "",
+    };
+
     const custom = s.preset === "Custom";
 
     return h("div", { style: styles.panel, id: "rm-panel" },
-        h("div", { style: styles.heading }, "Map generator"),
+        h(PreviewBanner, { s, preview }),
         Row("Preset", h(Cycler, { options: s.presets, current: s.preset, onPick: (v) => set("preset", v) })),
         h("div", { style: styles.info }, s.presetInfo),
-        Row("Sea", h(Cycler, { options: s.seas, current: s.sea, dim: !custom, onPick: (v) => set("sea", v) })),
-        Row("Land", h(Cycler, { options: s.lands, current: s.land, dim: !custom, onPick: (v) => set("land", v) })),
-        Row("River", h(Cycler, { options: s.rivers, current: s.river, dim: !custom, onPick: (v) => set("river", v) })),
-        Row("Lakes", h(Cycler, { options: s.lakeOptions, current: s.lakes, dim: !custom, onPick: (v) => set("lakes", v) })),
+        custom
+            ? h("div", { style: styles.customGroup, id: "rm-custom-group" },
+                Row("Sea", h(Cycler, { options: s.seas, current: s.sea, onPick: (v) => set("sea", v) })),
+                Row("Land", h(Cycler, { options: s.lands, current: s.land, onPick: (v) => set("land", v) })),
+                Row("River", h(Cycler, { options: s.rivers, current: s.river, onPick: (v) => set("river", v) })),
+                Row("Lakes", h(Cycler, { options: s.lakeOptions, current: s.lakes, onPick: (v) => set("lakes", v) })))
+            : null,
+        Row("Region", h(Cycler, { options: s.regions, current: s.region, onPick: (v) => set("region", v) })),
+        s.regionInfo ? h("div", { style: styles.info }, s.regionInfo) : null,
         Row("Streams", h(Cycler, { options: s.streamOptions, current: s.streams, onPick: (v) => set("streams", v) })),
         Row("Hills and mountains", h(Stepper, { value: s.hills, min: 50, max: 200, onPick: (v) => set("hills", v) })),
         Row("Water", h(Stepper, { value: s.water, min: 50, max: 200, onPick: (v) => set("water", v) })),
         Row("Natural resources", h(Stepper, { value: s.resources, min: 50, max: 200, onPick: (v) => set("resources", v) })),
         Row("Forest", h(Stepper, { value: s.forest, min: 0, max: 150, onPick: (v) => set("forest", v) })),
-        Row("Region", h(Cycler, { options: s.regions, current: s.region, onPick: (v) => set("region", v) })),
         Row(s.region === "BaseMap" ? "Climate (base map)" : "Base map", h(Cycler, { options: s.baseMaps, current: s.baseMap, onPick: (v) => set("baseMap", v) })),
         Row("Seed", h("div", { style: styles.cycler },
             h(SeedBox, { seed: s.seed }),
-            h("div", { style: styles.button, onClick: () => set("dice", ""), title: "New random seed" }, "Roll"))),
+            h("div", { style: styles.button, onClick: () => set("dice", ""), onMouseEnter: () => playSound("hover-item"), title: "New random seed" }, "Roll"))),
+        Row("Map code", h(CodeBox, { code: s.mapCode, feedback: s.codeFeedback, feedbackSeq: s.codeFeedbackSeq })),
         Row("Next map", h(Cycler, {
             options: [{ id: "new", name: "New seed" }, { id: "same", name: "Same seed" }],
             current: s.fixedSeed ? "same" : "new",
@@ -257,11 +499,8 @@ export default (registry) => {
     React = window.React;
     API = window["cs2/api"];
     panel$ = API.bindValue("randomMap", "panel", "");
-    try {
-        TextInput = registry.get(TEXT_INPUT, "TextInput");
-    } catch (e) {
-        TextInput = null;
-    }
+    preview$ = API.bindValue("randomMap", "preview", "{}");
+    thumb$ = API.bindValue("randomMap", "thumbnail", "");
     try {
         Field = registry.get(DETAIL_SECTION, "Field");
         if (typeof Field !== "function" && typeof Field !== "object") {
@@ -269,11 +508,20 @@ export default (registry) => {
         }
     } catch (e) {
         // A plain label-and-value row if the game's own one has moved.
-        Field = ({ label, children }) => h("div", { style: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: "0 24rem", minHeight: "36rem" } },
+        Field = ({ label, children }) => h("div", { style: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: "0 24rem", minHeight: "34rem" } },
             h("div", { style: { textTransform: "uppercase", color: "var(--menuTitleNormal)" } }, label), children);
     }
     OursContext = React.createContext(false);
     const Boundary = makeBoundary();
+
+    registry.extend(MAP_ITEM, "MapItem", (Original) => (props) => {
+        if (!props.map || props.map.id !== GENERATOR_ID) {
+            return h(Original, props);
+        }
+        const thumb = API.useValue(thumb$);
+        const map = thumb ? { ...props.map, thumbnail: thumb } : props.map;
+        return h(Original, { ...props, map });
+    });
 
     registry.extend(MAP_DETAIL, "MapDetail", (Original) => (props) => {
         const ours = props.selectedMap != null && props.selectedMap.id === GENERATOR_ID;
@@ -286,8 +534,18 @@ export default (registry) => {
             return h(Original, props);
         }
         const content = h(React.Fragment, null, h(Boundary, null, h(GeneratorPanel, null)), props.content);
-        return h(Original, { ...props, content });
+        const cls = (props.className ? props.className + " " : "") + "rm-detail-section";
+        // Hide CS2's generic coastal placeholder banner: GeneratorPanel renders our live 2D topographic preview.
+        return h(Original, { ...props, className: cls, preview: null, autoScroll: false, content });
     });
+
+    if (typeof document !== "undefined" && !document.getElementById("rm-panel-style")) {
+        const st = document.createElement("style");
+        st.id = "rm-panel-style";
+        // DetailSection's scrollable-content uses justify-content:flex-end, which pushes tall panels upward off-screen.
+        st.textContent = ".rm-detail-section [class*=\"scrollable-content\"] { justify-content: flex-start !important; }";
+        (document.head || document.documentElement).appendChild(st);
+    }
 
     maybeStartProbe(panel$);
     console.log("RandomMap: map generator panel ready.");
@@ -352,9 +610,6 @@ function runProbe(command) {
     try {
         switch (parts[0]) {
             case "select": {
-                // The "Random Map" entry in the map list; the click bubbles up to the entry's own handler.
-                // Since the 2026-12 update a Game Mode screen (Easy / Normal) comes first: pick the last mode offered
-                // (Normal), then the next "select" finds the map list.
                 const hits = findByText("Random Map");
                 report.found = hits.length;
                 if (hits.length) {
@@ -370,9 +625,18 @@ function runProbe(command) {
             }
             case "dump": {
                 const panel = document.getElementById("rm-panel");
+                const img = document.getElementById("rm-preview-img");
                 report.panel = !!panel;
                 report.panelRect = rectOf(panel);
                 report.screen = { w: window.innerWidth, h: window.innerHeight };
+                report.preview = {
+                    status: probeMeta.previewStatus,
+                    hasImage: probeMeta.hasPreviewImage,
+                    matchesKey: probeMeta.previewKeyMatches,
+                    imgRect: rectOf(img),
+                };
+                report.mapCode = probeMeta.mapCode;
+                report.preset = probeMeta.preset;
                 report.rows = Object.keys(probeRows).map((label) => {
                     const r = probeRows[label];
                     const row = r.id ? document.getElementById(r.id + "-row") : null;
@@ -397,14 +661,20 @@ function runProbe(command) {
                 }
                 break;
             }
+            case "set": {
+                const key = parts[1];
+                const val = parts.slice(2).join(":");
+                set(key, val);
+                report.key = key;
+                report.val = val;
+                break;
+            }
             default:
                 report.error = "unknown verb";
         }
     } catch (e) {
         report.error = String(e);
     }
-    // A modal in front of the screen ("Loading playset content..." since the 2026-12 update): the player cannot
-    // click yet and screenshots show only the dialog.
     report.busy = findByText("Please wait").length > 0;
     report.errors = probeErrors.slice();
     API.trigger("randomMap", "probeReport", seq + "|" + JSON.stringify(report));
@@ -454,7 +724,6 @@ function startProbe() {
     } catch (e) {
         sub = null;
     }
-    // Polling as well, in case the subscription's listener is not called for values set before it existed.
     setInterval(() => check(sub && sub.value !== undefined ? sub.value : probe$.value), 250);
     window.addEventListener("error", (e) => {
         if (probeErrors.length < 200) {

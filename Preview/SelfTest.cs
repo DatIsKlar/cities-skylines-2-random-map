@@ -768,6 +768,7 @@ internal static class SelfTest
         failures += CheckRetryRestore();
         failures += CheckMixStreams();
         failures += RealismMetrics.SelfTest();
+        failures += CheckMapCodeAndPreview();
         Console.WriteLine(failures == 0 ? "selftest PASSED" : $"selftest FAILED ({failures})");
         return failures == 0 ? 0 : 1;
     }
@@ -1094,6 +1095,111 @@ internal static class SelfTest
             g.m_WaterSurface[c] = top + 2f;
         }
         return () => Array.Copy(saved, g.m_WaterSurface, saved.Length);
+    }
+
+    private static int CheckMapCodeAndPreview()
+    {
+        int fail = 0;
+        var cases = new[]
+        {
+            new MapCode.Data { Preset = MapStyle.Surprise, Region = RegionChoice.BaseMap, Streams = StreamChoice.Normal, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 42, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Coast, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, OwnConnections = false, Seed = 812, BaseMap = "Mountain Village" },
+        };
+        foreach (MapCode.Data d in cases)
+        {
+            string code = MapCode.Encode(d);
+            if (!MapCode.TryDecode(code, out MapCode.Data back)
+                || back.Preset != d.Preset || back.Region != d.Region || back.Streams != d.Streams
+                || back.OwnConnections != d.OwnConnections || back.Seed != d.Seed || back.BaseMap != d.BaseMap
+                || Math.Abs(back.Hilliness - d.Hilliness) > 0.01f || Math.Abs(back.WaterAmount - d.WaterAmount) > 0.01f
+                || Math.Abs(back.ResourceAmount - d.ResourceAmount) > 0.01f || Math.Abs(back.ForestAmount - d.ForestAmount) > 0.01f
+                || (d.Preset == MapStyle.Custom && (back.Sea != d.Sea || back.Land != d.Land || back.River != d.River || back.Lakes != d.Lakes)))
+            {
+                Console.WriteLine($"FAIL MapCode round-trip: '{code}'");
+                fail++;
+            }
+        }
+        foreach (string bad in new[] { "", "RM2-SU-BM-N-10.10.10.10-1-42", "RM1-XX-BM-N-10.10.10.10-1-42", "RM1-SU-BM-N-99.10.10.10-1-42", "RM1-SU-BM-N-10.10.10.10-1-0" })
+        {
+            if (MapCode.TryDecode(bad, out _))
+            {
+                Console.WriteLine($"FAIL MapCode accepted invalid '{bad}'");
+                fail++;
+            }
+        }
+        string thumb = PreviewImage.GetCardThumbnailDataUrl();
+        if (thumb == null || !thumb.StartsWith("data:image/png;base64,", StringComparison.Ordinal) || thumb.Length < 4000)
+        {
+            Console.WriteLine("FAIL PreviewImage card thumbnail invalid");
+            fail++;
+        }
+        var preq = Program.SyntheticRequestPublic();
+        preq.m_Style = MapStyle.Coast;
+        preq.m_Region = RegionChoice.Fjords;
+        preq.m_Seed = 203;
+        preq.m_Resolution = 1024;
+        preq.m_WorldResolution = 0;
+        preq.m_TreeTarget = 0;
+        preq.m_OwnConnections = true;
+        preq.m_ChooseStart = true;
+        preq.m_StartTileCount = 9;
+        preq.m_Constraints.Clear();
+        preq.m_WorldResolution = 1024;
+        GenResult pres = TerrainGenerator.Generate(preq);
+        byte[] png = PreviewImage.RenderResultPng(pres, preq.m_SeaLevel, 256);
+        if (png.Length < 4000 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71)
+        {
+            Console.WriteLine($"FAIL PreviewImage 1024->256 PNG invalid (len {png.Length})");
+            fail++;
+        }
+        // Track 3 default ON check: procedural rocks + playable & world painted surfaces.
+        if (pres.m_RockX.Count < 100 || pres.m_RockX.Count > 14000
+            || pres.m_RockZ.Count != pres.m_RockX.Count || pres.m_RockRot.Count != pres.m_RockX.Count || pres.m_RockTier.Count != pres.m_RockX.Count)
+        {
+            Console.WriteLine($"FAIL Track 3a procedural-rocks count invalid ({pres.m_RockX.Count})");
+            fail++;
+        }
+        if (pres.m_SurfaceSplatResolution != 1024 || pres.m_SurfaceSplat == null || pres.m_SurfaceSplat.Length != 1024 * 1024 * 4)
+        {
+            Console.WriteLine("FAIL Track 3b playable surface splat missing or wrong size");
+            fail++;
+        }
+        else
+        {
+            long[] chSum = new long[4];
+            for (int i = 0; i < pres.m_SurfaceSplat.Length; i += 4)
+            {
+                chSum[0] += pres.m_SurfaceSplat[i];
+                chSum[1] += pres.m_SurfaceSplat[i + 1];
+                chSum[2] += pres.m_SurfaceSplat[i + 2];
+                chSum[3] += pres.m_SurfaceSplat[i + 3];
+            }
+            for (int c = 0; c < 4; c++)
+            {
+                if (chSum[c] == 0)
+                {
+                    Console.WriteLine($"FAIL Track 3b playable surface splat channel Extra{c + 1} is all zero");
+                    fail++;
+                }
+            }
+        }
+        if (pres.m_WorldSurfaceSplat == null || pres.m_WorldSurfaceSplat.Length != 1024 * 1024 * 2)
+        {
+            Console.WriteLine("FAIL Track 3b world surface splat missing or wrong size");
+            fail++;
+        }
+        // Track 3 opt-out check: no-procedural-rocks & no-painted-surfaces leave buffers empty/null.
+        preq.SetFlag(Flags.NoProceduralRocks);
+        preq.SetFlag(Flags.NoPaintedSurfaces);
+        preq.m_WorldResolution = 0;
+        GenResult offRes = TerrainGenerator.Generate(preq);
+        if (offRes.m_RockX.Count != 0 || offRes.m_SurfaceSplat != null || offRes.m_WorldSurfaceSplat != null)
+        {
+            Console.WriteLine("FAIL Track 3 generated rocks/splats when no-* opt-out flags were set");
+            fail++;
+        }
+        return fail;
     }
 
     private static Action Pond(GenResult g, (float x, float z) at, float radius, float level)

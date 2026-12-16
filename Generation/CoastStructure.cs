@@ -15,10 +15,11 @@ namespace RandomMap.Generation
         private const float kShoreDetailAmp = 0.24f;
         private const float kRiaRise = 0.35f / 680f;
 
-        private bool m_FCoastMouths, m_FCoastHeadlands, m_FCoastRias, m_FCoastArchipelago;
+        private bool m_FCoastMouths, m_FCoastHeadlands, m_FCoastRias, m_FCoastArchipelago, m_FCoastLagoons, m_HasLagoons, m_InletsDone;
         private bool m_FNeedHardLayer, m_FNeedCoastDetail;
-        private Noise m_NCoastDetail, m_NCoastArch;
+        private Noise m_NCoastDetail, m_NCoastArch, m_NCoastLagoon;
         private float m_ArchAniso = 2.0f, m_ArchThresh = 0.08f;
+        private float m_LagoonOffset = 0.14f, m_LagoonAmp = 0.21f;
         private bool m_HasSeaMouth;
         private float m_MouthX, m_MouthZ;
 
@@ -29,8 +30,30 @@ namespace RandomMap.Generation
             m_FCoastHeadlands = !m_Req.Flag(Flags.NoCoastHeadlands);
             m_FCoastRias = !m_Req.Flag(Flags.NoCoastRias);
             m_FCoastArchipelago = !m_Req.Flag(Flags.NoCoastArchipelago);
-            m_FNeedCoastDetail = m_P.m_Sea != SeaMode.None && (m_FCoastHeadlands || (m_FCoastArchipelago && m_P.m_Archipelago));
+            m_FCoastLagoons = !m_Req.Flag(Flags.NoCoastLagoons);
+            m_FNeedCoastDetail = m_P.m_Sea != SeaMode.None && (m_FCoastHeadlands || (m_FCoastArchipelago && m_P.m_Archipelago) || m_FCoastLagoons);
             m_FNeedHardLayer = m_FHardnessErosion || m_FNeedCoastDetail;
+
+            if (m_FCoastLagoons && (m_P.m_Sea == SeaMode.Coast || (m_P.m_Sea == SeaMode.Island && !m_P.m_Archipelago))
+                && m_P.m_HillAmp <= 78f && m_P.m_MtnBias <= 0.06f)
+            {
+                RegionChoice lreg = m_Out.m_Region;
+                bool rockyRegion = lreg == RegionChoice.Fjords || lreg == RegionChoice.Alpine
+                    || lreg == RegionChoice.Subarctic || lreg == RegionChoice.Highlands;
+                if (!rockyRegion)
+                {
+                    var lrng = new Rng(m_Req.m_Seed ^ 0x8C0A9);
+                    bool warm = lreg == RegionChoice.Tropical || lreg == RegionChoice.Subtropical || lreg == RegionChoice.Mediterranean;
+                    float chance = warm ? 0.78f : (m_P.m_HillAmp <= 45f ? 0.65f : 0.45f);
+                    if (lrng.NextFloat() < chance)
+                    {
+                        m_HasLagoons = true;
+                        m_NCoastLagoon = new Noise(m_Req.m_Seed ^ 0x8C0AA);
+                        m_LagoonOffset = lrng.Range(0.20f, 0.27f);
+                        m_LagoonAmp = lrng.Range(0.32f, 0.39f);
+                    }
+                }
+            }
 
             if (!m_FNeedCoastDetail && !m_FCoastMouths && !m_FCoastRias)
             {
@@ -170,6 +193,46 @@ namespace RandomMap.Generation
                 shift *= StartClearFactor(px, pz);
             }
             return land + shift;
+        }
+
+        /// <summary>
+        /// Track 4.2 (<see cref="Flags.CoastLagoons"/>): raises curving sandy barrier islands and spits offshore of
+        /// gentle depositional shorelines, enclosing sheltered shallow lagoons connected to the sea via wide tidal
+        /// passes. Suppressed off hard rocky headlands, river mouths, map borders, and starting tiles.
+        /// </summary>
+        private float ApplyCoastLagoons(float land, float x, float z, float px, float pz, float rock)
+        {
+            if (!m_HasLagoons || m_NCoastLagoon == null || land >= -0.02f || land <= -0.55f)
+            {
+                return land;
+            }
+            float edgeClear = 1f - SmoothStep(0.84f, 0.97f, Math.Max(Math.Abs(px), Math.Abs(pz)));
+            if (edgeClear <= 0.001f)
+            {
+                return land;
+            }
+            // Gently suppress only on the hardest rocky headlands so long depositional barrier islands stay continuous.
+            float softShore = 1f - 0.85f * SmoothStep(0.55f, 0.82f, rock);
+            // Smoothly sweep the barrier arc offshore so it encloses wide, navigable coastal lagoons (~0.9-1.8 km wide).
+            float warp = 0.070f * m_NCoastLagoon.Sample(px * 1.15f + 7.1f, pz * 1.15f - 4.3f);
+            float offDist = -land + warp;
+            float u = (offDist - m_LagoonOffset) / 0.072f;
+            if (u * u > 7.5f)
+            {
+                return land;
+            }
+            float barBell = (float)Math.Exp(-u * u);
+            // Broad along-shore modulation creates 2-5 km long curving barrier islands separated by wide tidal inlets.
+            float spitMask = SmoothStep(-0.16f, 0.18f, m_NCoastLagoon.Fbm(px * 1.25f - 5.4f, pz * 1.25f + 8.7f, 2));
+            if (spitMask <= 0.001f)
+            {
+                return land;
+            }
+            float mouthClear = m_HasSeaMouth ? SmoothStep(420f, 1050f, Dist(x, z, m_MouthX, m_MouthZ)) : 1f;
+            // Keep an open turquoise lagoon channel between the mainland shore and the barrier island.
+            float shoreFade = 1f - SmoothStep(-0.11f, -0.035f, land);
+            float lift = m_LagoonAmp * barBell * spitMask * softShore * mouthClear * edgeClear * shoreFade * StartClearFactor(px, pz);
+            return land + lift;
         }
 
         /// <summary>

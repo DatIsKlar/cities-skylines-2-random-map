@@ -379,7 +379,8 @@ namespace RandomMap.Systems
                 }
                 // Thin nature objects and remove base buildings before planting trees so a tree failure never leaves
                 // base rocks/buildings stranded in pits on the new heightmap.
-                ThinNatureObjects(res, settings?.ForestAmount ?? 1f, sea);
+                bool plantedRocks = PlantRocks(res);
+                ThinNatureObjects(res, settings?.ForestAmount ?? 1f, sea, skipRocks: plantedRocks);
                 RemoveBaseMapBuildings();
                 if (!PlantForests(res))
                 {
@@ -390,7 +391,14 @@ namespace RandomMap.Systems
             Step("textures and connections", () =>
             {
                 // ---- ground textures, dependants
-                ClearPaintedTextures();
+                if (res.m_SurfaceSplat != null)
+                {
+                    ApplyPaintedSurfaces(res);
+                }
+                else
+                {
+                    ClearPaintedTextures();
+                }
                 m_TerrainSystem.OnAreaChanged(new Bounds2(new float2(-kHalf - 100f), new float2(kHalf + 100f)));
                 EntityManager.AddComponent<Updated>(m_MapFeatureQuery);
                 if (own)
@@ -1051,6 +1059,142 @@ namespace RandomMap.Systems
             catch (Exception e)
             {
                 Mod.Log.Warn(e, "  clearing the painted ground textures failed; some sand or rock may show in odd places.");
+            }
+        }
+
+        /// <summary>
+        /// Writes Track 3b (<see cref="Flags.PaintedSurfaces"/>) terrain surface weights into CS2's native
+        /// m_UserSplatmap (4096x4096) and m_UserSplatmapWorld (1024x1024) RenderTextures using CS2's exact
+        /// PaintDither R8G8_UNorm nibble layout. Saved natively with the city; falls back to clearing on error.
+        /// </summary>
+        private void ApplyPaintedSurfaces(GenResult res)
+        {
+            var sw = Stopwatch.StartNew();
+            Texture2D playTex = null;
+            Texture2D worldTex = null;
+            try
+            {
+                RenderTexture rt = s_UserSplatmap(m_TerrainMaterialSystem);
+                if (rt == null)
+                {
+                    ClearPaintedTextures();
+                    return;
+                }
+                int dstW = rt.width;
+                int dstH = rt.height;
+                int srcN = res.m_SurfaceSplatResolution;
+                byte[] src = res.m_SurfaceSplat;
+                if (dstW <= 0 || dstH <= 0 || srcN <= 0 || src.Length != srcN * srcN * 4)
+                {
+                    ClearPaintedTextures();
+                    return;
+                }
+
+                // Bilinear upsample 1024x1024x4 -> dstW x dstH R8G8_UNorm with CS2's PaintDither checkerboard.
+                var raw = new byte[dstW * dstH * 2];
+                float sxScale = (float)srcN / dstW;
+                float szScale = (float)srcN / dstH;
+                Parallel.For(0, dstH, z =>
+                {
+                    float fz = (z + 0.5f) * szScale - 0.5f;
+                    int z0 = (int)Math.Floor(fz);
+                    float tz = fz - z0;
+                    int z1 = z0 + 1;
+                    if (z0 < 0) z0 = 0; else if (z0 >= srcN) z0 = srcN - 1;
+                    if (z1 < 0) z1 = 0; else if (z1 >= srcN) z1 = srcN - 1;
+                    int r0 = z0 * srcN;
+                    int r1 = z1 * srcN;
+                    int dstRow = z * dstW;
+                    const float inv255 = 15f / 255f;
+
+                    for (int x = 0; x < dstW; x++)
+                    {
+                        float fx = (x + 0.5f) * sxScale - 0.5f;
+                        int x0 = (int)Math.Floor(fx);
+                        float tx = fx - x0;
+                        int x1 = x0 + 1;
+                        if (x0 < 0) x0 = 0; else if (x0 >= srcN) x0 = srcN - 1;
+                        if (x1 < 0) x1 = 0; else if (x1 >= srcN) x1 = srcN - 1;
+
+                        int o00 = (r0 + x0) * 4;
+                        int o10 = (r0 + x1) * 4;
+                        int o01 = (r1 + x0) * 4;
+                        int o11 = (r1 + x1) * 4;
+                        float w00 = (1f - tx) * (1f - tz);
+                        float w10 = tx * (1f - tz);
+                        float w01 = (1f - tx) * tz;
+                        float w11 = tx * tz;
+
+                        float dither = ((x + z) & 1) != 0 ? 0.25f : 0.75f;
+                        int q1 = (int)((src[o00] * w00 + src[o10] * w10 + src[o01] * w01 + src[o11] * w11) * inv255 + dither);
+                        int q2 = (int)((src[o00 + 1] * w00 + src[o10 + 1] * w10 + src[o01 + 1] * w01 + src[o11 + 1] * w11) * inv255 + dither);
+                        int q3 = (int)((src[o00 + 2] * w00 + src[o10 + 2] * w10 + src[o01 + 2] * w01 + src[o11 + 2] * w11) * inv255 + dither);
+                        int q4 = (int)((src[o00 + 3] * w00 + src[o10 + 3] * w10 + src[o01 + 3] * w01 + src[o11 + 3] * w11) * inv255 + dither);
+                        if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                        if (q2 < 0) q2 = 0; else if (q2 > 15) q2 = 15;
+                        if (q3 < 0) q3 = 0; else if (q3 > 15) q3 = 15;
+                        if (q4 < 0) q4 = 0; else if (q4 > 15) q4 = 15;
+
+                        int o = (dstRow + x) * 2;
+                        raw[o] = (byte)((q2 << 4) | q1);
+                        raw[o + 1] = (byte)((q4 << 4) | q3);
+                    }
+                });
+
+                playTex = new Texture2D(dstW, dstH, GraphicsFormat.R8G8_UNorm, TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate)
+                {
+                    name = "RandomMapUserSplat",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                };
+                NativeArray<byte>.Copy(raw, playTex.GetRawTextureData<byte>());
+                playTex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                if (!rt.IsCreated())
+                {
+                    rt.Create();
+                }
+                Graphics.CopyTexture(playTex, rt);
+
+                RenderTexture rtWorld = s_UserSplatmapWorld(m_TerrainMaterialSystem);
+                bool wroteWorld = false;
+                if (rtWorld != null && res.m_WorldSurfaceSplat != null && res.m_WorldSurfaceSplat.Length == rtWorld.width * rtWorld.height * 2)
+                {
+                    worldTex = new Texture2D(rtWorld.width, rtWorld.height, GraphicsFormat.R8G8_UNorm, TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate)
+                    {
+                        name = "RandomMapUserSplatWorld",
+                        hideFlags = HideFlags.HideAndDontSave,
+                        filterMode = FilterMode.Point,
+                        wrapMode = TextureWrapMode.Clamp,
+                    };
+                    NativeArray<byte>.Copy(res.m_WorldSurfaceSplat, worldTex.GetRawTextureData<byte>());
+                    worldTex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                    if (!rtWorld.IsCreated())
+                    {
+                        rtWorld.Create();
+                    }
+                    Graphics.CopyTexture(worldTex, rtWorld);
+                    wroteWorld = true;
+                }
+                else
+                {
+                    rtWorld?.Release();
+                }
+
+                m_TerrainMaterialSystem.ForceUpdateWholeSplatmap();
+                Mod.Log.Info($"  painted surfaces: wrote {dstW}x{dstH} playable splat" +
+                             (wroteWorld ? $" + {rtWorld.width}x{rtWorld.height} world splat" : "") +
+                             $" ({sw.ElapsedMilliseconds} ms)");
+            }
+            catch (Exception e)
+            {
+                Mod.Log.Warn(e, "  applying painted ground textures failed; clearing painted textures instead.");
+                ClearPaintedTextures();
+            }
+            finally
+            {
+                if (playTex != null) UnityEngine.Object.Destroy(playTex);
+                if (worldTex != null) UnityEngine.Object.Destroy(worldTex);
             }
         }
 

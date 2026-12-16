@@ -85,9 +85,9 @@ namespace RandomMap.Generation
             ClearErosionWork();
             m_FErosionSmooth = !m_Req.Flag(Flags.NoErosionSmooth);
             float strength = Math.Max(0f, m_Req.m_Erosion) * (m_Out.m_Biome?.m_ErosionScale ?? 1f);
-            if (strength <= 0f || (m_Req.Flag(Flags.HydroBase) && !m_Req.Flag(Flags.HydroKeepErosion)))
+            if (strength <= 0f)
             {
-                return; // hydrobase: the base terrain is already drained along its own valleys (HydroBase.cs)
+                return;
             }
             bool hardEro = !m_Req.Flag(Flags.NoHardnessErosion);
             bool needSedWork = !m_Req.Flag(Flags.NoSlopeDiffusion) || !m_Req.Flag(Flags.NoAlluvialFans) || !m_Req.Flag(Flags.NoTalusScree)

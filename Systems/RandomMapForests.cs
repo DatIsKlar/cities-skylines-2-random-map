@@ -367,6 +367,124 @@ namespace RandomMap.Systems
             ecb.AddComponent(e, default(Updated));
         }
         /// <summary>
+        /// Replaces the base map's loose brushable rocks/decals with geology-driven boulders and outcrops placed by
+        /// Track 3a (<see cref="Flags.ProceduralRocks"/>). Orders all new rocks before deleting the old ones so an
+        /// error leaves the base map's rocks intact. Returns false when no procedural rocks were generated (leaving
+        /// <see cref="ThinNatureObjects"/> to handle base rocks as before).
+        /// </summary>
+        private bool PlantRocks(GenResult res)
+        {
+            int count = res.m_RockX.Count;
+            if (count == 0)
+            {
+                return false;
+            }
+            var small = new List<Entity>();
+            var medium = new List<Entity>();
+            var large = new List<Entity>();
+            using (EntityQuery q = EntityManager.CreateEntityQuery(new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<ObjectGeometryData>(), ComponentType.ReadOnly<PrefabData>() },
+                None = new[] { ComponentType.ReadOnly<PlantData>(), ComponentType.ReadOnly<TreeData>(), ComponentType.ReadOnly<BuildingData>() },
+            }))
+            using (NativeArray<Entity> all = q.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in all)
+                {
+                    ObjectGeometryData geom = EntityManager.GetComponentData<ObjectGeometryData>(e);
+                    if ((geom.m_Flags & Game.Objects.GeometryFlags.Brushable) == 0)
+                    {
+                        continue;
+                    }
+                    string name = m_PrefabSystem.GetPrefabName(e);
+                    if (!IsRockPrefabName(name))
+                    {
+                        continue;
+                    }
+                    float footprint = Math.Max(geom.m_Size.x, geom.m_Size.z);
+                    if (footprint <= 0.2f || footprint > 35f)
+                    {
+                        continue;
+                    }
+                    if (footprint < 4.5f) small.Add(e);
+                    else if (footprint < 10.5f) medium.Add(e);
+                    else large.Add(e);
+                }
+            }
+            if (small.Count == 0 && medium.Count == 0 && large.Count == 0)
+            {
+                Mod.Log.Warn("  procedural rocks: no brushable Boulder/Rock prefabs found; thinning base rocks instead.");
+                return false;
+            }
+            // Fall back cleanly between tiers if a bucket happens to be empty.
+            List<Entity> any = medium.Count > 0 ? medium : (small.Count > 0 ? small : large);
+            if (small.Count == 0) small = any;
+            if (medium.Count == 0) medium = any;
+            if (large.Count == 0) large = any;
+
+            var ecb = new EntityCommandBuffer(Allocator.Temp);
+            int removed;
+            try
+            {
+                var rng = new Rng(count ^ 0x520C1);
+                for (int i = 0; i < count; i++)
+                {
+                    byte tier = res.m_RockTier[i];
+                    List<Entity> bucket = tier == 0 ? small : (tier == 2 ? large : medium);
+                    Entity prefab = bucket[rng.Next(bucket.Count)];
+                    float x = res.m_RockX[i], z = res.m_RockZ[i];
+                    CreateTree(ecb, prefab, new float3(x, SampleHeights(res, x, z), z), res.m_RockRot[i], 0f, ref rng);
+                }
+                using (NativeArray<Entity> objects = m_NatureQuery.ToEntityArray(Allocator.Temp))
+                using (NativeArray<PrefabRef> prefabs = m_NatureQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
+                using (var oldRocks = new NativeList<Entity>(objects.Length, Allocator.Temp))
+                {
+                    for (int i = 0; i < objects.Length; i++)
+                    {
+                        Entity prefab = prefabs[i].m_Prefab;
+                        if (!EntityManager.HasComponent<ObjectGeometryData>(prefab))
+                        {
+                            continue;
+                        }
+                        Game.Objects.GeometryFlags flags = EntityManager.GetComponentData<ObjectGeometryData>(prefab).m_Flags;
+                        if ((flags & Game.Objects.GeometryFlags.Marker) != 0 || (flags & Game.Objects.GeometryFlags.Brushable) == 0
+                            || EntityManager.HasComponent<Game.Objects.Attached>(objects[i])
+                            || EntityManager.HasComponent<Game.Objects.Plant>(objects[i]))
+                        {
+                            continue;
+                        }
+                        oldRocks.Add(objects[i]);
+                    }
+                    ecb.Playback(EntityManager);
+                    RandomMapCleanupSystem.ArmCleanup();
+                    EntityManager.AddComponent<Deleted>(oldRocks.AsArray());
+                    removed = oldRocks.Length;
+                }
+            }
+            finally
+            {
+                ecb.Dispose();
+            }
+            Mod.Log.Info($"  rocks: removed {removed} base-map rocks/decals, planting {count} procedural rocks " +
+                         $"(prefabs: {small.Count} small, {medium.Count} medium, {large.Count} large)");
+            return true;
+        }
+
+        private static bool IsRockPrefabName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (name.StartsWith("Boulder", StringComparison.Ordinal) && name.Length == 9)
+            {
+                return char.IsDigit(name[7]) && char.IsDigit(name[8]);
+            }
+            if (name.StartsWith("Rock", StringComparison.Ordinal) && name.Length == 6)
+            {
+                return char.IsDigit(name[4]) && char.IsDigit(name[5]);
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Keeps the base map's trees only where the new map has forest, never under water. No trees are created, so a
         /// base map with few trees gives a sparse map.
         /// </summary>
@@ -404,7 +522,7 @@ namespace RandomMap.Systems
         /// follow the forest like trees; rocks stay only on steep dry ground (elsewhere they trace the old coastlines
         /// and hills). Other placed props are removed; markers and objects attached to a net are left alone.
         /// </summary>
-        private void ThinNatureObjects(GenResult res, float forestAmount, float sea)
+        private void ThinNatureObjects(GenResult res, float forestAmount, float sea, bool skipRocks = false)
         {
             const float kRockSlope = 0.35f;
             const float kRockKeep = 0.7f;
@@ -454,6 +572,10 @@ namespace RandomMap.Systems
                         plants++;
                         keep = !wet && Hash01(p.x, p.z) < res.m_Forest[c] * forestAmount;
                         if (keep) plantsKept++;
+                    }
+                    else if (skipRocks)
+                    {
+                        continue;
                     }
                     else
                     {

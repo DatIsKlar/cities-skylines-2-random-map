@@ -9,10 +9,6 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Preview-only: the flood capture hook + reference implementations (Generation/FloodBenchSupport.cs, `Preview floodbench`). -->
     <DefineConstants>$(DefineConstants);FLOOD_BENCH</DefineConstants>
-    <!-- Offline-only vector FbmSum (Generation/NoiseSimd.cs); the mod project never defines this.
-         OFF since 2026-12-08: bit-exact (Preview noisetest) but no gain on the real workload (see NOTES.md, speed stage B).
-         To switch it on again, uncomment the next line. -->
-    <!-- <DefineConstants>$(DefineConstants);RANDOMMAP_SIMD</DefineConstants> -->
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Generation/*.cs" />
