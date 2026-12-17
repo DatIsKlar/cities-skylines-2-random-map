@@ -60,6 +60,8 @@ internal static partial class Program
             case "yardstick":        return RealismMetrics.RunCli(args.Skip(1).ToArray());
             case "yardstick-detect":
             case "yardstick-render":
+            case "yardstick-discover":
+            case "yardstick-crop":
             {
                 int? yrc = null;
                 TryRunYardstickCommand(args[0], args.Skip(1).ToArray(), ref yrc);

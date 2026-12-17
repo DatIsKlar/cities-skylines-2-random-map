@@ -455,11 +455,11 @@ function GeneratorPanel() {
             ? h("div", { style: styles.customGroup, id: "rm-custom-group" },
                 Row("Sea", h(Cycler, { options: s.seas, current: s.sea, onPick: (v) => set("sea", v) })),
                 Row("Land", h(Cycler, { options: s.lands, current: s.land, onPick: (v) => set("land", v) })),
-                Row("River", h(Cycler, { options: s.rivers, current: s.river, onPick: (v) => set("river", v) })),
                 Row("Lakes", h(Cycler, { options: s.lakeOptions, current: s.lakes, onPick: (v) => set("lakes", v) })))
             : null,
         Row("Region", h(Cycler, { options: s.regions, current: s.region, onPick: (v) => set("region", v) })),
         s.regionInfo ? h("div", { style: styles.info }, s.regionInfo) : null,
+        Row("River", h(Cycler, { options: s.rivers, current: s.river, onPick: (v) => set("river", v) })),
         Row("Streams", h(Cycler, { options: s.streamOptions, current: s.streams, onPick: (v) => set("streams", v) })),
         Row("Hills and mountains", h(Stepper, { value: s.hills, min: 50, max: 200, onPick: (v) => set("hills", v) })),
         Row("Water", h(Stepper, { value: s.water, min: 50, max: 200, onPick: (v) => set("water", v) })),

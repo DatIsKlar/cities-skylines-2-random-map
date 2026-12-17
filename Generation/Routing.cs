@@ -19,6 +19,8 @@ namespace RandomMap.Generation
         public readonly List<float> m_Z = new List<float>();
         /// <summary>Absolute height of the net at each point.</summary>
         public readonly List<float> m_Y = new List<float>();
+        /// <summary>Absolute height of the natural ground before route-filled and road fitting (diagnostics).</summary>
+        public readonly List<float> m_NaturalGround = new List<float>();
         /// <summary>Height above the natural ground the route was planned on (bridge > 0, tunnel or cut &lt; 0).</summary>
         public readonly List<float> m_Elevation = new List<float>();
         /// <summary>Per point: 0 ground, 1 bridge, -1 tunnel or cut (the game layer reads it with the final ground).</summary>

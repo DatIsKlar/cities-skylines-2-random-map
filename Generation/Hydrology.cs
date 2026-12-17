@@ -394,13 +394,28 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                pits++;
                 float fillTo = basin.m_Level - kPitFillMargin;
                 if (basin.m_Floor < float.MaxValue)
                 {
                     fillTo = Math.Min(fillTo, basin.m_Floor - kWaterEps);
                 }
-                FillCells(basin.m_Cells, fillTo, hy, pitFill);
+                if (basin.m_RiverFed)
+                {
+                    // A river-fed basin has water directly adjacent: fill so the river cannot spill into it.
+                    pits++;
+                    FillCells(basin.m_Cells, fillTo, hy, pitFill);
+                }
+                else if (basin.m_MinH < sea + 0.5f)
+                {
+                    // Leave above-sea dry mountain/inland bowls natural instead of tabletop-filling them;
+                    // only raise cells below sea level so the sea cannot flood dry depressions.
+                    pits++;
+                    FillCells(basin.m_Cells, Math.Min(fillTo, sea + 0.5f), hy, pitFill);
+                }
+                else
+                {
+                    continue;
+                }
                 // A low road or the town's edge in the hollow held the fill under the sea: a dry pit the sea may flood.
                 // The ground round them is raised to just over the sea (the roads keep their height).
                 float aboveSea = Math.Min(basin.m_Level - kPitFillMargin, sea + 0.5f);
@@ -442,14 +457,23 @@ namespace RandomMap.Generation
                     lakes++;
                     continue;
                 }
-                // No safe spot for a source: the lake would drain, so fill it instead (logged, it was silent).
-                Log($"hydrology: lake of {pool.m_Cells.Count * cellArea / 1e6f:F2} km2 at level {level - sea:F1} m has no safe source spot: filled as a pit");
+                // No safe spot for a source: the lake would drain, so leave above-sea terrain natural
+                // (only raise below-sea cells to sea + 0.5 m, or fill if river-fed).
+                Log($"hydrology: lake of {pool.m_Cells.Count * cellArea / 1e6f:F2} km2 at level {level - sea:F1} m has no safe source spot: left dry");
                 foreach (int c in pool.m_Cells)
                 {
                     surface[c] = float.MinValue;
                 }
-                pits++;
-                FillCells(pool.m_Cells, level, hy, pitFill);
+                if (pool.m_Basin.m_RiverFed)
+                {
+                    pits++;
+                    FillCells(pool.m_Cells, level, hy, pitFill);
+                }
+                else if (pool.m_MinH < sea + 0.5f)
+                {
+                    pits++;
+                    FillCells(pool.m_Cells, Math.Min(level, sea + 0.5f), hy, pitFill);
+                }
             }
             return pitFill;
         }

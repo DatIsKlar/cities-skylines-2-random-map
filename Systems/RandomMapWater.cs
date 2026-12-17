@@ -30,10 +30,14 @@ namespace RandomMap.Systems
         /// reaches on the new terrain and refill it on its next step (the same path as moving the
         /// sea level slider in the editor; ResetToSealevel would use the base map's sea extent).
         /// </summary>
-        private void ResetWater(float2 hso, float sea)
+        private void ResetWater(float2 hso, float sea, bool wantBackdropSim = false)
         {
             WaterSimulation sim = s_WaterSim(m_WaterSystem);
             sim.ResetToLevel(hso.y - 10f, m_WaterSystem.WaterTexture, false, false);
+            if (wantBackdropSim && !m_WaterSystem.simulateBackdrop)
+            {
+                m_WaterSystem.simulateBackdrop = true;
+            }
             m_WaterSystem.SeaLevel = sea;
             m_WaterSystem.UseActiveCellsCulling = false;
         }
@@ -85,6 +89,36 @@ namespace RandomMap.Systems
                 {
                     Mod.Log.Info($"    source at ({lake.m_X:F0},{lake.m_Z:F0}) ground {ground:F1} level {lake.m_Level:F1} radius {lake.m_Radius:F0}");
                 }
+            }
+            int backdropAdded = 0;
+            foreach (LakeSource src in res.m_BackdropSources)
+            {
+                float ground = res.SampleWorldHeight(src.m_X, src.m_Z);
+                float h = src.m_Level - ground;
+                if (h < kMinSourceDepth)
+                {
+                    // On 56 m backdrop cells the riverbed sample can be slightly higher than the fine channel centre;
+                    // keep a modest floor above local ground so SourceStepBackdrop reliably feeds the channel.
+                    h = Math.Max(1.5f, h);
+                }
+                Entity e = ecb.CreateEntity(archetype);
+                ecb.SetComponent(e, new WaterSourceData
+                {
+                    m_ConstantDepth = 0,
+                    m_Radius = src.m_Radius,
+                    m_Height = h,
+                    m_Multiplier = 1f,
+                    m_Polluted = 0f,
+                    m_Id = m_WaterSystem.GetNextSourceId(),
+                    m_Modifier = 1f,
+                });
+                ecb.SetComponent(e, new Transform(new float3(src.m_X, ground, src.m_Z), quaternion.identity));
+                count++;
+                backdropAdded++;
+            }
+            if (backdropAdded > 0)
+            {
+                Mod.Log.Info($"  backdrop river sources added: {backdropAdded}");
             }
             return count;
         }
@@ -230,24 +264,30 @@ namespace RandomMap.Systems
                 {
                     for (int x = 0; x < n; x++)
                     {
-                        // Ground: the mean of the world-map pixels in this cell.
-                        float sum = 0f;
+                        // Ground: the mean of the world-map pixels in this cell (and min for narrow diagonal river cells).
+                        float sum = 0f, minG = float.MaxValue;
                         for (int dz = 0; dz < f; dz++)
                         {
                             int row = (Math.Min(z * f + dz, wres - 1)) * wres;
                             for (int dx = 0; dx < f; dx++)
                             {
-                                sum += res.m_WorldHeights[row + Math.Min(x * f + dx, wres - 1)];
+                                float gv = res.m_WorldHeights[row + Math.Min(x * f + dx, wres - 1)];
+                                sum += gv;
+                                if (gv < minG) minG = gv;
                             }
                         }
                         float ground = sum / (f * f);
                         int i = z * n + x;
                         float depth = sea - ground;
                         float surface = res.m_BackdropWater[i];
-                        if (surface > GenResult.Dry && surface - ground > Math.Max(depth, kMinWaterDepth))
+                        if (surface > GenResult.Dry)
                         {
-                            depth = surface - ground;
-                            river++;
+                            float riverGround = Math.Min(ground, minG + 1.0f);
+                            if (surface - riverGround > Math.Max(depth, kMinWaterDepth))
+                            {
+                                depth = surface - riverGround;
+                                river++;
+                            }
                         }
                         if (depth > kMinWaterDepth)
                         {

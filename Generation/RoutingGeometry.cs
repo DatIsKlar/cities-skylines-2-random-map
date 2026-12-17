@@ -291,6 +291,7 @@ namespace RandomMap.Generation
                 net.m_X.Add(xs[i]);
                 net.m_Z.Add(zs[i]);
                 net.m_Y.Add(y[i] + m_Req.m_SeaLevel);
+                net.m_NaturalGround.Add(NaturalCtrlHeight(xs[i], zs[i]) + m_Req.m_SeaLevel);
                 net.m_Elevation.Add(e);
                 net.m_Mode.Add(mode);
                 net.m_UnderSea.Add(underSea);
@@ -410,7 +411,7 @@ namespace RandomMap.Generation
                         // Extra bridge cost above kRtcFrom m so the crossover with tunnels moves down from ~35 m.
                         return TunnelCrossBridgeCost(e, railProfile);
                     }
-                    return e <= 4f ? 0.1f * e * e : BridgeCostPerMetre(e);
+                    return e <= 4f ? 0.22f * e * e : BridgeCostPerMetre(e);
                 }
                 if (railProfile && m_FRailBridgeLimit)
                 {
@@ -525,7 +526,15 @@ namespace RandomMap.Generation
         private static void TunnelProfile(float[] y, float[] along, float coastLen)
         {
             int count = y.Length;
-            float descentStart = Math.Max(0f, coastLen - 450f);
+            int kCoast = 0;
+            while (kCoast < count - 1 && along[kCoast] < coastLen)
+            {
+                kCoast++;
+            }
+            // Start descending early enough inland (at 6% grade, up to 1500 m back) so high coastal cliffs
+            // reach underground (<= -12 m) before entering the sea instead of building a raised peninsula over water.
+            float needDist = Clamp((y[kCoast] + 12f) / 0.06f, 450f, 1500f);
+            float descentStart = Math.Max(0f, coastLen - needDist);
             int k0 = 0;
             while (k0 < count - 1 && along[k0] < descentStart)
             {
@@ -534,8 +543,10 @@ namespace RandomMap.Generation
             float y0 = y[k0];
             for (int i = k0; i < count; i++)
             {
-                float ramp = y0 - 0.05f * (along[i] - along[k0]);
-                y[i] = Math.Max(ramp, kSeaTunnelDepth);
+                float ramp = y0 - 0.06f * (along[i] - along[k0]);
+                float target = Math.Max(ramp, kSeaTunnelDepth);
+                // On land (<= coastLen), never lift the road above its planned ground profile (prevents +7 m coastal berms).
+                y[i] = along[i] <= coastLen ? Math.Min(y[i], target) : target;
             }
         }
 

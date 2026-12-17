@@ -36,7 +36,9 @@ namespace RandomMap.Generation
             var ci = CultureInfo.InvariantCulture;
             string preset = d.Preset == MapStyle.Custom
                 ? $"CU.{SeaCode(d.Sea)}.{LandCode(d.Land)}.{RiverCode(d.River)}.{LakeCode(d.Lakes)}"
-                : PresetCode(d.Preset);
+                : d.River != RiverChoice.Random
+                    ? $"{PresetCode(d.Preset)}.{RiverCode(d.River)}"
+                    : PresetCode(d.Preset);
             int h = ClampInt((int)Math.Round(d.Hilliness * 10f), 5, 20);
             int w = ClampInt((int)Math.Round(d.WaterAmount * 10f), 5, 20);
             int r = ClampInt((int)Math.Round(d.ResourceAmount * 10f), 5, 20);
@@ -165,7 +167,16 @@ namespace RandomMap.Generation
                 return ParseSea(sub[1], out sea) && ParseLand(sub[2], out land)
                     && ParseRiver(sub[3], out river) && ParseLakes(sub[4], out lakes);
             }
-            switch (u)
+            string[] parts = u.Split('.');
+            if (parts.Length > 2)
+            {
+                return false;
+            }
+            if (parts.Length == 2 && !ParseRiver(parts[1], out river))
+            {
+                return false;
+            }
+            switch (parts[0])
             {
                 case "SU": preset = MapStyle.Surprise; return true;
                 case "IS": preset = MapStyle.Island; return true;

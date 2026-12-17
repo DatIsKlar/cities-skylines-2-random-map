@@ -784,6 +784,130 @@ internal static partial class Sweep
             {
                 list.Add((name + "-steep", $"{maxGrade:P1} at grade at ({gx:F0},{gz:F0})"));
             }
+
+            // Artificial earthen embankment / wedge:
+            //  1) Ground-mode points standing far above the true natural ground (e.g. route-filled pits).
+            //  2) Ground-mode cross-track linear berm rising sharply above flat surroundings on BOTH sides
+            //     (e.g. when a road freezes above a lowered start area or un-eroded corridor).
+            //  3) Land tunnel points whose tunnel cover raised final ground far above natural ground (valley dam).
+            if (net.m_NaturalGround != null && net.m_NaturalGround.Count == count)
+            {
+                float maxFill = 0f, fx = 0f, fz = 0f, fillRun = 0f, worstFillRun = 0f, frx = 0f, frz = 0f;
+                float maxBerm = 0f, bx = 0f, bz = 0f, bermRun = 0f, worstBermRun = 0f, brx = 0f, brz = 0f;
+                float maxTunnelDam = 0f, tdx = 0f, tdz = 0f;
+                for (int i = 0; i < count; i++)
+                {
+                    if (net.m_UnderSea[i])
+                    {
+                        fillRun = 0f;
+                        bermRun = 0f;
+                        continue;
+                    }
+                    float x = net.m_X[i], z = net.m_Z[i];
+                    if (net.m_Mode[i] == -1)
+                    {
+                        fillRun = 0f;
+                        bermRun = 0f;
+                        if (Math.Abs(x) < kHalf - 50f && Math.Abs(z) < kHalf - 50f)
+                        {
+                            // m_TunnelFloor can only raise ground up to net.m_Y + 15 m; clamping at y + 16 m ensures
+                            // genuinely buried mountain peaks (where lod:false > lod:true m_NaturalGround) never false-alarm.
+                            float tFill = Math.Min(Program.SamplePublic(res, x, z), net.m_Y[i] + 16f) - net.m_NaturalGround[i];
+                            if (tFill > maxTunnelDam)
+                            {
+                                maxTunnelDam = tFill;
+                                tdx = x;
+                                tdz = z;
+                            }
+                        }
+                        continue;
+                    }
+                    if (net.m_Mode[i] != 0)
+                    {
+                        fillRun = 0f;
+                        bermRun = 0f;
+                        continue;
+                    }
+                    // Allow short abutment ramps right next to bridges (within 100 m).
+                    bool nearBridge = (i > 0 && net.m_Mode[i - 1] == 1) || (i + 1 < count && net.m_Mode[i + 1] == 1);
+                    float fill = net.m_Y[i] - net.m_NaturalGround[i];
+                    if (!nearBridge && fill > maxFill)
+                    {
+                        maxFill = fill;
+                        fx = x;
+                        fz = z;
+                    }
+                    if (!nearBridge && fill > 6f)
+                    {
+                        fillRun += i > 0 ? along[i] - along[i - 1] : 0f;
+                        if (fillRun > worstFillRun)
+                        {
+                            worstFillRun = fillRun;
+                            frx = x;
+                            frz = z;
+                        }
+                    }
+                    else
+                    {
+                        fillRun = 0f;
+                    }
+
+                    // Cross-track isolated berm check: sample ±80 m and ±160 m perpendicular to the corridor.
+                    if (!nearBridge && i > 0 && i + 1 < count && Math.Abs(x) < kHalf - 200f && Math.Abs(z) < kHalf - 200f)
+                    {
+                        float tx = net.m_X[i + 1] - net.m_X[i - 1], tz = net.m_Z[i + 1] - net.m_Z[i - 1];
+                        float tl = MathF.Sqrt(tx * tx + tz * tz);
+                        if (tl > 10f)
+                        {
+                            float px = -tz / tl, pz = tx / tl;
+                            float lx80 = x - px * 80f, lz80 = z - pz * 80f;
+                            float rx80 = x + px * 80f, rz80 = z + pz * 80f;
+                            // Skip natural lakeside ridges/isthmuses where ±80 m lands on flat water (outerStep == 0).
+                            if (IsWet(res, sea, n, cell, lx80, lz80) || IsWet(res, sea, n, cell, rx80, rz80))
+                            {
+                                bermRun = 0f;
+                                continue;
+                            }
+                            float hC = Program.SamplePublic(res, x, z);
+                            float hL80 = Program.SamplePublic(res, lx80, lz80);
+                            float hR80 = Program.SamplePublic(res, rx80, rz80);
+                            float hL160 = Program.SamplePublic(res, x - px * 160f, z - pz * 160f);
+                            float hR160 = Program.SamplePublic(res, x + px * 160f, z + pz * 160f);
+                            float minDrop = hC - Math.Max(hL80, hR80);
+                            float outerStep = Math.Max(Math.Abs(hL80 - hL160), Math.Abs(hR80 - hR160));
+                            // Flat surroundings (outerStep small relative to the drop off the road) distinguish an
+                            // artificial road berm from a natural convex mountain ridgeline.
+                            bool isolatedBerm = minDrop > 3.5f && outerStep < Math.Min(3.5f, 0.45f * minDrop);
+                            if (isolatedBerm)
+                            {
+                                if (minDrop > maxBerm) { maxBerm = minDrop; bx = x; bz = z; }
+                                bermRun += along[i] - along[i - 1];
+                                if (bermRun > worstBermRun) { worstBermRun = bermRun; brx = x; brz = z; }
+                            }
+                            else
+                            {
+                                bermRun = 0f;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bermRun = 0f;
+                    }
+                }
+                if (maxFill > 12f || (worstFillRun > 300f && maxFill > 7f))
+                {
+                    list.Add((name + "-embankment-wedge", $"up to +{maxFill:F1} m fill above natural ground at ({fx:F0},{fz:F0}), {worstFillRun:F0} m run >6 m near ({frx:F0},{frz:F0})"));
+                }
+                else if (maxBerm > 6.5f || (worstBermRun > 250f && maxBerm > 3.8f))
+                {
+                    list.Add((name + "-embankment-wedge", $"isolated +{maxBerm:F1} m road berm above flat sides at ({bx:F0},{bz:F0}), {worstBermRun:F0} m run near ({brx:F0},{brz:F0})"));
+                }
+                else if (maxTunnelDam > 18f)
+                {
+                    list.Add((name + "-embankment-wedge", $"tunnel cover raised ground +{maxTunnelDam:F1} m above natural at ({tdx:F0},{tdz:F0})"));
+                }
+            }
         }
 
         foreach (NetStat st in netStats)
@@ -1307,6 +1431,127 @@ internal static partial class Sweep
             {
                 list.Add(("river-runs-uphill", $"water rises {rise:F2} m downstream at ({res.m_RiverLineX[riseAt]:F0},{res.m_RiverLineZ[riseAt]:F0})"));
             }
+
+            // Tributary confluence checks: dry dirt plug/dam at the mouth, and perpendicular 90-degree T-junctions.
+            DetectCreeks(res, sea, list);
+        }
+    }
+
+    private static void DetectCreeks(GenResult res, float sea, List<(string, string)> list)
+    {
+        if (res.m_CreekInfos == null || res.m_CreekInfos.Count == 0)
+        {
+            return;
+        }
+        int damCount = 0, tCount = 0;
+        float worstDamH = -999f, damX = 0f, damZ = 0f, worstDamLen = 0f;
+        float worstAngle = 0f, tx0 = 0f, tz0 = 0f;
+        foreach (CreekInfo ck in res.m_CreekInfos)
+        {
+            if (ck.m_X == null || ck.m_X.Length < 4)
+            {
+                continue;
+            }
+            int last = ck.m_X.Length - 1;
+            // 1. Mouth continuity / dirt dam check: walk the last 150 m of the creek and straight into the parent centre.
+            float dryLen = 0f, maxDryRun = 0f, bestDamH = -999f, dx0 = ck.m_X[last], dz0 = ck.m_Z[last];
+            void Probe(float qx, float qz, float targetSurf, float stepLen)
+            {
+                if (Math.Abs(qx) >= kHalf - 5f || Math.Abs(qz) >= kHalf - 5f) return;
+                float g = Program.SamplePublic(res, qx, qz);
+                float over = g - (sea + targetSurf);
+                if (over > -0.10f)
+                {
+                    dryLen += stepLen;
+                    if (dryLen > maxDryRun) maxDryRun = dryLen;
+                    if (over > bestDamH) { bestDamH = over; dx0 = qx; dz0 = qz; }
+                }
+                else
+                {
+                    dryLen = 0f;
+                }
+            }
+            int kStart = Math.Max(0, last - 6); // last ~150 m
+            for (int k = kStart; k < last; k++)
+            {
+                float seg = D(ck.m_X[k], ck.m_Z[k], ck.m_X[k + 1], ck.m_Z[k + 1]);
+                int subs = Math.Max(1, (int)Math.Ceiling(seg / 5f));
+                for (int s = 0; s < subs; s++)
+                {
+                    float u = (s + 0.5f) / subs;
+                    float qx = ck.m_X[k] + (ck.m_X[k + 1] - ck.m_X[k]) * u;
+                    float qz = ck.m_Z[k] + (ck.m_Z[k + 1] - ck.m_Z[k]) * u;
+                    float sf = ck.m_Surf[k] + (ck.m_Surf[k + 1] - ck.m_Surf[k]) * u;
+                    // Across the river bank lip (within ParentW + 25 m of the parent centre), judge against the parent's
+                    // actual water level so a raised sill right at the waterline is caught even if creek Surf stayed high.
+                    float distP = D(qx, qz, ck.m_ParentX, ck.m_ParentZ);
+                    float refSurf = distP <= ck.m_ParentW + 25f ? ck.m_ParentSurf : Math.Max(sf, ck.m_ParentSurf);
+                    Probe(qx, qz, refSurf, seg / subs);
+                }
+            }
+            // Bridge gap from creek's last point into the parent channel (if trimmed short by lastKeep or stopping at bank).
+            float gap = D(ck.m_X[last], ck.m_Z[last], ck.m_ParentX, ck.m_ParentZ);
+            if (gap > 5f)
+            {
+                int subs = Math.Max(1, (int)Math.Ceiling(gap / 5f));
+                for (int s = 0; s < subs; s++)
+                {
+                    float u = (s + 0.5f) / subs;
+                    float qx = ck.m_X[last] + (ck.m_ParentX - ck.m_X[last]) * u;
+                    float qz = ck.m_Z[last] + (ck.m_ParentZ - ck.m_Z[last]) * u;
+                    float sf = ck.m_Surf[last] + (ck.m_ParentSurf - ck.m_Surf[last]) * u;
+                    Probe(qx, qz, sf, gap / subs);
+                }
+            }
+            if (maxDryRun >= 10f || bestDamH >= 0.25f)
+            {
+                damCount++;
+                if (bestDamH > worstDamH || (bestDamH == worstDamH && maxDryRun > worstDamLen))
+                {
+                    worstDamH = bestDamH;
+                    worstDamLen = maxDryRun;
+                    damX = dx0;
+                    damZ = dz0;
+                }
+            }
+
+            // 2. Confluence angle: creek approach vector (last ~125 m) vs parent downstream tangent.
+            float ptl = MathF.Sqrt(ck.m_ParentTx * ck.m_ParentTx + ck.m_ParentTz * ck.m_ParentTz);
+            if (ptl > 0.5f)
+            {
+                int kRef = last;
+                float acc = 0f;
+                while (kRef > 0 && acc < 120f)
+                {
+                    acc += D(ck.m_X[kRef], ck.m_Z[kRef], ck.m_X[kRef - 1], ck.m_Z[kRef - 1]);
+                    kRef--;
+                }
+                float ax = ck.m_X[last] - ck.m_X[kRef], az = ck.m_Z[last] - ck.m_Z[kRef];
+                float al = MathF.Sqrt(ax * ax + az * az);
+                if (al > 20f)
+                {
+                    float dot = Math.Clamp((ax * ck.m_ParentTx + az * ck.m_ParentTz) / (al * ptl), -1f, 1f);
+                    float ang = MathF.Acos(dot) * 180f / MathF.PI;
+                    if (ang > 80f)
+                    {
+                        tCount++;
+                        if (ang > worstAngle)
+                        {
+                            worstAngle = ang;
+                            tx0 = ck.m_X[last];
+                            tz0 = ck.m_Z[last];
+                        }
+                    }
+                }
+            }
+        }
+        if (damCount > 0)
+        {
+            list.Add(("creek-mouth-dam", $"{damCount} creek mouth(s) blocked/disconnected (worst +{worstDamH:F2} m over water, {worstDamLen:F0} m dry at ({damX:F0},{damZ:F0}))"));
+        }
+        if (tCount > 0)
+        {
+            list.Add(("creek-t-junction", $"{tCount} creek(s) join at >80 deg (worst {worstAngle:F0} deg at ({tx0:F0},{tz0:F0}))"));
         }
     }
 

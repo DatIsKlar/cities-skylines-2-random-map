@@ -164,48 +164,48 @@ namespace RandomMap.Generation
                 case MapStyle.Archipelago:
                     p.SetupArchipelago(ref rng, ctx);
                     p.m_Recipe = "archipelago";
+                    p.ApplyPresetRiver(req.m_River, randomChance: 0f, narrowValley: false, ctx, req.m_Seed);
                     break;
                 case MapStyle.Island:
                     p.SetupIsland(ref rng, ctx);
                     p.m_Recipe = "island";
+                    p.ApplyPresetRiver(req.m_River, randomChance: 0.25f, narrowValley: false, ctx, req.m_Seed);
                     break;
                 case MapStyle.Coast:
                     p.SetupCoast(ref rng, ctx);
                     p.m_Recipe = "coast";
+                    p.ApplyPresetRiver(req.m_River, randomChance: 0.45f, narrowValley: false, ctx, req.m_Seed);
                     break;
                 case MapStyle.RiverValley:
-                    p.SetupRiver(ref rng, ctx);
+                    if (req.m_River != RiverChoice.None)
+                    {
+                        p.SetupRiver(ref rng, ctx);
+                        p.ApplyRiverKinds(req.m_River);
+                    }
                     p.m_PlainsAmp = 25f;
                     p.m_MtnAmp = rng.Range(300f, 700f);
                     p.m_MtnBias = 0.05f;
-                    p.m_Recipe = "river valley";
+                    p.m_Recipe = req.m_River == RiverChoice.None ? "valley (no river)" : "river valley";
                     break;
                 case MapStyle.Mountains:
                 {
                     p.SetupHighMountains(ref rng, ctx);
                     p.m_Recipe = "mountains";
-                    // Half the mountain maps get a river, in a narrower valley than River Valley's. Own RNG stream, so
-                    // the mountains themselves stay the same per seed.
-                    var rr = new Rng(req.m_Seed ^ 0x2A11E5);
-                    if (rr.NextFloat() < 0.5f)
-                    {
-                        p.SetupRiver(ref rr, ctx);
-                        p.m_ValleyWidth = rr.Range(0.08f, 0.13f);
-                        p.m_Recipe = "mountains + river";
-                    }
+                    p.ApplyPresetRiver(req.m_River, randomChance: 0.5f, narrowValley: true, ctx, req.m_Seed);
                     break;
                 }
                 case MapStyle.Lakes:
                     p.SetupLakes(ref rng, ctx);
                     p.m_Recipe = "lakes";
+                    p.ApplyPresetRiver(req.m_River, randomChance: 0.35f, narrowValley: false, ctx, req.m_Seed);
                     break;
                 default:
                 {
-                    // Custom mix, or Surprise Me (all parts random). Parts left on Random follow the region's tendencies.
+                    // Custom mix, or Surprise Me (all parts random, except explicit River choice is always honoured).
                     bool custom = req.m_Style == MapStyle.Custom;
                     SeaChoice sea = custom ? req.m_Sea : SeaChoice.Random;
                     LandChoice land = custom ? req.m_Land : LandChoice.Random;
-                    RiverChoice river = custom ? req.m_River : RiverChoice.Random;
+                    RiverChoice river = req.m_River;
                     LakeChoice lakes = custom ? req.m_Lakes : LakeChoice.Random;
                     Biomes.BiasMix(biome, req.m_Seed, ref sea, ref land, ref river, ref lakes);
                     p.SetupMix(ref rng, ctx, sea, land, river, lakes, !req.Flag(Flags.NoMixOwnStreams), req.m_Seed);
@@ -412,6 +412,44 @@ namespace RandomMap.Generation
             m_RiverHalfWidth = rng.Range(55f, 110f) * (float)Math.Sqrt(ctx.m_Water);
             m_ValleyWidth = rng.Range(0.25f, 0.45f);
             rng.Range(0.06f, 0.14f);
+        }
+
+        private void ApplyRiverKinds(RiverChoice riverChoice)
+        {
+            m_RiverSpring = riverChoice == RiverChoice.FromTheHills || riverChoice == RiverChoice.FromALake ? 1
+                : riverChoice == RiverChoice.FlowingThrough || riverChoice == RiverChoice.IntoALake ? 0 : -1;
+            m_RiverLakeHead = riverChoice == RiverChoice.FromALake ? 1 : riverChoice == RiverChoice.FromTheHills ? 0 : -1;
+            m_RiverIntoLake = riverChoice == RiverChoice.IntoALake ? 1 : riverChoice == RiverChoice.Random && m_Sea == SeaMode.None ? -1 : 0;
+        }
+
+        /// <summary>
+        /// Honours an explicit River dropdown choice on non-Custom presets (Coast, Island, Lakes, Mountains, Archipelago),
+        /// or rolls a river at randomChance on its own RNG stream (leaving the base land identical per seed).
+        /// </summary>
+        private void ApplyPresetRiver(RiverChoice riverChoice, float randomChance, bool narrowValley, Context ctx, int seed)
+        {
+            if (riverChoice == RiverChoice.None)
+            {
+                return;
+            }
+            var rr = new Rng(seed ^ 0x2A11E5);
+            bool want = riverChoice != RiverChoice.Random || rr.NextFloat() < randomChance;
+            if (!want)
+            {
+                return;
+            }
+            SetupRiver(ref rr, ctx);
+            if (narrowValley)
+            {
+                m_ValleyWidth = rr.Range(0.08f, 0.13f);
+            }
+            ApplyRiverKinds(riverChoice);
+            string tag = riverChoice == RiverChoice.FromALake ? "river from a lake"
+                : riverChoice == RiverChoice.IntoALake ? "river into a lake"
+                : riverChoice == RiverChoice.FromTheHills ? "river from the hills"
+                : riverChoice == RiverChoice.FlowingThrough ? "river flowing through"
+                : "river";
+            m_Recipe = m_Recipe + " + " + tag;
         }
 
         private void SetupHighMountains(ref Rng rng, Context ctx)

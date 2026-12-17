@@ -29,7 +29,7 @@ namespace RandomMap.Generation
         {
             public readonly List<int> m_Cells = new List<int>();
             public float m_Level = float.MinValue, m_MinH = float.MaxValue, m_LakeLevel;
-            public bool m_RiverFed, m_HasLake;
+            public bool m_RiverFed, m_HasLake, m_FalseGorge;
         }
 
         /// <summary>Returns the route cells of the pools the hydrology keeps as lakes. With fill also sets m_RouteFillLvl and raises m_RouteH.</summary>
@@ -172,6 +172,10 @@ namespace RandomMap.Generation
                 // Coarse 56 m route cells can bridge across a narrow 20 m mountain gorge outlet and hallucinate a
                 // 70-160 m deep "lake" over a dry valley; ignore non-river basins deeper than 35 m under route-water-avoid.
                 bool falseGorgeDam = m_FRouteWaterAvoid && !basin.m_RiverFed && poolDepth > 35f;
+                if (falseGorgeDam)
+                {
+                    basin.m_FalseGorge = true;
+                }
                 if (!falseGorgeDam && LakeRules.Admits(kind, m_P, pool.m_Cells.Count * cellArea, poolDepth, ownLakes))
                 {
                     keep[pi] = true;
@@ -242,6 +246,12 @@ namespace RandomMap.Generation
 
             if (fill)
             {
+                // Only raise shallow local pits that hydrology will genuinely pit-fill flat (<= 8 m deep, <= 1.2 km^2).
+                // Raising deep mountain valleys (falseGorgeDam, overflow basins, or hollows later breached by erosion
+                // and glacial troughs) made PlanGround float 30-180 m above the real valley floor and caused roads and
+                // railways to extrude giant earthen wedges across entire valleys.
+                const float kMaxRoutePitDepth = 8f;
+                const float kMaxRoutePitArea = 1200000f;
                 var lvl = new float[n * n];
                 for (int i = 0; i < lvl.Length; i++)
                 {
@@ -249,15 +259,25 @@ namespace RandomMap.Generation
                 }
                 foreach (RouteBasin basin in basins)
                 {
-                    if (!basin.m_HasLake)
+                    float depth = basin.m_Level - basin.m_MinH;
+                    if (basin.m_HasLake || basin.m_FalseGorge || basin.m_Cells.Count * cellArea > kMaxRoutePitArea)
+                    {
+                        continue;
+                    }
+                    if (basin.m_RiverFed && depth <= kMaxRoutePitDepth)
                     {
                         RaiseRouteCells(basin.m_Cells, basin.m_Level - 0.05f, lvl);
+                    }
+                    else if (!basin.m_RiverFed && basin.m_MinH < 0.5f)
+                    {
+                        RaiseRouteCells(basin.m_Cells, Math.Min(basin.m_Level - 0.05f, 0.5f), lvl);
                     }
                 }
                 for (int pi = 0; pi < pools.Count; pi++)
                 {
                     RouteBasin basin = basins[pools[pi].m_Basin];
-                    if (!keep[pi] && basin.m_HasLake)
+                    float depth = basin.m_LakeLevel - pools[pi].m_MinH;
+                    if (!keep[pi] && basin.m_HasLake && depth <= kMaxRoutePitDepth && pools[pi].m_Cells.Count * cellArea <= kMaxRoutePitArea)
                     {
                         RaiseRouteCells(pools[pi].m_Cells, basin.m_LakeLevel, lvl);
                     }

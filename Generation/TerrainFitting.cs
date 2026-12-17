@@ -69,12 +69,29 @@ namespace RandomMap.Generation
         // kElevClearance (the deck's drop to m_ElevCap) and kBridgeFillSlack (Hydrology.cs: water may rise this much back above
         // m_ElevCap) are a pair: water under a bridge stays 8 - 3 = 5 m below the deck. Change one, change the other.
         private const float kRoadMaskPad = 30f, kElevClearance = 8f, kElevInner = 20f, kElevOuter = 170f;
-        private const float kTunnelDefaultCover = 15f, kTunnelInner = 30f, kTunnelOuter = 230f;
+        private const float kTunnelDefaultCover = 15f, kTunnelInner = 10f, kTunnelOuter = 55f;
+        private const float kTunnelSeaInner = 30f, kTunnelSeaOuter = 160f, kMaxLandTunnelLift = 14f;
         private const float kCutPad = 20f, kShipLaneInner = 110f, kShipLaneOuter = 360f, kWorldEdgeBlend = 300f;
 
         private float m_StartLevel = kStartMinHeight;
 
-        private float StartTarget(float h) => Math.Max(kStartMinHeight, m_StartLevel + (h - m_StartLevel) * kStartKeepRelief);
+        private float StartTarget(float h)
+        {
+            float d = h - m_StartLevel;
+            float target = m_StartLevel + d * kStartKeepRelief;
+            // Smoothly cap extreme start-area cuts and fills (> 30 m -> max 45 m) when a steep mountain peak or deep
+            // valley clips the start-area blend, keeping normal terrain identical and staying above sea level.
+            float delta = target - h;
+            if (delta < -30f)
+            {
+                target = h - (30f + 15f * MathF.Tanh((-delta - 30f) / 25f));
+            }
+            else if (delta > 30f)
+            {
+                target = h + (30f + 15f * MathF.Tanh((delta - 30f) / 25f));
+            }
+            return Math.Max(kStartMinHeight, target);
+        }
 
         private void BuildConstraintFields()
         {
@@ -146,10 +163,10 @@ namespace RandomMap.Generation
                                 float inner = c.m_HalfWidth + (causeway ? 6f : 15f);
                                 float diff = Math.Abs(natural - y);
                                 // A cut (land above the road) gets wider, gentler sides than a fill: steep cut walls
-                                // render as bare rock.
+                                // render as bare rock. Keep fills compact so roads/tracks never sculpt wide artificial wedges.
                                 float blend = causeway ? Clamp(diff * 1.0f, 40f, 150f)
-                                    : natural > y ? Clamp(diff * 6f, 200f, 1000f)
-                                    : Clamp(diff * 3.5f, 150f, 800f);
+                                    : natural > y ? Clamp(diff * 6f, 80f, 500f)
+                                    : Clamp(diff * 3.5f, 35f, 180f);
                                 float w = 1f - SmoothStep(inner, inner + blend, d);
                                 if (w > 0f)
                                 {
@@ -179,10 +196,29 @@ namespace RandomMap.Generation
                             }
                             case ConstraintKind.Tunnel:
                             {
-                                float w = 1f - SmoothStep(c.m_HalfWidth + kTunnelInner, c.m_HalfWidth + kTunnelOuter, d);
+                                // Undersea/shore tunnels (c.m_Cover > 0) keep a wider protective seabed blanket; land
+                                // tunnels stay compact (10..55 m) and never extrude +100 m earthen dams sideways off
+                                // steep alpine cliffs into adjacent valleys.
+                                bool seaTunnel = c.m_Cover > 0f;
+                                float tIn = seaTunnel ? kTunnelSeaInner : kTunnelInner;
+                                float tOut = seaTunnel ? kTunnelSeaOuter : kTunnelOuter;
+                                float w = 1f - SmoothStep(c.m_HalfWidth + tIn, c.m_HalfWidth + tOut, d);
                                 if (w > 0f)
                                 {
-                                    float floor = y + (c.m_Cover > 0f ? c.m_Cover : kTunnelDefaultCover);
+                                    float floor = y + (seaTunnel ? c.m_Cover : kTunnelDefaultCover);
+                                    if (float.IsNaN(natural))
+                                    {
+                                        natural = NaturalCtrlHeight(x, z) + m_Req.m_SeaLevel;
+                                    }
+                                    if (!seaTunnel)
+                                    {
+                                        floor = Math.Min(floor, natural + kMaxLandTunnelLift);
+                                    }
+                                    else if (natural < m_Req.m_SeaLevel - 1.5f && y < m_Req.m_SeaLevel - 2f)
+                                    {
+                                        // Undersea tunnel cover over open ocean stays underwater (never extrudes a land dike).
+                                        floor = Math.Min(floor, m_Req.m_SeaLevel - 1.5f);
+                                    }
                                     if (w > tW || (w == tW && floor > tFloor))
                                     {
                                         tW = w;
@@ -228,11 +264,11 @@ namespace RandomMap.Generation
             });
         }
 
-        /// <summary>Shape plus start-area and river adjustments, without fitting; used to size blends.</summary>
+        /// <summary>Shape plus start-area and river adjustments, without fitting; used to size blends and plan routes.</summary>
         private float NaturalCtrlHeight(float x, float z)
         {
             RiverSample river = SampleRiver(x, z);
-            float h = TrendBesideRiver(x, z, ShapeWith(x, z, true), river);
+            float h = TrendBesideRiver(x, z, ShapeWith(x, z, false), river);
             float cx = (x + kHalf) / kCtrlCell - 0.5f;
             float cz = (z + kHalf) / kCtrlCell - 0.5f;
             float s = Bilinear(m_StartMask, cx, cz);
@@ -301,9 +337,63 @@ namespace RandomMap.Generation
             });
             m_Out.m_WorldResolution = wres;
             m_Out.m_WorldHeights = world;
+            BuildBackdropRiverSources();
             if (m_Req.m_BackdropWaterResolution > 0)
             {
                 BuildBackdropWater(m_Req.m_BackdropWaterResolution);
+            }
+        }
+
+        /// <summary>
+        /// Places water sources along flowing river stretches outside the playable square (±7168 m) so CS2's
+        /// simulated backdrop water (SourceStepBackdrop on 56 m cells) stays continuously filled instead of draining
+        /// dry at the border. Playable SourceStep ignores sources outside ±7168 m.
+        /// </summary>
+        private void BuildBackdropRiverSources()
+        {
+            m_Out.m_BackdropSources.Clear();
+            if (!m_P.m_River || m_RvCount < 2)
+            {
+                return;
+            }
+            float sea = m_Req.m_SeaLevel;
+            const float kMarginOut = 280f;
+            const float kOuterLimit = GenRequest.kWorldHalf - 600f;
+            const float kStepDist = 1100f;
+            float run = kStepDist;
+            for (int i = 0; i < m_RvCount; i++)
+            {
+                if (i > 0)
+                {
+                    run += m_RvS[i] - m_RvS[i - 1];
+                }
+                float x = m_RvX[i], z = m_RvZ[i];
+                float ax = Math.Abs(x), az = Math.Abs(z);
+                bool outsidePlayable = ax > kHalf + kMarginOut || az > kHalf + kMarginOut;
+                bool insideWorld = ax < kOuterLimit && az < kOuterLimit;
+                if (!outsidePlayable || !insideWorld || m_RvSurf[i] <= 0.3f)
+                {
+                    // Reset run when re-entering playable area so the first point outside an exit gets a source quickly.
+                    if (!outsidePlayable) run = kStepDist;
+                    continue;
+                }
+                if (run < kStepDist)
+                {
+                    continue;
+                }
+                run = 0f;
+                float radius = Clamp(Math.Max(m_RvW[i] * 1.15f, 80f), 80f, 170f);
+                m_Out.m_BackdropSources.Add(new LakeSource
+                {
+                    m_X = x,
+                    m_Z = z,
+                    m_Level = sea + m_RvSurf[i] + 0.5f,
+                    m_Radius = radius,
+                });
+            }
+            if (m_Out.m_BackdropSources.Count > 0)
+            {
+                Log($"river outside the map: {m_Out.m_BackdropSources.Count} backdrop water source(s)");
             }
         }
 

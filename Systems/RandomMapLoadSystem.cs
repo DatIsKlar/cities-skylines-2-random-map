@@ -342,6 +342,7 @@ namespace RandomMap.Systems
             {
                 SurveyTreeHeights();
                 ApplyHeightmaps(res, hso);
+                ResetSnow();
                 Mod.Log.Info($"  heightmaps applied at {sw.ElapsedMilliseconds} ms");
             });
 
@@ -362,7 +363,7 @@ namespace RandomMap.Systems
                     ForcedFailure("water-replace");
 #endif
                     int removed = ReplaceWaterSources(ecb);
-                    ResetWater(hso, sea);
+                    ResetWater(hso, sea, wantBackdropSim: res.m_BackdropSources.Count > 0);
                     // After ResetWater: it empties the water texture and setting the sea level rewrites the outside one.
                     ApplyWaterPrefill(fill);
                     ApplyBackdropPrefill(outsideFill);
@@ -473,6 +474,68 @@ namespace RandomMap.Systems
                 }
                 RandomMapState.LastRailCrossing = res.m_RailCrossing;
                 RandomMapState.LastStartCentre = own ? res.m_StartCentre : null;
+                RandomMapState.LastRegion = res.m_Region;
+                RandomMapState.LastConfluenceShot = null;
+                RandomMapState.LastBorderRiverShot = null;
+                RandomMapState.LastWorstFillShot = null;
+                RandomMapState.LastBackdropRiverProbes.Clear();
+                if (res.m_CreekInfos.Count > 0)
+                {
+                    // Prefer a main-river tributary (not a tiny side stream) so 9d-creek-confluence frames a prominent Y-junction.
+                    CreekInfo ci0 = res.m_CreekInfos.Find(c => !c.m_IsSideStream && c.m_X != null && c.m_X.Length > 0) ?? res.m_CreekInfos[0];
+                    if (ci0.m_X != null && ci0.m_X.Length > 0)
+                    {
+                        RandomMapState.LastConfluenceShot = new[] { ci0.m_ParentX, ci0.m_ParentZ };
+                    }
+                }
+                if (res.m_RiverLineX != null && res.m_RiverLineX.Length > 1)
+                {
+                    for (int i = 0; i + 1 < res.m_RiverLineX.Length; i++)
+                    {
+                        bool in0 = Math.Abs(res.m_RiverLineX[i]) < kHalf && Math.Abs(res.m_RiverLineZ[i]) < kHalf;
+                        bool in1 = Math.Abs(res.m_RiverLineX[i + 1]) < kHalf && Math.Abs(res.m_RiverLineZ[i + 1]) < kHalf;
+                        if (in0 != in1 && res.m_RiverLineSurface[i] > 0.3f)
+                        {
+                            // Place camera pivot 250 m inside the border, looking straight outward across the border along the river.
+                            int inside = in0 ? i : i + 1;
+                            int outside = in0 ? i + 1 : i;
+                            float ox = res.m_RiverLineX[outside] - res.m_RiverLineX[inside];
+                            float oz = res.m_RiverLineZ[outside] - res.m_RiverLineZ[inside];
+                            float yaw = Mathf.Atan2(ox, oz) * Mathf.Rad2Deg;
+                            float px = Mathf.Clamp(res.m_RiverLineX[inside], -kHalf + 300f, kHalf - 300f);
+                            float pz = Mathf.Clamp(res.m_RiverLineZ[inside], -kHalf + 300f, kHalf - 300f);
+                            RandomMapState.LastBorderRiverShot = new[] { px, pz, yaw };
+                            break;
+                        }
+                    }
+                    // Sample up to 6 flowing river points outside ±kHalf (350 m .. 3500 m past the border).
+                    float nextOut = 350f;
+                    for (int i = 0; i < res.m_RiverLineX.Length && RandomMapState.LastBackdropRiverProbes.Count < 6; i++)
+                    {
+                        float x = res.m_RiverLineX[i], z = res.m_RiverLineZ[i];
+                        float outside = Math.Max(Math.Abs(x) - kHalf, Math.Abs(z) - kHalf);
+                        if (outside >= nextOut && outside <= 3500f && res.m_RiverLineSurface[i] > 0.3f)
+                        {
+                            RandomMapState.LastBackdropRiverProbes.Add(new[] { x, z, sea + res.m_RiverLineSurface[i] });
+                            nextOut = outside + 550f;
+                        }
+                    }
+                }
+                float worstFill = -999f;
+                foreach (PlannedNet net in res.m_Planned)
+                {
+                    if ((net.m_Kind != PlannedKind.Road && net.m_Kind != PlannedKind.Rail) || net.m_NaturalGround == null) continue;
+                    for (int i = 0; i < net.Count && i < net.m_NaturalGround.Count; i++)
+                    {
+                        if (net.m_Mode[i] != 0 || net.m_UnderSea[i]) continue;
+                        float fill = net.m_Y[i] - net.m_NaturalGround[i];
+                        if (fill > worstFill)
+                        {
+                            worstFill = fill;
+                            RandomMapState.LastWorstFillShot = new[] { net.m_X[i], net.m_Z[i] };
+                        }
+                    }
+                }
 #endif
             });
             bool heightmapsFailed = failedStages.Contains("heightmaps");
@@ -740,6 +803,42 @@ namespace RandomMap.Systems
             finally
             {
                 UnityEngine.Object.Destroy(playable);
+            }
+        }
+
+        /// <summary>
+        /// Clears both playable snow (m_SnowHeights) and the world-backdrop snow-line lookup
+        /// (m_snowHeightBackdropTextureFinal) inherited from the base map. Without this, a snowy base map such as
+        /// Mountain Village or Verdant Vale smears snow across the backdrop of every random map (even Deserts) while
+        /// leaving the new playable peaks bare.
+        /// </summary>
+        private void ResetSnow()
+        {
+            try
+            {
+                SnowSystem snow = World.GetOrCreateSystemManaged<SnowSystem>();
+                if (snow == null || !snow.Loaded)
+                {
+                    return;
+                }
+                snow.DebugReset();
+                RenderTexture backdropSnow = snow.SnowHeightBackdropTexture;
+                if (backdropSnow != null && backdropSnow.IsCreated())
+                {
+                    using var cmd = new UnityEngine.Rendering.CommandBuffer { name = "RandomMapClearBackdropSnow" };
+                    cmd.SetRenderTarget(backdropSnow);
+                    cmd.ClearRenderTarget(false, true, Color.clear);
+                    Graphics.ExecuteCommandBuffer(cmd);
+                }
+                if (snow.SnowDepth != null)
+                {
+                    Shader.SetGlobalTexture("_SnowMap", snow.SnowDepth);
+                }
+                Mod.Log.Info("  snow: cleared base-map playable and backdrop snow");
+            }
+            catch (Exception e)
+            {
+                Mod.Log.Warn(e, "  resetting base-map snow failed; backdrop snow may reflect the base map.");
             }
         }
 
@@ -1281,6 +1380,16 @@ namespace RandomMap.Systems
             foreach (float[] c in res.m_CreekProbes)
             {
                 checks.Add(new CheckPoint { m_Kind = CheckKind.Creek, m_X = c[0], m_Z = c[1], m_Y = sea + c[2] });
+            }
+            int mouthCount = 0;
+            foreach (CreekInfo ci in res.m_CreekInfos)
+            {
+                if (ci.m_X == null || ci.m_X.Length < 4 || mouthCount >= 8) continue;
+                int last = ci.m_X.Length - 1;
+                if (last >= ci.m_Wet) continue; // skip sea-drained lower stretches near ocean
+                int kMouth = Math.Max(0, last - 1);
+                checks.Add(new CheckPoint { m_Kind = CheckKind.CreekMouth, m_X = ci.m_X[kMouth], m_Z = ci.m_Z[kMouth], m_Y = sea + ci.m_Surf[kMouth] });
+                mouthCount++;
             }
             foreach (float[] b in res.m_CreekBankProbes)
             {

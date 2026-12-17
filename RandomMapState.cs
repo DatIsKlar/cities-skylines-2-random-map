@@ -57,6 +57,16 @@ namespace RandomMap
         public static float[] LastRiverLake;
         /// <summary>A point on the first tributary (x, z, water height), or null without one.</summary>
         public static float[] LastCreek;
+        /// <summary>First tributary confluence point (x, z) for close-up autotest framing.</summary>
+        public static float[] LastConfluenceShot;
+        /// <summary>River crossing the playable border (x, z) for close-up autotest framing.</summary>
+        public static float[] LastBorderRiverShot;
+        /// <summary>Worst road/rail Ground fill point (x, z) for close-up autotest framing.</summary>
+        public static float[] LastWorstFillShot;
+        /// <summary>River probes OUTSIDE the playable square (±7168 m): (x, z, expected surface) for WaterBackdropTexture readback.</summary>
+        public static readonly List<float[]> LastBackdropRiverProbes = new List<float[]>();
+        /// <summary>Resolved region of the last generated random map (for climate-aware snow audit).</summary>
+        public static RegionChoice LastRegion;
 
         /// <summary>
         /// The last map's planned water for the self-test table: (kind 0 = lake/river source, 1 = river line point
@@ -89,6 +99,8 @@ namespace RandomMap
         Bank,
         /// <summary>On a tributary's channel: should hold some water.</summary>
         Creek,
+        /// <summary>At a tributary's mouth/confluence (0-50 m upstream of the parent bank): must connect without a dirt dam.</summary>
+        CreekMouth,
         /// <summary>50 m beside a tributary: should stay dry.</summary>
         CreekBank,
     }

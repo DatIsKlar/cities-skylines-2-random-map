@@ -197,6 +197,11 @@ namespace RandomMap.Generation
         /// GenResult.m_RetryRestoreDiff which fields differ from before the retry. No effect on the map.</summary>
         public bool m_CheckRetryRestore;
 
+        /// <summary>Offline discovery audit only: capture pre-fitting natural+carved heights (GenResult.m_NaturalHeights512)
+        /// at m_DiscoverNaturalRes (default 512; 2048 for close-up crops) for |final - natural| anomaly detection. Zero cost when false.</summary>
+        public bool m_CaptureDiscover;
+        public int m_DiscoverNaturalRes = 512;
+
         public void SetFlag(string name) => m_Flags.Add(name);
         public void ClearFlag(string name) => m_Flags.Remove(name);
 
@@ -251,6 +256,15 @@ namespace RandomMap.Generation
         /// <summary>Absolute water surface height.</summary>
         public float m_Level;
         public float m_Radius;
+    }
+
+    /// <summary>Exported tributary geometry and confluence tangent (diagnostics &amp; autotest; zero effect on map output).</summary>
+    public sealed class CreekInfo
+    {
+        public float[] m_X, m_Z, m_Surf, m_W;
+        public int m_Wet;
+        public float m_ParentX, m_ParentZ, m_ParentTx, m_ParentTz, m_ParentSurf, m_ParentW;
+        public bool m_IsSideStream;
     }
 
     /// <summary>The planner's route grids (256 x 256, cell 2 * playable half / 256), by reference; read-only for diagnostics.</summary>
@@ -314,11 +328,18 @@ namespace RandomMap.Generation
 
         public readonly List<LakeSource> m_Lakes = new List<LakeSource>();
 
+        /// <summary>Water sources outside the playable square (±7168 m) feeding simulated backdrop rivers.</summary>
+        public readonly List<LakeSource> m_BackdropSources = new List<LakeSource>();
+
         /// <summary>The mod's own planned connections, empty when the base map's are kept.</summary>
         public readonly List<PlannedNet> m_Planned = new List<PlannedNet>();
 
         /// <summary>Diagnostics only (env RANDOMMAP_ROUTEDIAG=1, else null): the route grids the planner used (Preview/RouteDiag.cs).</summary>
         public RouteDiagData m_RouteDiag;
+
+        /// <summary>Offline discovery audit only (GenRequest.m_CaptureDiscover): 512x512 pre-fitting natural+carved heights (absolute m).</summary>
+        public int m_NaturalResolution;
+        public float[] m_NaturalHeights512;
 
         /// <summary>Points along the river channel (x, z, water surface above sea) and beside it, for the self-test.</summary>
         public readonly List<float[]> m_RiverProbes = new List<float[]>();
@@ -326,6 +347,8 @@ namespace RandomMap.Generation
         public readonly List<float[]> m_CreekProbes = new List<float[]>();
         /// <summary>Points 50 m beside the tributaries (x, z): should stay dry.</summary>
         public readonly List<float[]> m_CreekBankProbes = new List<float[]>();
+        /// <summary>Geometry and confluence metadata of each generated tributary creek (for offline &amp; in-game audits).</summary>
+        public readonly List<CreekInfo> m_CreekInfos = new List<CreekInfo>();
         /// <summary>Worst head step of any creek: the steepest drop over 50 m of its bed within 300 m of its spring, as a fraction (0.05 = 5 %); NaN without creeks. Metric only.</summary>
         public float m_CreekHeadStep = float.NaN;
         public readonly List<float[]> m_BankProbes = new List<float[]>();
@@ -402,6 +425,28 @@ namespace RandomMap.Generation
             float tx = Math.Clamp(fx - x0, 0f, 1f);
             float tz = Math.Clamp(fz - z0, 0f, 1f);
             float[] h = m_Heights;
+            float a = h[z0 * n + x0] + (h[z0 * n + x1] - h[z0 * n + x0]) * tx;
+            float b = h[z1 * n + x0] + (h[z1 * n + x1] - h[z1 * n + x0]) * tx;
+            return a + (b - a) * tz;
+        }
+
+        /// <summary>World backdrop ground height at world (x, z) in [-28672, 28672], bilinear between world heightmap pixels.</summary>
+        public float SampleWorldHeight(float x, float z)
+        {
+            if (m_WorldHeights == null || m_WorldResolution <= 0)
+            {
+                return SampleHeight(x, z);
+            }
+            int n = m_WorldResolution;
+            float fx = (x + GenRequest.kWorldHalf) / (2f * GenRequest.kWorldHalf) * n - 0.5f;
+            float fz = (z + GenRequest.kWorldHalf) / (2f * GenRequest.kWorldHalf) * n - 0.5f;
+            int x0 = Math.Clamp((int)Math.Floor(fx), 0, n - 1);
+            int z0 = Math.Clamp((int)Math.Floor(fz), 0, n - 1);
+            int x1 = Math.Min(x0 + 1, n - 1);
+            int z1 = Math.Min(z0 + 1, n - 1);
+            float tx = Math.Clamp(fx - x0, 0f, 1f);
+            float tz = Math.Clamp(fz - z0, 0f, 1f);
+            float[] h = m_WorldHeights;
             float a = h[z0 * n + x0] + (h[z0 * n + x1] - h[z0 * n + x0]) * tx;
             float b = h[z1 * n + x0] + (h[z1 * n + x1] - h[z1 * n + x0]) * tx;
             return a + (b - a) * tz;

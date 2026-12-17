@@ -192,7 +192,9 @@ namespace RandomMap.Generation
             BuildConstraintFields();
             if (m_Req.m_OwnConnections)
             {
-                // Routes are planned on the natural terrain, then the terrain is fitted to them.
+                // Routes are planned directly on the natural terrain (with the starting area already levelled).
+                // Do NOT re-run BuildTrendField / BuildStartFields afterwards: lowering the surrounding hills and
+                // starting area under already-frozen road heights left highways standing on +4..9 m earthen wedges.
                 Lap("fields1");
                 PlanConnections();
                 if (s_RouteDiag)
@@ -200,8 +202,6 @@ namespace RandomMap.Generation
                     m_Out.m_RouteDiag = new RouteDiagData { m_N = kRouteRes, m_H = m_RouteH, m_Hs = m_RouteHs, m_River = m_RouteRiver, m_RiverNear = m_RouteRiverNear, m_Lake = m_RouteLake, m_Wet = m_RouteWet };
                 }
                 Lap("planconnections");
-                BuildTrendField();
-                BuildStartFields();
                 BuildConstraintFields();
             }
             Lap("fields2");
@@ -332,6 +332,28 @@ namespace RandomMap.Generation
                     heights[row + xi] = h < lo ? lo : (h > hi ? hi : h);
                 }
             });
+            if (m_Req.m_CaptureDiscover)
+            {
+                int dRes = m_Req.m_DiscoverNaturalRes > 0 ? m_Req.m_DiscoverNaturalRes : 512;
+                float dStep = 2f * kHalf / dRes;
+                var nat = new float[dRes * dRes];
+                ParallelRows("discover natural", dRes, zi =>
+                {
+                    LayerBuffers b = buffers.Value;
+                    float z = -kHalf + (zi + 0.5f) * dStep;
+                    LayerRow(-kHalf, lcell, z, b.Row);
+                    int row = zi * dRes;
+                    for (int xi = 0; xi < dRes; xi++)
+                    {
+                        float x = -kHalf + (xi + 0.5f) * dStep;
+                        LayerPixel(b.Row, -kHalf, lcell, x, b.L);
+                        float h = NaturalCarvedHeight(x, z, b.L) + sea;
+                        nat[row + xi] = h < lo ? lo : (h > hi ? hi : h);
+                    }
+                });
+                m_Out.m_NaturalResolution = dRes;
+                m_Out.m_NaturalHeights512 = nat;
+            }
             return heights;
         }
 
@@ -627,6 +649,27 @@ namespace RandomMap.Generation
         }
 
         /// <summary>L: the layer cache's values at this point (ShapeWith), or null.</summary>
+        /// <summary>
+        /// Natural landform + erosion + sediment + river/ravine/creek carve WITHOUT start-area flattening, road/rail
+        /// fills/cuts/tunnels/bridges, riverbank levee lift, or hydrology pit-fill. Used by offline discovery audit.
+        /// </summary>
+        private float NaturalCarvedHeight(float x, float z, float[] L = null)
+        {
+            RiverSample river = SampleRiver(x, z);
+            float h = ShapeWith(x, z, false, true, L);
+            float cx = (x + kHalf) / kCtrlCell - 0.5f;
+            float cz = (z + kHalf) / kCtrlCell - 0.5f;
+            if (m_Erosion != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            {
+                h -= ErosionAt(cx, cz);
+            }
+            if (m_Sediment != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            {
+                h += BSplineN(m_Sediment, kCtrlRes, cx, cz);
+            }
+            return CreekCarve(x, z, RavineCarve(x, z, RiverCarve(h, river)));
+        }
+
         private float FinalHeight(float x, float z, float[] L = null)
         {
             RiverSample river = SampleRiver(x, z);
@@ -677,7 +720,14 @@ namespace RandomMap.Generation
                 float floor = BilinearMasked(m_TunnelFloor, m_TunnelW, cx, cz);
                 if (h < floor)
                 {
-                    h += (floor - h) * tw;
+                    // For land mountain tunnels (smoothly above sea-level shore/undersea cover), monotonically
+                    // soft-cap tunnel roof lift to <= 12 m above true post-erosion ground so steep cliffs/valleys
+                    // never get +60 m earthen dikes extruded off them while keeping d(h)/dh in [0, 1] (no spikes).
+                    float gap = floor - h;
+                    float landFactor = SmoothStep(10f, 22f, floor);
+                    float cappedGap = gap > 8f ? 8f + 4f * MathF.Tanh((gap - 8f) / 8f) : gap;
+                    float lift = gap + (cappedGap - gap) * landFactor;
+                    h += lift * tw;
                     // Nor may the ground kept over a tunnel fill the river (tunnels never pass under rivers; the
                     // profile bridges them).
                     if (m_P.m_River)
@@ -715,7 +765,8 @@ namespace RandomMap.Generation
                     // crosses (m_Fill), or round the mouth of a river ending in a lake (a rim parted the lake from the
                     // river).
                     float tl = m_TlMask != null ? Math.Min(1f, 2f * TerminalField(m_TlMask, x, z)) : 0f;
-                    h += (floor - h) * (1f - onRoad) * (1f - ww) * river.m_Valley * river.m_Head * (1f - SmoothStep(1f, 4f, river.m_Fill)) * (1f - tl);
+                    float ckGate = m_CkGrid != null ? CreekLeveeGate(x, z) : 1f;
+                    h += (floor - h) * (1f - onRoad) * (1f - ww) * ckGate * river.m_Valley * river.m_Head * (1f - SmoothStep(1f, 4f, river.m_Fill)) * (1f - tl);
                 }
             }
             return h;

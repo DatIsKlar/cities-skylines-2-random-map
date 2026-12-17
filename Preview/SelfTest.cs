@@ -724,6 +724,131 @@ internal static class SelfTest
                     return () => { g.m_RiverLineX[k] = ax; g.m_RiverLineZ[k] = az; g.m_RiverLineX[k + 1] = bx; g.m_RiverLineZ[k + 1] = bz; };
                 },
             },
+            new Fault
+            {
+                // road-embankment-wedge: Ground-mode road standing > 12 m above natural ground away from bridge landings.
+                Name = "road on a 25 m earthen embankment wedge (ground mode)",
+                Expect = new[] { "road-embankment-wedge" },
+                Tolerate = new[] { "road-steep" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 0);
+                    PlannedNet road = Net(g, PlannedKind.Road, Line(x, z, x + 500f, z, 50f), 0, null);
+                    for (int i = 0; i < road.Count; i++)
+                    {
+                        float nat = road.m_Y[i];
+                        road.m_NaturalGround.Add(nat);
+                        if (i >= 3 && i <= 7) road.m_Y[i] = nat + 25f;
+                    }
+                    return AddNets(g, true, road);
+                },
+            },
+            new Fault
+            {
+                // rail-embankment-wedge: Ground-mode railway standing > 12 m above natural ground away from bridge landings.
+                Name = "railway on a 25 m earthen embankment wedge (ground mode)",
+                Expect = new[] { "rail-embankment-wedge" },
+                Tolerate = new[] { "rail-steep" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 0);
+                    PlannedNet road = Net(g, PlannedKind.Road, Line(x, z, x + 200f, z, 50f), 0, null);
+                    PlannedNet rail = Net(g, PlannedKind.Rail, Line(x, z + 600f, x + 500f, z + 600f, 50f), 0, null);
+                    for (int i = 0; i < rail.Count; i++)
+                    {
+                        float nat = rail.m_Y[i];
+                        rail.m_NaturalGround.Add(nat);
+                        if (i >= 3 && i <= 7) rail.m_Y[i] = nat + 25f;
+                    }
+                    return AddNets(g, true, road, rail);
+                },
+            },
+            new Fault
+            {
+                // road-embankment-wedge (cross-track berm variant): road stands +7 m on an isolated linear berm
+                // above flat surroundings even though m_Y == m_NaturalGround (catches lowered start-area wedges).
+                Name = "road standing on a +7 m isolated berm across flat land",
+                Expect = new[] { "road-embankment-wedge" },
+                Tolerate = new[] { "road-steep", "terrain-spike", "grid-crease" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 0);
+                    float[] saved = (float[])g.m_Heights.Clone();
+                    int r = g.m_Resolution;
+                    float px = 2f * kHalf / r;
+                    float baseH = Program.SamplePublic(g, x, z);
+                    for (int gz = 0; gz < r; gz++)
+                    {
+                        float wz = -kHalf + (gz + 0.5f) * px;
+                        float dz = Math.Abs(wz - z);
+                        if (dz > 220f) continue;
+                        for (int gx = 0; gx < r; gx++)
+                        {
+                            float wx = -kHalf + (gx + 0.5f) * px;
+                            if (wx < x - 40f || wx > x + 440f) continue;
+                            float berm = 7f * (1f - Smooth(dz / 60f));
+                            g.m_Heights[gz * r + gx] = baseH + berm;
+                        }
+                    }
+                    PlannedNet road = Net(g, PlannedKind.Road, Line(x, z, x + 400f, z, 50f), 0, null);
+                    for (int i = 0; i < road.Count; i++) road.m_NaturalGround.Add(road.m_Y[i]);
+                    Action undoNet = AddNets(g, true, road);
+                    return () => { undoNet(); Array.Copy(saved, g.m_Heights, saved.Length); };
+                },
+            },
+            new Fault
+            {
+                // creek-mouth-dam: a dirt plug across the mouth of a tributary (>= 0.25 m above water or >= 10 m dry).
+                Name = "creek mouth plugged by a +2 m dirt dam",
+                Expect = new[] { "creek-mouth-dam" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 1);
+                    float surf = Program.SamplePublic(g, x, z) - sea - 2f;
+                    var ck = new CreekInfo
+                    {
+                        m_X = new[] { x - 200f, x - 150f, x - 100f, x - 50f, x },
+                        m_Z = new[] { z, z, z, z, z },
+                        m_Surf = new[] { surf + 0.4f, surf + 0.3f, surf + 0.2f, surf + 0.1f, surf },
+                        m_W = new[] { 10f, 10f, 10f, 10f, 10f },
+                        m_ParentX = x,
+                        m_ParentZ = z,
+                        m_ParentTx = 1f,
+                        m_ParentTz = 0f,
+                        m_ParentSurf = surf,
+                    };
+                    g.m_CreekInfos.Add(ck);
+                    int at = g.m_CreekInfos.Count - 1;
+                    return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
+            new Fault
+            {
+                // creek-t-junction: tributary joining parent at > 80 deg (here 90 deg perpendicular).
+                Name = "creek joining parent at 90 degrees (T-junction)",
+                Expect = new[] { "creek-t-junction" },
+                Tolerate = new[] { "creek-mouth-dam" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 1);
+                    float surf = Program.SamplePublic(g, x, z) - sea + 5f;
+                    var ck = new CreekInfo
+                    {
+                        m_X = new[] { x, x, x, x, x },
+                        m_Z = new[] { z - 200f, z - 150f, z - 100f, z - 50f, z },
+                        m_Surf = new[] { surf, surf, surf, surf, surf },
+                        m_W = new[] { 10f, 10f, 10f, 10f, 10f },
+                        m_ParentX = x,
+                        m_ParentZ = z,
+                        m_ParentTx = 1f,
+                        m_ParentTz = 0f,
+                        m_ParentSurf = surf,
+                    };
+                    g.m_CreekInfos.Add(ck);
+                    int at = g.m_CreekInfos.Count - 1;
+                    return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
         };
 
         int failures = 0;
@@ -1107,21 +1232,29 @@ internal static class SelfTest
         {
             new MapCode.Data { Preset = MapStyle.Surprise, Region = RegionChoice.BaseMap, Streams = StreamChoice.Normal, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 42, BaseMap = "*" },
             new MapCode.Data { Preset = MapStyle.Coast, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Coast, River = RiverChoice.FromTheHills, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Lakes, River = RiverChoice.None, Region = RegionChoice.Subarctic, Streams = StreamChoice.None, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 99, BaseMap = "*" },
             new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, OwnConnections = false, Seed = 812, BaseMap = "Mountain Village" },
         };
         foreach (MapCode.Data d in cases)
         {
             string code = MapCode.Encode(d);
             if (!MapCode.TryDecode(code, out MapCode.Data back)
-                || back.Preset != d.Preset || back.Region != d.Region || back.Streams != d.Streams
+                || back.Preset != d.Preset || back.River != d.River || back.Region != d.Region || back.Streams != d.Streams
                 || back.OwnConnections != d.OwnConnections || back.Seed != d.Seed || back.BaseMap != d.BaseMap
                 || Math.Abs(back.Hilliness - d.Hilliness) > 0.01f || Math.Abs(back.WaterAmount - d.WaterAmount) > 0.01f
                 || Math.Abs(back.ResourceAmount - d.ResourceAmount) > 0.01f || Math.Abs(back.ForestAmount - d.ForestAmount) > 0.01f
-                || (d.Preset == MapStyle.Custom && (back.Sea != d.Sea || back.Land != d.Land || back.River != d.River || back.Lakes != d.Lakes)))
+                || (d.Preset == MapStyle.Custom && (back.Sea != d.Sea || back.Land != d.Land || back.Lakes != d.Lakes)))
             {
                 Console.WriteLine($"FAIL MapCode round-trip: '{code}'");
                 fail++;
             }
+        }
+        if (!MapCode.TryDecode("RM1-CO-FJ-M-14.8.12.7-1-203", out MapCode.Data legacy)
+            || legacy.Preset != MapStyle.Coast || legacy.River != RiverChoice.Random || legacy.Seed != 203)
+        {
+            Console.WriteLine("FAIL MapCode legacy bare-preset decode");
+            fail++;
         }
         foreach (string bad in new[] { "", "RM2-SU-BM-N-10.10.10.10-1-42", "RM1-XX-BM-N-10.10.10.10-1-42", "RM1-SU-BM-N-99.10.10.10-1-42", "RM1-SU-BM-N-10.10.10.10-1-0" })
         {

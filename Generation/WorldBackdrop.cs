@@ -81,6 +81,7 @@ namespace RandomMap.Generation
 
             m_Out.m_WorldResolution = wres;
             m_Out.m_WorldHeights = world;
+            BuildBackdropRiverSources();
             if (m_Req.m_BackdropWaterResolution > 0)
             {
                 BuildBackdropWater(m_Req.m_BackdropWaterResolution);
@@ -91,6 +92,17 @@ namespace RandomMap.Generation
         private float EvalWorldRaw(float x, float z, float[] L, float sea, float lo, float hi, float[] innerDelta, float[] outerDelta)
         {
             RiverSample river = SampleRiver(x, z);
+            if (river.m_Has)
+            {
+                // CS2's backdrop water simulation runs on a 56 m grid; widen narrow channels outside the playable border
+                // so the downscaled 56 m riverbed stays continuously below water surface instead of pinching shut.
+                float outside = Math.Max(Math.Abs(x) - kHalf, Math.Abs(z) - kHalf);
+                float widen = SmoothStep(120f, 450f, outside);
+                if (widen > 0f && river.m_W < 52f)
+                {
+                    river.m_W += (52f - river.m_W) * widen;
+                }
+            }
             float h = RiverCarve(TrendBesideRiver(x, z, ShapeWith(x, z, lod: false, bowls: true, L), river), river);
 
             float ed = SampleWorldDelta(x, z, innerDelta, outerDelta);

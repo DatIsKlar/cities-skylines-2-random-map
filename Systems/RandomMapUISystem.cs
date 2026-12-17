@@ -276,15 +276,14 @@ namespace RandomMap.Systems
             Prop(sb, "presetInfo", PresetInfo(s.Preset));
             SeaChoice sea = s.Sea;
             LandChoice land = s.Land;
-            RiverChoice river = s.River;
             LakeChoice lakes = s.Lakes;
             if (s.Preset != MapStyle.Custom)
             {
-                PresetParts(s.Preset, out sea, out land, out river, out lakes);
+                PresetParts(s.Preset, out sea, out land, out _, out lakes);
             }
             Prop(sb, "sea", sea.ToString());
             Prop(sb, "land", land.ToString());
-            Prop(sb, "river", river.ToString());
+            Prop(sb, "river", s.River.ToString());
             Prop(sb, "lakes", lakes.ToString());
             Options(sb, "presets", kPresetNames);
             Options(sb, "seas", kSeaNames);
@@ -566,12 +565,18 @@ namespace RandomMap.Systems
                             {
                                 CopyPresetToCustom(s);
                             }
+                            if (preset == MapStyle.RiverValley && s.River == RiverChoice.None)
+                            {
+                                s.River = RiverChoice.Random;
+                            }
                             s.Preset = preset;
                         }
                         break;
+                    case "river":
+                        if (Enum.TryParse(value, out RiverChoice rc)) s.River = rc;
+                        break;
                     case "sea":
                     case "land":
-                    case "river":
                     case "lakes":
                         if (s.Preset != MapStyle.Custom)
                         {
@@ -580,7 +585,6 @@ namespace RandomMap.Systems
                         }
                         if (key == "sea" && Enum.TryParse(value, out SeaChoice sc)) s.Sea = sc;
                         if (key == "land" && Enum.TryParse(value, out LandChoice lc)) s.Land = lc;
-                        if (key == "river" && Enum.TryParse(value, out RiverChoice rc)) s.River = rc;
                         if (key == "lakes" && Enum.TryParse(value, out LakeChoice kc)) s.Lakes = kc;
                         break;
                     case "hills":
@@ -632,9 +636,9 @@ namespace RandomMap.Systems
                             {
                                 s.Sea = d.Sea;
                                 s.Land = d.Land;
-                                s.River = d.River;
                                 s.Lakes = d.Lakes;
                             }
+                            s.River = d.River;
                             s.Region = d.Region;
                             s.Streams = d.Streams;
                             s.Hilliness = d.Hilliness;
@@ -692,10 +696,9 @@ namespace RandomMap.Systems
 
         private static void CopyPresetToCustom(RandomMapSetting s)
         {
-            PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out RiverChoice river, out LakeChoice lakes);
+            PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out _, out LakeChoice lakes);
             s.Sea = sea;
             s.Land = land;
-            s.River = river;
             s.Lakes = lakes;
         }
     }
