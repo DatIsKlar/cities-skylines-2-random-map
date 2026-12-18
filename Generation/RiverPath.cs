@@ -209,6 +209,7 @@ namespace RandomMap.Generation
             // Kept for the tributaries (Tributaries.cs).
             m_TrParent = parent;
             m_TrAcc = acc;
+            m_TrH = h;
 
             // Pick the river from all streams that leave the map or reach the sea, weighted towards big streams and
             // long runs across the map. 60 % of mountain maps and 35 % of others favour one rising on the map.

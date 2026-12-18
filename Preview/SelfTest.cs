@@ -801,6 +801,7 @@ internal static class SelfTest
                 // creek-mouth-dam: a dirt plug across the mouth of a tributary (>= 0.25 m above water or >= 10 m dry).
                 Name = "creek mouth plugged by a +2 m dirt dam",
                 Expect = new[] { "creek-mouth-dam" },
+                Tolerate = new[] { "creek-shallow" },
                 Apply = g =>
                 {
                     (float x, float z) = FindLand(g, sea, 1);
@@ -811,6 +812,8 @@ internal static class SelfTest
                         m_Z = new[] { z, z, z, z, z },
                         m_Surf = new[] { surf + 0.4f, surf + 0.3f, surf + 0.2f, surf + 0.1f, surf },
                         m_W = new[] { 10f, 10f, 10f, 10f, 10f },
+                        m_Wet = int.MaxValue,
+                        m_FlowsIn = true,
                         m_ParentX = x,
                         m_ParentZ = z,
                         m_ParentTx = 1f,
@@ -827,7 +830,7 @@ internal static class SelfTest
                 // creek-t-junction: tributary joining parent at > 80 deg (here 90 deg perpendicular).
                 Name = "creek joining parent at 90 degrees (T-junction)",
                 Expect = new[] { "creek-t-junction" },
-                Tolerate = new[] { "creek-mouth-dam" },
+                Tolerate = new[] { "creek-mouth-dam", "creek-shallow" },
                 Apply = g =>
                 {
                     (float x, float z) = FindLand(g, sea, 1);
@@ -838,6 +841,8 @@ internal static class SelfTest
                         m_Z = new[] { z - 200f, z - 150f, z - 100f, z - 50f, z },
                         m_Surf = new[] { surf, surf, surf, surf, surf },
                         m_W = new[] { 10f, 10f, 10f, 10f, 10f },
+                        m_Wet = int.MaxValue,
+                        m_FlowsIn = true,
                         m_ParentX = x,
                         m_ParentZ = z,
                         m_ParentTx = 1f,
@@ -847,6 +852,115 @@ internal static class SelfTest
                     g.m_CreekInfos.Add(ck);
                     int at = g.m_CreekInfos.Count - 1;
                     return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
+            new Fault
+            {
+                // creek-spring-low: on-map creek spring starting on flat meadow (< 28 m relief within 1.5 km).
+                Name = "creek spring on flat meadow",
+                Expect = new[] { "creek-spring-low" },
+                Tolerate = new[] { "creek-mouth-dam", "creek-shallow" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 1);
+                    float surf = Program.SamplePublic(g, x, z) - sea + 300f;
+                    var ck = new CreekInfo
+                    {
+                        m_X = new[] { x - 200f, x - 150f, x - 100f, x - 50f, x },
+                        m_Z = new[] { z, z, z, z, z },
+                        m_Surf = new[] { surf, surf, surf, surf, surf },
+                        m_W = new[] { 12f, 12f, 12f, 12f, 12f },
+                        m_Wet = int.MaxValue,
+                        m_FlowsIn = false,
+                        m_ParentX = x,
+                        m_ParentZ = z,
+                        m_ParentTx = 1f,
+                        m_ParentTz = 0f,
+                        m_ParentSurf = surf,
+                    };
+                    g.m_CreekInfos.Add(ck);
+                    int at = g.m_CreekInfos.Count - 1;
+                    return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
+            new Fault
+            {
+                // creek-shallow: creek channel < 1.45 m deep / < 6.5 m half-width (muddy brown worm ditch).
+                Name = "shallow narrow creek ditch",
+                Expect = new[] { "creek-shallow" },
+                Tolerate = new[] { "creek-mouth-dam" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 1);
+                    float g0 = Program.SamplePublic(g, x, z);
+                    float surf = g0 - sea + 0.6f;
+                    var ck = new CreekInfo
+                    {
+                        m_X = new[] { x - 400f, x - 350f, x - 300f, x - 250f, x - 200f, x - 150f, x - 100f, x - 50f, x },
+                        m_Z = new[] { z, z, z, z, z, z, z, z, z },
+                        m_Surf = new[] { surf, surf, surf, surf, surf, surf, surf, surf, surf },
+                        m_W = new[] { 5f, 5f, 5f, 5f, 5f, 5f, 5f, 5f, 5f },
+                        m_Wet = int.MaxValue,
+                        m_FlowsIn = true,
+                        m_ParentX = x,
+                        m_ParentZ = z,
+                        m_ParentTx = 1f,
+                        m_ParentTz = 0f,
+                        m_ParentSurf = surf,
+                    };
+                    g.m_CreekInfos.Add(ck);
+                    int at = g.m_CreekInfos.Count - 1;
+                    return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
+            new Fault
+            {
+                // rail-shallow-cut: 400 m rail stretch in mode -1 only 3.5 m below ground (open concrete trench).
+                Name = "rail in 3.5 m shallow concrete trench",
+                Expect = new[] { "rail-shallow-cut" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 2);
+                    var rail = new PlannedNet { m_Kind = PlannedKind.Rail };
+                    for (int i = 0; i < 6; i++)
+                    {
+                        float px = x + i * 80f, pz = z;
+                        float gh = Program.SamplePublic(g, px, pz);
+                        rail.m_X.Add(px);
+                        rail.m_Z.Add(pz);
+                        rail.m_Y.Add(gh - 3.5f);
+                        rail.m_NaturalGround.Add(gh);
+                        rail.m_Elevation.Add(-3.5f);
+                        rail.m_Mode.Add(-1);
+                        rail.m_UnderSea.Add(false);
+                        rail.m_OverRiver.Add(false);
+                    }
+                    return AddNets(g, true, rail);
+                },
+            },
+            new Fault
+            {
+                // road-shallow-cut: 400 m road stretch in mode -1 only 3.5 m below ground (open concrete trench).
+                Name = "road in 3.5 m shallow concrete trench",
+                Expect = new[] { "road-shallow-cut" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 2);
+                    var road = new PlannedNet { m_Kind = PlannedKind.Road };
+                    for (int i = 0; i < 6; i++)
+                    {
+                        float px = x + i * 80f, pz = z;
+                        float gh = Program.SamplePublic(g, px, pz);
+                        road.m_X.Add(px);
+                        road.m_Z.Add(pz);
+                        road.m_Y.Add(gh - 3.5f);
+                        road.m_NaturalGround.Add(gh);
+                        road.m_Elevation.Add(-3.5f);
+                        road.m_Mode.Add(-1);
+                        road.m_UnderSea.Add(false);
+                        road.m_OverRiver.Add(false);
+                    }
+                    return AddNets(g, true, road);
                 },
             },
         };

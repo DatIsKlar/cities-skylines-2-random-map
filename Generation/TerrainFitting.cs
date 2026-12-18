@@ -162,10 +162,10 @@ namespace RandomMap.Generation
                                 bool causeway = island && natural < m_Req.m_SeaLevel;
                                 float inner = c.m_HalfWidth + (causeway ? 6f : 15f);
                                 float diff = Math.Abs(natural - y);
-                                // A cut (land above the road) gets wider, gentler sides than a fill: steep cut walls
-                                // render as bare rock. Keep fills compact so roads/tracks never sculpt wide artificial wedges.
+                                // Keep cuts compact enough (40..160 m) that cliffside roads never scoop giant shelves
+                                // out of steep fjord/alpine walls, while staying gentle enough (~15-22%) to stay grassed.
                                 float blend = causeway ? Clamp(diff * 1.0f, 40f, 150f)
-                                    : natural > y ? Clamp(diff * 6f, 80f, 500f)
+                                    : natural > y ? Clamp(diff * 4.5f, 40f, 160f)
                                     : Clamp(diff * 3.5f, 35f, 180f);
                                 float w = 1f - SmoothStep(inner, inner + blend, d);
                                 if (w > 0f)
@@ -391,6 +391,7 @@ namespace RandomMap.Generation
                     m_Radius = radius,
                 });
             }
+            AddBackdropCreekSources(kMarginOut, kOuterLimit, kStepDist);
             if (m_Out.m_BackdropSources.Count > 0)
             {
                 Log($"river outside the map: {m_Out.m_BackdropSources.Count} backdrop water source(s)");
@@ -425,6 +426,10 @@ namespace RandomMap.Generation
                         }
                         // Half a cell wider than the channel, so even a narrow river is a line of cells.
                         float rs = RiverSurfaceAt(x, z, 0.5f * cell);
+                        if (float.IsNaN(rs) && m_Creeks != null)
+                        {
+                            rs = CreekBackdropSurfaceAt(x, z, 0.5f * cell);
+                        }
                         if (!float.IsNaN(rs) && rs > 0.3f)
                         {
                             water[zi * bres + xi] = sea + rs;

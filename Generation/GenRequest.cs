@@ -265,6 +265,8 @@ namespace RandomMap.Generation
         public int m_Wet;
         public float m_ParentX, m_ParentZ, m_ParentTx, m_ParentTz, m_ParentSurf, m_ParentW;
         public bool m_IsSideStream;
+        public bool m_FlowsIn;
+        public float m_SpringRelief;
     }
 
     /// <summary>The planner's route grids (256 x 256, cell 2 * playable half / 256), by reference; read-only for diagnostics.</summary>

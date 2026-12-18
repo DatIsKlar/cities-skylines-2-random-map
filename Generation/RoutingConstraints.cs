@@ -102,10 +102,12 @@ namespace RandomMap.Generation
                 rail.m_Y[i] = y[i];
                 rail.m_Elevation[i] = y[i] - ground[i];
                 float e = rail.m_Elevation[i];
-                rail.m_Mode[i] = rail.m_OverRiver[i] || e > 4f ? (sbyte)1 : e < -1.5f ? (sbyte)-1 : (sbyte)0;
+                float distRoad = DistanceTo(road, rail.m_X[i], rail.m_Z[i], out float roadY);
+                float cutElev = (y[i] - m_Req.m_SeaLevel < 1.5f || distRoad < 60f) ? kModeSeaCutElev : kModeCutElev;
+                rail.m_Mode[i] = rail.m_OverRiver[i] || e > kModeBridgeElev ? (sbyte)1 : e < cutElev ? (sbyte)-1 : (sbyte)0;
                 // Beside the avenue and well above it (the crossing's ramps) the railway is a viaduct, not an
                 // embankment.
-                if (rail.m_Mode[i] == 0 && DistanceTo(road, rail.m_X[i], rail.m_Z[i], out float roadY) < 80f && y[i] - roadY > 3f)
+                if (rail.m_Mode[i] == 0 && distRoad < 80f && y[i] - roadY > 3f)
                 {
                     rail.m_Mode[i] = 1;
                     raised++;
@@ -441,7 +443,7 @@ namespace RandomMap.Generation
                 // Both endpoints must be elevated: a 1->0 abutment segment stays Ground so terrain meets the bridge end cleanly
                 // instead of carving an 8 m cap pit under the landing (D20 tested: worsened road/rail bridges and dug below sea).
                 else if (net.m_Mode[i] == 1 && net.m_Mode[i + 1] == 1) kind = ConstraintKind.Elevated;
-                else if (e < -15f) kind = ConstraintKind.Tunnel;
+                else if (e < -11.5f) kind = ConstraintKind.Tunnel;
                 else if (net.m_Mode[i] == -1 || net.m_Mode[i + 1] == -1)
                 {
                     float groundHere = 0.5f * (net.m_Y[i] + net.m_Y[i + 1]) - m_Req.m_SeaLevel - e;

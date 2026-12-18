@@ -37,6 +37,10 @@ namespace RandomMap.Generation
                     float reach = w + 60f + 150f;
                     float x0 = Math.Min(ck.X[k], ck.X[k + 1]) - reach, x1 = Math.Max(ck.X[k], ck.X[k + 1]) + reach;
                     float z0 = Math.Min(ck.Z[k], ck.Z[k + 1]) - reach, z1 = Math.Max(ck.Z[k], ck.Z[k + 1]) + reach;
+                    if (x1 < -kHalf || x0 > kHalf || z1 < -kHalf || z0 > kHalf)
+                    {
+                        continue;
+                    }
                     int cx0 = Math.Max(0, (int)((x0 + kHalf) / kCtrlCell)), cx1 = Math.Min(n - 1, (int)((x1 + kHalf) / kCtrlCell));
                     int cz0 = Math.Max(0, (int)((z0 + kHalf) / kCtrlCell)), cz1 = Math.Min(n - 1, (int)((z1 + kHalf) / kCtrlCell));
                     for (int cz = cz0; cz <= cz1; cz++)

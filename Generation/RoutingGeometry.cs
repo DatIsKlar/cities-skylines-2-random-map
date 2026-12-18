@@ -9,7 +9,7 @@ namespace RandomMap.Generation
 
         private const float kBridgeSeaClear = 12f, kBridgeRiverClear = 10f;
         private const float kRoadCrossNear = 45f, kRoadCrossUnder = 12f, kRoadCrossOver = 9f;
-        private const float kModeBridgeElev = 4f, kModeCutElev = -1.5f;
+        private const float kModeBridgeElev = 4f, kModeCutElev = -7.5f, kModeSeaCutElev = -1.5f;
 
         /// <summary>Cells -> smooth polyline with a height profile.</summary>
         private PlannedNet BuildNet(PlannedKind kind, List<int> cells, bool toEdge, int tunnelFromCell = -1, bool fromEdge = false, int anchor = -1,
@@ -283,10 +283,14 @@ namespace RandomMap.Generation
                 float e = y[i] - ground[i];
                 bool underSea = along[i] > coastAlong;
                 bool overRiver = !float.IsNaN(riverUnder[i]) && !underSea;
+                // Keep shallow cuts (0..-8.5 m above sea + 1.5 m) at grade so TerrainFitting carves gentle grassy
+                // cuttings instead of CS2's concrete retaining-wall sunken trenches; keep near-sea cuts in mode -1
+                // so RoutingConstraints covers them as tunnels instead of digging below sea level.
+                float cutElev = y[i] < 1.5f ? kModeSeaCutElev : kModeCutElev;
                 sbyte mode = kind == PlannedKind.Ship || kind == PlannedKind.Power ? (sbyte)0
                     : underSea ? (sbyte)-1
                     : overRiver || e > kModeBridgeElev ? (sbyte)1
-                    : e < kModeCutElev ? (sbyte)-1
+                    : e < cutElev ? (sbyte)-1
                     : (sbyte)0;
                 net.m_X.Add(xs[i]);
                 net.m_Z.Add(zs[i]);
@@ -415,9 +419,13 @@ namespace RandomMap.Generation
                 }
                 if (railProfile && m_FRailBridgeLimit)
                 {
-                    return Math.Min(0.08f * e * e, 6.8f - 0.004f * e);
+                    // Match shallow cut cost to shallow fill (0.22 * e^2) so gentle rolling terrain stays at grade,
+                    // while deeper mountain ridges transition cleanly into covered tunnels (<= -11.5 m).
+                    if (e <= -11.5f) return 6.8f - 0.004f * e;
+                    return Math.Min(0.22f * e * e, 8.5f);
                 }
-                return Math.Min(0.1f * e * e, 8f - 0.005f * e);
+                if (e <= -11.5f) return 8f - 0.005f * e;
+                return Math.Min(0.22f * e * e, 9.5f);
             }
 
             var cost = new float[levels];

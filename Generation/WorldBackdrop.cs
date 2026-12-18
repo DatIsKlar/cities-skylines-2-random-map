@@ -104,6 +104,10 @@ namespace RandomMap.Generation
                 }
             }
             float h = RiverCarve(TrendBesideRiver(x, z, ShapeWith(x, z, lod: false, bowls: true, L), river), river);
+            if (m_Creeks != null)
+            {
+                h = CreekBackdropCarve(x, z, h);
+            }
 
             float ed = SampleWorldDelta(x, z, innerDelta, outerDelta);
             h += ed;

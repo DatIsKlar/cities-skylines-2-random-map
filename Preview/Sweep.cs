@@ -908,6 +908,95 @@ internal static partial class Sweep
                     list.Add((name + "-embankment-wedge", $"tunnel cover raised ground +{maxTunnelDam:F1} m above natural at ({tdx:F0},{tdz:F0})"));
                 }
             }
+
+            // Shallow concrete-walled sunken trench on flat/gentle terrain: CS2 renders mode -1 at -3..-10 m as an
+            // open concrete retaining-wall trench (Side.Lowered) rather than a covered tunnel. Flag non-undersea
+            // runs that stay shallow (< 10.5 m below ground) for >= 180 m without ever reaching a real tunnel, or
+            // spend >= 450 m in shallow trench even when entering a tunnel (excluding road underpasses & near-sea tunnels).
+            {
+                float worstShallowRun = 0f, worstShallowDepth = 0f, sx0 = 0f, sz0 = 0f;
+                float worstOpenLen = 0f, ox0 = 0f, oz0 = 0f;
+                int runStart = -1;
+                for (int i = 0; i <= count; i++)
+                {
+                    bool inCut = false;
+                    if (i < count && net.m_Mode[i] == -1 && !net.m_UnderSea[i] && net.m_Y[i] >= sea + 2f)
+                    {
+                        bool nearRoadUnderpass = false;
+                        if (net.m_Kind == PlannedKind.Rail && road != null)
+                        {
+                            for (int j = 0; j + 1 < road.Count; j++)
+                            {
+                                if (SegDist(net.m_X[i], net.m_Z[i], road.m_X[j], road.m_Z[j], road.m_X[j + 1], road.m_Z[j + 1]) < 80f)
+                                {
+                                    nearRoadUnderpass = true;
+                                    break;
+                                }
+                            }
+                        }
+                        inCut = !nearRoadUnderpass;
+                    }
+                    if (inCut && runStart < 0)
+                    {
+                        runStart = i;
+                    }
+                    else if (!inCut && runStart >= 0)
+                    {
+                        int a = runStart, b = i - 1;
+                        runStart = -1;
+                        float runLen = along[b] - along[a];
+                        if (runLen < 180f)
+                        {
+                            continue;
+                        }
+                        float maxD = 0f, curOpen = 0f, maxContigOpen = 0f;
+                        int midIdx = (a + b) / 2, openAt = midIdx;
+                        for (int k = a; k <= b; k++)
+                        {
+                            float d = Program.SamplePublic(res, net.m_X[k], net.m_Z[k]) - net.m_Y[k];
+                            if (d > maxD) maxD = d;
+                            if (k < b)
+                            {
+                                float dNext = Program.SamplePublic(res, net.m_X[k + 1], net.m_Z[k + 1]) - net.m_Y[k + 1];
+                                if (Math.Min(d, dNext) < 10.5f)
+                                {
+                                    curOpen += along[k + 1] - along[k];
+                                    if (curOpen > maxContigOpen)
+                                    {
+                                        maxContigOpen = curOpen;
+                                        openAt = k;
+                                    }
+                                }
+                                else
+                                {
+                                    curOpen = 0f;
+                                }
+                            }
+                        }
+                        if (maxD < 10.5f && runLen > worstShallowRun)
+                        {
+                            worstShallowRun = runLen;
+                            worstShallowDepth = maxD;
+                            sx0 = net.m_X[midIdx];
+                            sz0 = net.m_Z[midIdx];
+                        }
+                        if (maxContigOpen >= 450f && maxContigOpen > worstOpenLen)
+                        {
+                            worstOpenLen = maxContigOpen;
+                            ox0 = net.m_X[openAt];
+                            oz0 = net.m_Z[openAt];
+                        }
+                    }
+                }
+                if (worstShallowRun >= 180f)
+                {
+                    list.Add((name + "-shallow-cut", $"{worstShallowRun:F0} m sunken trench (max {worstShallowDepth:F1} m deep, never reaches tunnel) at ({sx0:F0},{sz0:F0})"));
+                }
+                else if (worstOpenLen >= 450f)
+                {
+                    list.Add((name + "-shallow-cut", $"{worstOpenLen:F0} m shallow open trench (< 10.5 m deep) near ({ox0:F0},{oz0:F0})"));
+                }
+            }
         }
 
         foreach (NetStat st in netStats)
@@ -1443,9 +1532,11 @@ internal static partial class Sweep
         {
             return;
         }
-        int damCount = 0, tCount = 0;
+        int damCount = 0, tCount = 0, lowSpringCount = 0, shallowCount = 0;
         float worstDamH = -999f, damX = 0f, damZ = 0f, worstDamLen = 0f;
         float worstAngle = 0f, tx0 = 0f, tz0 = 0f;
+        float worstRelief = float.MaxValue, lsx = 0f, lsz = 0f;
+        float worstDepth = float.MaxValue, worstW = float.MaxValue, shx = 0f, shz = 0f;
         foreach (CreekInfo ck in res.m_CreekInfos)
         {
             if (ck.m_X == null || ck.m_X.Length < 4)
@@ -1544,6 +1635,85 @@ internal static partial class Sweep
                     }
                 }
             }
+
+            // 3. Highland spring relief check (mirrors main river's spring-low): on-map creek springs must sit
+            // under hills/mountains (>= 28 m higher within 1.5 km), never abruptly out of flat meadow.
+            if (!ck.m_FlowsIn && Math.Abs(ck.m_X[0]) < kHalf - 50f && Math.Abs(ck.m_Z[0]) < kHalf - 50f)
+            {
+                float sx = ck.m_X[0], sz = ck.m_Z[0];
+                float springH = Math.Max(Program.SamplePublic(res, sx, sz), sea + ck.m_Surf[0]);
+                float maxH = springH;
+                for (float dz = -1500f; dz <= 1500f; dz += 150f)
+                {
+                    for (float dx = -1500f; dx <= 1500f; dx += 150f)
+                    {
+                        if (dx * dx + dz * dz > 1500f * 1500f) continue;
+                        float qx = sx + dx, qz = sz + dz;
+                        float gh;
+                        if (Math.Abs(qx) < kHalf - 5f && Math.Abs(qz) < kHalf - 5f)
+                        {
+                            gh = Program.SamplePublic(res, qx, qz);
+                        }
+                        else if (res.m_WorldHeights != null && res.m_WorldResolution > 0)
+                        {
+                            gh = res.SampleWorldHeight(qx, qz);
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                        if (gh > maxH) maxH = gh;
+                    }
+                }
+                float relief = maxH - springH;
+                if (relief < 28f)
+                {
+                    lowSpringCount++;
+                    if (relief < worstRelief)
+                    {
+                        worstRelief = relief;
+                        lsx = sx;
+                        lsz = sz;
+                    }
+                }
+            }
+
+            // 4. River-like water depth & width check: creeks < 1.45 m deep or < 6.5 m half-width render in CS2
+            // as shallow muddy brown ditches instead of real blue-green streams.
+            {
+                var depths = new List<float>();
+                float minW = float.MaxValue;
+                int wetEnd = Math.Min(last - 2, ck.m_Wet);
+                float sampleX = ck.m_X[last / 2], sampleZ = ck.m_Z[last / 2];
+                for (int k = ck.m_FlowsIn ? 0 : 4; k <= wetEnd; k++)
+                {
+                    float qx = ck.m_X[k], qz = ck.m_Z[k];
+                    if (Math.Abs(qx) >= kHalf - 40f || Math.Abs(qz) >= kHalf - 40f) continue;
+                    if (D(qx, qz, ck.m_ParentX, ck.m_ParentZ) <= ck.m_ParentW + 25f) continue;
+                    float dep = (sea + ck.m_Surf[k]) - Program.SamplePublic(res, qx, qz);
+                    depths.Add(dep);
+                    if (ck.m_W != null && k < ck.m_W.Length && ck.m_W[k] < minW)
+                    {
+                        minW = ck.m_W[k];
+                    }
+                }
+                if (depths.Count >= 3)
+                {
+                    depths.Sort();
+                    float p25 = depths[depths.Count / 4];
+                    if (p25 < 1.45f || minW < 6.5f)
+                    {
+                        shallowCount++;
+                        if (p25 < worstDepth || (p25 == worstDepth && minW < worstW))
+                        {
+                            worstDepth = p25;
+                            worstW = minW;
+                            shx = sampleX;
+                            shz = sampleZ;
+                        }
+                    }
+                }
+            }
         }
         if (damCount > 0)
         {
@@ -1552,6 +1722,14 @@ internal static partial class Sweep
         if (tCount > 0)
         {
             list.Add(("creek-t-junction", $"{tCount} creek(s) join at >80 deg (worst {worstAngle:F0} deg at ({tx0:F0},{tz0:F0}))"));
+        }
+        if (lowSpringCount > 0)
+        {
+            list.Add(("creek-spring-low", $"{lowSpringCount} creek spring(s) on flat ground (< 28 m relief within 1.5 km; worst {worstRelief:F0} m at ({lsx:F0},{lsz:F0}))"));
+        }
+        if (shallowCount > 0)
+        {
+            list.Add(("creek-shallow", $"{shallowCount} creek(s) too shallow/narrow for blue water (p25 depth {worstDepth:F2} m, min half-width {worstW:F1} m near ({shx:F0},{shz:F0}))"));
         }
     }
 

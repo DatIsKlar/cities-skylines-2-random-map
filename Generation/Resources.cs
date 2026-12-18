@@ -498,7 +498,7 @@ namespace RandomMap.Generation
                     int cx = Clamp((int)((x + kHalf) / kCtrlCell), 0, n - 1);
                     int cz = Clamp((int)((z + kHalf) / kCtrlCell), 0, n - 1);
                     int c = cz * n + cx;
-                    if (IsTreeSiteBlocked(c))
+                    if (IsTreeSiteBlocked(c) || (m_CkGrid != null && !float.IsNaN(CreekSurfaceAt(x, z, 6f))))
                     {
                         continue;
                     }
