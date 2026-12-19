@@ -10,7 +10,7 @@ namespace RandomMap.Generation
         /// <summary>The most (m) between a river's water sources: PlaceRiverSources' first gap, and the cap on every later one.</summary>
         private const float kRiverSourceSpacing = 320f;
         /// <summary>Water may rise this far back above m_ElevCap (deck - TerrainFitting.kElevClearance) under a bridge: the pair leaves 5 m below the deck.</summary>
-        private const float kBridgeFillSlack = 3f;
+        private const float kBridgeFillSlack = Cs2Contract.kBridgeFillSlack;
         private const float kMinSourceDepth = 1.5f;
         private const int kMaxSourcesPerLake = 3;
         private const float kWaterEps = 0.3f, kRiverBandPad = 40f, kCreekBandPad = 20f;
@@ -18,6 +18,10 @@ namespace RandomMap.Generation
 
         private float[] m_Hydro;
         private float[] m_Surface;
+        private bool[] m_IsSea;
+        /// <summary>Stage-A freshwater protection mask (1024×1024, 0..1): 1 on wet river/creek/lake cells plus a ~20 m bank lip.</summary>
+        private float[] m_WaterProtect;
+        private bool[] m_FreshWet;
 
         /// <summary>
         /// Works out where water sits. Sea = below sea level and connected to the edge. Closed basins come from a
@@ -33,6 +37,7 @@ namespace RandomMap.Generation
             float[] hy = DownsampleControlHeights(heights, res, n, f);
             var queue = new Queue<int>();
             SeedSeaAndRiver(hy, n, sea, queue, out bool[] isSea, out float[] riverLevel);
+            m_IsSea = isSea;
 
             // Priority flood from the edge and the sea (seeds: sea, river, edge; see FillFlood).
             var filled = new float[n * n];
@@ -121,14 +126,16 @@ namespace RandomMap.Generation
             {
                 riverLevel[i] = float.MinValue;
             }
-            // Cells straddling a bank count as river too. Filled as basins they made a row of steps along both banks.
+            // Cells straddling a bank count as river/creek too. Filled as basins they made a row of steps along both banks.
             m_RiverBand = new bool[n * n];
-            if (m_P.m_River)
+            bool hasCreeks = m_Creeks != null && m_Creeks.Count > 0;
+            if (m_P.m_River || hasCreeks)
             {
                 // The per-cell probes are independent: run them in parallel into rs, then seed in index order (the queue
                 // order is part of the result).
                 var rsCell = new float[n * n];
                 bool[] band = m_RiverBand;
+                bool hasRiver = m_P.m_River;
                 Parallel.For(0, n, cz =>
                 {
                     float z = -kHalf + (cz + 0.5f) * kCtrlCell;
@@ -136,16 +143,21 @@ namespace RandomMap.Generation
                     {
                         int i = cz * n + cx;
                         float x = -kHalf + (cx + 0.5f) * kCtrlCell;
-                        RiverSample r = SampleRiver(x, z);
-                        bool inBand = r.m_Has && r.m_D < r.m_W + kRiverBandPad;
-                        float rs = inBand && r.m_D < r.m_W + kCtrlCell ? r.m_Surface : float.NaN;
-                        if (float.IsNaN(rs) && m_Creeks != null)
+                        bool inBand = false;
+                        float rs = float.NaN;
+                        if (hasRiver)
                         {
-                            // A tributary's channel is water like the river's; skip the narrow probe if outside the 20 m band.
+                            RiverSample r = SampleRiver(x, z);
+                            inBand = r.m_Has && r.m_D < r.m_W + kRiverBandPad;
+                            rs = inBand && r.m_D < r.m_W + kCtrlCell ? r.m_Surface : float.NaN;
+                        }
+                        if (float.IsNaN(rs) && hasCreeks)
+                        {
+                            // A creek's channel is water like the river's; skip the narrow probe if outside the 20 m band.
                             if (!float.IsNaN(CreekSurfaceAt(x, z, kCreekBandPad)))
                             {
                                 inBand = true;
-                                rs = CreekSurfaceAt(x, z, 0.5f * kCtrlCell);
+                                rs = CreekSurfaceAt(x, z, kCtrlCell);
                             }
                         }
                         band[i] = inBand;
@@ -184,8 +196,8 @@ namespace RandomMap.Generation
 
         private List<Basin> FindHydroBasins(float[] hy, float[] filled, bool[] isSea, float[] riverLevel, int n, float sea, Queue<int> queue, out bool[] comp)
         {
-            // Depression components. Roads and the starting area act as a floor: a basin's water
-            // never rises over them, so neither ends up flooded.
+            // Stage A pure-nature depression components: basins fill cleanly to their natural geological spill level
+            // (zero road, rail, bridge, cut, or start-area clamping).
             comp = new bool[n * n];
             var basins = new List<Basin>();
             for (int start = 0; start < n * n; start++)
@@ -203,42 +215,17 @@ namespace RandomMap.Generation
                     basin.m_Cells.Add(c);
                     basin.m_Level = Math.Max(basin.m_Level, filled[c]);
                     basin.m_MinH = Math.Min(basin.m_MinH, hy[c]);
-                    float f0 = basin.m_Floor;
-                    if (m_RoadMask[c] > 0.5f)
-                    {
-                        basin.m_Floor = Math.Min(basin.m_Floor, hy[c]);
-                    }
-                    else if (m_StartMask[c] > 0.5f)
-                    {
-                        // The town's soft edge running down into a lake bowl below the sea held the lake down to its own
-                        // depth, leaving the bowl's sides dry under sea level. Such a cell holds it only to the sea.
-                        basin.m_Floor = Math.Min(basin.m_Floor, Math.Max(hy[c], sea + 0.5f));
-                    }
-                    else if (m_GroundW[c] > 0.6f)
-                    {
-                        // Beside a road or railway, on its embankment slope: keep the water below the track, not the ground.
-                        basin.m_Floor = Math.Min(basin.m_Floor, Math.Max(hy[c], m_GroundT[c] + sea));
-                    }
-                    if (m_CutFloor[c] < float.MaxValue)
-                    {
-                        // A railway or road in a cutting: the water must stay below the track, not the ground beside it.
-                        basin.m_Floor = Math.Min(basin.m_Floor, m_CutFloor[c] + sea);
-                    }
-                    // Under a bridge nothing may fill or flood above 5 m below the deck (m_ElevCap is deck - kElevClearance, TerrainFitting.cs,
-                    // plus kBridgeFillSlack). Filling the clearance cut buried viaducts.
-                    if (m_ElevW[c] > 0.5f)
-                    {
-                        basin.m_Floor = Math.Min(basin.m_Floor, m_ElevCap[c] + kBridgeFillSlack + sea);
-                    }
-                    if (basin.m_Floor < f0)
-                    {
-                        basin.m_FloorCell = c;
-                    }
                     int cx = c % n, cz = c / n;
-                    // The river's head lake is the river's own water: a lake whatever the lake setting ("no lakes" set
-                    // the limit to 0 and left it a dry pit).
+                    // The river's head lake or terminal lake is planned river water: a lake whatever the lake setting.
+                    float wx = -kHalf + (cx + 0.5f) * kCtrlCell, wz = -kHalf + (cz + 0.5f) * kCtrlCell;
+                    if (!basin.m_PlannedRiverLake
+                        && ((m_HlMask != null && HeadLakeField(m_HlMask, wx, wz) > 0.25f)
+                            || (m_TlMask != null && TerminalField(m_TlMask, wx, wz) > 0.25f)))
+                    {
+                        basin.m_PlannedRiverLake = true;
+                    }
                     if (m_HlMask != null && !basin.m_RiverFed
-                        && HeadLakeField(m_HlMask, -kHalf + (cx + 0.5f) * kCtrlCell, -kHalf + (cz + 0.5f) * kCtrlCell) > 0.5f)
+                        && HeadLakeField(m_HlMask, wx, wz) > 0.5f)
                     {
                         basin.m_RiverFed = true;
                         basin.m_HeadLakeOnly = true;
@@ -321,15 +308,74 @@ namespace RandomMap.Generation
         private List<Pool> SelectLakePools(List<Pool> pools, float cellArea)
         {
             // The biggest pools become lakes, up to the style's limit. A bowl the river runs through is always a lake
-            // at the river's level, whatever its size: filled, the unfilled strip beside the channel stays deep.
+            // at the river's level (when >= 10 ha, or when it is a planned head/terminal/creek-coupled lake).
+            if (m_Creeks != null && m_Creeks.Count > 0 && pools.Count > 0)
+            {
+                var poolByCell = new Dictionary<int, Pool>();
+                foreach (Pool p in pools)
+                {
+                    foreach (int c in p.m_Cells)
+                    {
+                        poolByCell[c] = p;
+                    }
+                }
+                void MarkPoolNear(float wx, float wz)
+                {
+                    int cx0 = Clamp((int)((wx + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
+                    int cz0 = Clamp((int)((wz + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
+                    for (int dz = -12; dz <= 12; dz++)
+                    {
+                        int z = cz0 + dz;
+                        if (z < 0 || z >= kCtrlRes) continue;
+                        for (int dx = -12; dx <= 12; dx++)
+                        {
+                            int x = cx0 + dx;
+                            if (x < 0 || x >= kCtrlRes || dx * dx + dz * dz > 144) continue;
+                            if (poolByCell.TryGetValue(z * kCtrlRes + x, out Pool hit))
+                            {
+                                hit.m_PlannedCreekLake = true;
+                            }
+                        }
+                    }
+                }
+                foreach (Creek ck in m_Creeks)
+                {
+                    if (ck.N < 2) continue;
+                    if (ck.FromLake)
+                    {
+                        MarkPoolNear(ck.X[0], ck.Z[0]);
+                    }
+                    if (ck.Terminus == WaterTerminus.Lake)
+                    {
+                        MarkPoolNear(ck.X[ck.N - 1], ck.Z[ck.N - 1]);
+                    }
+                }
+            }
             pools.Sort((a, b) => b.m_Cells.Count.CompareTo(a.m_Cells.Count));
             var lakePools = new List<Pool>();
             int ownLakes = 0;
             foreach (Pool pool in pools)
             {
-                LakeKind kind = pool.m_Basin.m_RiverFed ? LakeKind.RiverBowl : LakeKind.Basin;
-                if (LakeRules.Admits(kind, m_P, pool.m_Cells.Count * cellArea, pool.m_Basin.m_LakeLevel - pool.m_MinH, ownLakes)
-                    && !(pool.m_Basin.m_HeadLakeOnly && pool.m_Cells.Count * cellArea < LakeRules.kHeadLakeOnlyMinArea))
+                float area = pool.m_Cells.Count * cellArea;
+                float depth = pool.m_Basin.m_LakeLevel - pool.m_MinH;
+                bool admit;
+                if (pool.m_PlannedCreekLake && area >= 35_000f && depth >= 1.5f)
+                {
+                    admit = true;
+                }
+                else if (pool.m_Basin.m_PlannedRiverLake && pool.m_Basin.m_RiverFed)
+                {
+                    admit = depth >= Math.Min(2f, m_P.m_MinLakeDepth)
+                        && !(pool.m_Basin.m_HeadLakeOnly && area < LakeRules.kHeadLakeOnlyMinArea);
+                }
+                else
+                {
+                    LakeKind kind = pool.m_Basin.m_RiverFed ? LakeKind.RiverBowl : LakeKind.Basin;
+                    admit = LakeRules.Admits(kind, m_P, area, depth, ownLakes)
+                        && (!pool.m_Basin.m_RiverFed || m_P.m_MaxLakes > 0 || area >= 160_000f)
+                        && !(pool.m_Basin.m_HeadLakeOnly && area < LakeRules.kHeadLakeOnlyMinArea);
+                }
+                if (admit)
                 {
                     pool.m_IsLake = true;
                     pool.m_Basin.m_HasLake = true;
@@ -366,7 +412,7 @@ namespace RandomMap.Generation
                 if (b.m_FloorCell >= 0)
                 {
                     int fc = b.m_FloorCell;
-                    Log($"DBG   floor set at ({-kHalf + (fc % n + 0.5f) * kCtrlCell:F0},{-kHalf + (fc / n + 0.5f) * kCtrlCell:F0}): ground {hy[fc] - sea:F1}, road {m_RoadMask[fc]:F2}, start {m_StartMask[fc]:F2}, beside net {m_GroundW[fc]:F2} (track {m_GroundT[fc]:F1}), cut {(m_CutFloor[fc] < float.MaxValue ? m_CutFloor[fc] : float.NaN):F1}, bridge {m_ElevW[fc]:F2}");
+                    Log($"DBG   floor set at ({-kHalf + (fc % n + 0.5f) * kCtrlCell:F0},{-kHalf + (fc / n + 0.5f) * kCtrlCell:F0}): ground {hy[fc] - sea:F1}");
                 }
                 foreach (Pool pl in pools)
                 {
@@ -376,7 +422,7 @@ namespace RandomMap.Generation
                     }
                 }
             }
-            Log($"DBG cell: ground {hy[dbg] - sea:F1}, filled {filled[dbg] - sea:F1}, river {(riverLevel[dbg] > float.MinValue ? riverLevel[dbg] - sea : float.NaN):F1}, road {m_RoadMask[dbg]:F2}, fit {m_GroundW[dbg]:F2} to {m_GroundT[dbg]:F1}, start {m_StartMask[dbg]:F2}");
+            Log($"DBG cell: ground {hy[dbg] - sea:F1}, filled {filled[dbg] - sea:F1}, river {(riverLevel[dbg] > float.MinValue ? riverLevel[dbg] - sea : float.NaN):F1}");
         }
 
         private float[] FillPitsAndPlaceLakeSources(List<Basin> basins, List<Pool> pools, List<Pool> lakePools, float[] hy, float[] surface, int n, float sea, float cellArea, out int lakes, out int pits)
@@ -401,9 +447,14 @@ namespace RandomMap.Generation
                 }
                 if (basin.m_RiverFed)
                 {
-                    // A river-fed basin has water directly adjacent: fill so the river cannot spill into it.
+                    // A river-fed basin has water directly adjacent: fill slightly above river level (+0.22 m) and feather
+                    // onto the natural +0.22 m contour so neither a stubby side trench nor a pancake rim step remains.
+                    float bankFill = basin.m_Floor < float.MaxValue
+                        ? Math.Min(basin.m_Level + 0.22f, basin.m_Floor - kWaterEps)
+                        : basin.m_Level + 0.22f;
                     pits++;
-                    FillCells(basin.m_Cells, fillTo, hy, pitFill);
+                    FillCells(basin.m_Cells, bankFill, hy, pitFill, allowRiverBand: true);
+                    fillTo = bankFill;
                 }
                 else if (basin.m_MinH < sea + 0.5f)
                 {
@@ -416,22 +467,10 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                // A low road or the town's edge in the hollow held the fill under the sea: a dry pit the sea may flood.
-                // The ground round them is raised to just over the sea (the roads keep their height).
                 float aboveSea = Math.Min(basin.m_Level - kPitFillMargin, sea + 0.5f);
                 if (fillTo < sea && aboveSea > fillTo)
                 {
-                    var open = new List<int>();
-                    foreach (int c in basin.m_Cells)
-                    {
-                        // The starting area's own cells too: its level is 6 m or more over the sea, so a cell under the sea is
-                        // its soft edge down into a hollow, and raising that to just over the sea only dries it.
-                        if (m_RoadMask[c] <= 0.5f && m_GroundW[c] <= 0.6f && m_CutFloor[c] == float.MaxValue)
-                        {
-                            open.Add(c);
-                        }
-                    }
-                    FillCells(open, aboveSea, hy, pitFill);
+                    FillCells(basin.m_Cells, aboveSea, hy, pitFill);
                 }
             }
             foreach (Pool pool in pools)
@@ -439,7 +478,8 @@ namespace RandomMap.Generation
                 if (!pool.m_IsLake && pool.m_Basin.m_HasLake)
                 {
                     pits++;
-                    FillCells(pool.m_Cells, pool.m_Basin.m_LakeLevel, hy, pitFill);
+                    float pFill = pool.m_Basin.m_RiverFed ? pool.m_Basin.m_Level + 0.22f : pool.m_Basin.m_LakeLevel;
+                    FillCells(pool.m_Cells, pFill, hy, pitFill, allowRiverBand: pool.m_Basin.m_RiverFed);
                 }
             }
 
@@ -467,7 +507,7 @@ namespace RandomMap.Generation
                 if (pool.m_Basin.m_RiverFed)
                 {
                     pits++;
-                    FillCells(pool.m_Cells, level, hy, pitFill);
+                    FillCells(pool.m_Cells, level + 0.22f, hy, pitFill, allowRiverBand: true);
                 }
                 else if (pool.m_MinH < sea + 0.5f)
                 {
@@ -481,57 +521,155 @@ namespace RandomMap.Generation
         private void ApplyPitFillAndFinalizeHydro(float[] heights, int res, int f, int n, float[] pitFill, float[] hy, float[] surface, int lakes, int pits)
         {
             // Push the filled pits into the full-res heights, blended between cell centres (cell by cell made 14 m
-            // steps). Not in the strip beside the river.
+            // steps). Inside m_RiverBand, smoothly feather pitFill right up to the bank edge (w + 1..16 m) so filled
+            // river-bank pockets leave neither a 40 m bank moat nor any riverbed rise.
+            float step = 2f * kHalf / res;
+            bool hasRiver = m_P.m_River;
+            bool hasCreeks = m_CkGrid != null && m_Creeks != null && m_Creeks.Count > 0;
             Parallel.For(0, res, z =>
             {
                 float fz = (z + 0.5f) / f - 0.5f;
                 int z0 = Math.Max(0, Math.Min(n - 2, (int)Math.Floor(fz)));
                 float tz = Math.Max(0f, Math.Min(1f, fz - z0));
+                int cz = z / f;
+                float wz = -kHalf + (z + 0.5f) * step;
                 for (int x = 0; x < res; x++)
                 {
-                    if (m_RiverBand[z / f * n + x / f])
-                    {
-                        continue;
-                    }
+                    int cellIdx = cz * n + x / f;
                     float fx = (x + 0.5f) / f - 0.5f;
                     int x0 = Math.Max(0, Math.Min(n - 2, (int)Math.Floor(fx)));
+                    if (m_RiverBand[cellIdx])
+                    {
+                        if (pitFill[z0 * n + x0] == float.MinValue && pitFill[z0 * n + x0 + 1] == float.MinValue
+                            && pitFill[(z0 + 1) * n + x0] == float.MinValue && pitFill[(z0 + 1) * n + x0 + 1] == float.MinValue)
+                        {
+                            continue;
+                        }
+                        float txB = Math.Max(0f, Math.Min(1f, fx - x0));
+                        int iB = z * res + x;
+                        float hOrig = heights[iB];
+                        float hFill = BlendFillLevel(pitFill, n, x0, z0, txB, tz, hOrig);
+                        if (hFill > hOrig)
+                        {
+                            float wx = -kHalf + (x + 0.5f) * step;
+                            float gate = 1f;
+                            if (hasRiver)
+                            {
+                                RiverSample rv = SampleRiver(wx, wz);
+                                if (rv.m_Has)
+                                {
+                                    gate = Math.Min(gate, SmoothStep(rv.m_W + 1f, rv.m_W + 16f, rv.m_D));
+                                }
+                            }
+                            if (gate > 0f && hasCreeks && !float.IsNaN(CreekSurfaceAt(wx, wz, 16f)))
+                            {
+                                gate = float.IsNaN(CreekSurfaceAt(wx, wz, 2f)) ? Math.Min(gate, 0.5f) : 0f;
+                            }
+                            heights[iB] = hOrig + (hFill - hOrig) * gate;
+                        }
+                        continue;
+                    }
                     float tx = Math.Max(0f, Math.Min(1f, fx - x0));
                     int i = z * res + x;
                     heights[i] = BlendFillLevel(pitFill, n, x0, z0, tx, tz, heights[i]);
                 }
             });
+            for (int c = 0; c < n * n; c++)
+            {
+                if (!m_RiverBand[c] || pitFill[c] == float.MinValue)
+                {
+                    continue;
+                }
+                int cx = c % n, cz = c / n;
+                float sum = 0f;
+                for (int dz = 0; dz < f; dz++)
+                {
+                    int row = (cz * f + dz) * res + cx * f;
+                    for (int dx = 0; dx < f; dx++)
+                    {
+                        sum += heights[row + dx];
+                    }
+                }
+                hy[c] = sum / (f * f);
+            }
 
             if (m_P.m_River)
             {
                 PlaceRiverSources(hy, surface);
+            }
+            if (m_Creeks != null && m_Creeks.Count > 0)
+            {
                 PlaceCreekSources(hy, surface);
             }
 
-            int dry = 0, startCells = 0, startDry = 0;
+            int dry = 0;
             for (int i = 0; i < n * n; i++)
             {
-                bool isDry = surface[i] <= hy[i];
-                if (isDry)
+                if (surface[i] <= hy[i])
                 {
                     dry++;
                 }
-                if (m_StartMask[i] > 0.99f)
-                {
-                    startCells++;
-                    if (isDry)
-                    {
-                        startDry++;
-                    }
-                }
             }
             m_Out.m_LandFraction = dry / (float)(n * n);
-            m_Out.m_StartAreaLandFraction = startCells > 0 ? startDry / (float)startCells : 1f;
-            Log($"hydrology: {lakes} lakes, {pits} pits filled, land {m_Out.m_LandFraction:P0}, start area dry {m_Out.m_StartAreaLandFraction:P0}");
+            m_Out.m_StartAreaLandFraction = 1f;
+            Log($"hydrology: {lakes} lakes, {pits} pits filled, land {m_Out.m_LandFraction:P0}");
 
             m_Hydro = hy;
             m_Surface = surface;
             m_Out.m_HydroResolution = n;
             m_Out.m_WaterSurface = surface;
+        }
+
+        private void ComputeStartAreaLandFraction()
+        {
+            if (m_StartMask == null || m_Surface == null || m_Hydro == null)
+            {
+                m_Out.m_StartAreaLandFraction = 1f;
+                return;
+            }
+            int startCells = 0, startDry = 0;
+            for (int i = 0; i < m_StartMask.Length; i++)
+            {
+                if (m_StartMask[i] > 0.99f)
+                {
+                    startCells++;
+                    if (m_Surface[i] <= m_Hydro[i])
+                    {
+                        startDry++;
+                    }
+                }
+            }
+            m_Out.m_StartAreaLandFraction = startCells > 0 ? startDry / (float)startCells : 1f;
+            Log($"starting area dry fraction: {m_Out.m_StartAreaLandFraction:P0}");
+        }
+
+        /// <summary>
+        /// Builds the frozen Stage-A freshwater protection mask (1024×1024): exact wet freshwater cells (m_FreshWet,
+        /// guaranteed 0.000 m modification by Stage B) plus a tight 1-cell (14 m) soft bank feather (m_WaterProtect)
+        /// so dry road/rail approaches 15-25 m from water still grade smoothly without steep steps.
+        /// </summary>
+        private void BuildWaterProtectMask()
+        {
+            int n = kCtrlRes;
+            var raw = new float[n * n];
+            m_FreshWet = new bool[n * n];
+            for (int i = 0; i < raw.Length; i++)
+            {
+                bool wetFresh = m_Surface[i] > m_Hydro[i] - 0.1f && !m_IsSea[i];
+                if (wetFresh)
+                {
+                    raw[i] = 1f;
+                    m_FreshWet[i] = true;
+                }
+            }
+            m_WaterProtect = BoxBlur(raw, n, 1);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (raw[i] > m_WaterProtect[i])
+                {
+                    m_WaterProtect[i] = raw[i];
+                }
+            }
         }
 
         /// <summary>Control cells within 40 m of the main river channel or 20 m of a tributary creek.</summary>
@@ -554,8 +692,10 @@ namespace RandomMap.Generation
             float lowest = 0f;
             for (int i = 0; i < n * n; i++)
             {
-                // Not under a road or railway (its grade was set on this ground) nor the starting area.
-                if (m_Surface[i] > m_Hydro[i] || m_RiverBand[i] || m_RoadMask[i] > 0.2f || m_GroundW[i] > 0.3f || m_StartMask[i] > 0.5f)
+                bool roadOrStart = (m_RoadMask != null && m_RoadMask[i] > 0.2f)
+                    || (m_GroundW != null && m_GroundW[i] > 0.3f)
+                    || (m_StartMask != null && m_StartMask[i] > 0.5f);
+                if (m_Surface[i] > m_Hydro[i] || m_RiverBand[i] || roadOrStart)
                 {
                     continue;
                 }
@@ -623,14 +763,53 @@ namespace RandomMap.Generation
             Log($"hydrology: raised {cells} dry cells under sea level to sea + 0.3 m (lowest {lowest:F1} m; dry-below-sea-raise)");
         }
 
-        private void FillCells(List<int> cells, float fillTo, float[] hy, float[] pitFill)
+        private void FillCells(List<int> cells, float fillTo, float[] hy, float[] pitFill, bool allowRiverBand = false)
         {
+            int n = kCtrlRes;
+            Queue<(int cell, int ring)> rimQ = allowRiverBand ? new Queue<(int, int)>() : null;
+            HashSet<int> rimSeen = allowRiverBand ? new HashSet<int>(cells) : null;
             foreach (int c in cells)
             {
-                if (hy[c] < fillTo && m_RoadMask[c] < 0.5f && !m_RiverBand[c])
+                if (hy[c] < fillTo && (allowRiverBand || !m_RiverBand[c]))
                 {
                     pitFill[c] = Math.Max(pitFill[c], fillTo);
-                    hy[c] = fillTo;
+                    if (!allowRiverBand || !m_RiverBand[c])
+                    {
+                        hy[c] = fillTo;
+                    }
+                    if (allowRiverBand)
+                    {
+                        rimQ.Enqueue((c, 0));
+                    }
+                }
+            }
+            if (allowRiverBand && rimQ.Count > 0)
+            {
+                // Expand 2 cells onto straddling rim/bank cells (hy >= fillTo - 0.45 m) so BlendFillLevel has wSum == 1
+                // on every < fillTo sub-pixel inside the bowl wall (eliminating the straddling-cell moat ring while
+                // BlendFillLevel's h < level check leaves all >= fillTo sub-pixels untouched).
+                while (rimQ.Count > 0)
+                {
+                    (int cur, int ring) = rimQ.Dequeue();
+                    if (ring >= 2) continue;
+                    int nextRing = ring + 1;
+                    int cx = cur % n, cz = cur / n;
+                    for (int k = 0; k < 8; k++)
+                    {
+                        int nx = cx + kDx[k], nz = cz + kDz[k];
+                        if (nx < 0 || nz < 0 || nx >= n || nz >= n) continue;
+                        int nb = nz * n + nx;
+                        if (!rimSeen.Add(nb) || hy[nb] < fillTo - 0.45f) continue;
+                        float wx = -kHalf + (nx + 0.5f) * kCtrlCell, wz = -kHalf + (nz + 0.5f) * kCtrlCell;
+                        RiverSample rv = m_P.m_River ? SampleRiver(wx, wz) : default;
+                        if ((rv.m_Has && rv.m_D < rv.m_W + 2f) || !float.IsNaN(CreekSurfaceAt(wx, wz, 2f))) continue;
+                        pitFill[nb] = Math.Max(pitFill[nb], fillTo);
+                        if (!m_RiverBand[nb] && hy[nb] < fillTo)
+                        {
+                            hy[nb] = fillTo;
+                        }
+                        rimQ.Enqueue((nb, nextRing));
+                    }
                 }
             }
         }
@@ -642,6 +821,7 @@ namespace RandomMap.Generation
             public Basin m_Basin;
             public float m_MinH;
             public bool m_IsLake;
+            public bool m_PlannedCreekLake;
         }
 
         private sealed class Basin
@@ -658,6 +838,8 @@ namespace RandomMap.Generation
             public bool m_RiverFed;
             /// <summary>River-fed only by lying in the river's head lake (not beside its channel): small pockets of it stay dry.</summary>
             public bool m_HeadLakeOnly;
+            /// <summary>Explicitly planned river head lake (m_HlMask) or terminal lake (m_TlMask).</summary>
+            public bool m_PlannedRiverLake;
             /// <summary>The cell that set m_Floor (diagnostics).</summary>
             public int m_FloorCell = -1;
         }
@@ -943,12 +1125,9 @@ namespace RandomMap.Generation
                 m_Out.m_RiverInflow = new[] { m_RvX[first], m_RvZ[first] };
                 Log($"river: flows from {surface:F1} m above sea at ({m_RvX[first]:F0},{m_RvZ[first]:F0}) down to its mouth" +
                     (m_RvSpring && first == 0 ? " (its spring)" : ""));
-                if (!m_Req.Flag(Flags.NoDischargeSources))
-                {
-                    Lap("hydro-before-discharge");
-                    PlaceDischargeSources(first, hy, planned);
-                    Lap("discharge-sources");
-                }
+                Lap("hydro-before-discharge");
+                PlaceDischargeSources(first, hy, planned);
+                Lap("discharge-sources");
             }
         }
 

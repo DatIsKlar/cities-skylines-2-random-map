@@ -258,7 +258,16 @@ namespace RandomMap.Generation
         public float m_Radius;
     }
 
-    /// <summary>Exported tributary geometry and confluence tangent (diagnostics &amp; autotest; zero effect on map output).</summary>
+    /// <summary>Where a water channel ends.</summary>
+    public enum WaterTerminus
+    {
+        Channel = 0,
+        Sea = 1,
+        Lake = 2,
+        MapEdge = 3,
+    }
+
+    /// <summary>Exported tributary/stream geometry and confluence metadata (diagnostics &amp; autotest; zero effect on map output).</summary>
     public sealed class CreekInfo
     {
         public float[] m_X, m_Z, m_Surf, m_W;
@@ -266,7 +275,10 @@ namespace RandomMap.Generation
         public float m_ParentX, m_ParentZ, m_ParentTx, m_ParentTz, m_ParentSurf, m_ParentW;
         public bool m_IsSideStream;
         public bool m_FlowsIn;
+        public bool m_FromLake;
+        public bool m_IsMajorBranch;
         public float m_SpringRelief;
+        public WaterTerminus m_Terminus;
     }
 
     /// <summary>The planner's route grids (256 x 256, cell 2 * playable half / 256), by reference; read-only for diagnostics.</summary>

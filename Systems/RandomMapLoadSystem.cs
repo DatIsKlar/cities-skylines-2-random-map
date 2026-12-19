@@ -288,21 +288,18 @@ namespace RandomMap.Systems
             CollectConstraints(req, elevated, out int roadEdges, out int trackEdges, out int shipEdges, out float lowestGround);
             CollectStartTiles(req);
             int surveyedSegments = req.m_Constraints.Count; // before own connections drop them below
-            own = RandomMapState.OwnConnections;
-            if (own)
-            {
-                // Replace the base map's nets, so the terrain is not fitted to them and starting tiles are chosen on the new terrain.
-                req.m_Constraints.Clear();
-                req.m_OwnConnections = true;
-                req.m_ChooseStart = true;
-                req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
-            }
+            own = true;
+            // Always replace the base map's nets so Nature generates first and connections route for the new terrain.
+            req.m_Constraints.Clear();
+            req.m_OwnConnections = true;
+            req.m_ChooseStart = true;
+            req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
 
             sea = m_WaterSystem.SeaLevel;
             bool hadSea = sea > hso.y + 1f;
             if (!hadSea)
             {
-                sea = lowestGround < float.MaxValue && !own ? Math.Max(hso.y + kSeaFallbackAboveMin, lowestGround - kSeaFallbackBelowGround) : hso.y + kDefaultSeaAboveMin;
+                sea = hso.y + kDefaultSeaAboveMin;
             }
             req.m_SeaLevel = sea;
             Mod.Log.Info($"  base map: height scale {hso.x:F0} offset {hso.y:F0}, sea level {m_WaterSystem.SeaLevel:F1}" +

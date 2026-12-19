@@ -32,7 +32,8 @@ namespace RandomMap.Generation
                     for (int k = -8; k <= 8; k++)
                     {
                         float o = 15f * k;
-                        float g = Shape(xs[i] + nx * o, zs[i] + nz * o, lod: false) + 0.002f * Math.Abs(o);
+                        float px = xs[i] + nx * o, pz = zs[i] + nz * o;
+                        float g = Shape(px, pz, lod: false) + 0.002f * Math.Abs(o);
                         if (g < low)
                         {
                             low = g;
@@ -363,10 +364,76 @@ namespace RandomMap.Generation
             return tmp;
         }
 
-        /// <summary>True if the moved part of the line does not leave the map (20 m margin) and nothing more than 15 vertices away from it comes within 1.2 W (or 150 m) unless it already did before the move.</summary>
+        /// <summary>
+        /// Fluvial neck cutoff: removes exact self-crossing loops (CutPolylineLoops) and pinched hairpin/oxbow folds where
+        /// two points separated by >= minLoopArc along the channel pass closer than neckClearance with arc >= 2.25 * max(chord, 25 m)
+        /// (where the two channel banks fuse together into a dead-end blind spur). Preserves both endpoints.
+        /// </summary>
+        private static int PruneChannelLoopsAndSpurs(List<float> xs, List<float> zs, float neckClearance, float minLoopArc, float spacing)
+        {
+            if (xs.Count < 5)
+            {
+                return 0;
+            }
+            int cuts = CutPolylineLoops(xs, zs);
+            for (int iter = 0; iter < 32; iter++)
+            {
+                int m = xs.Count;
+                if (m < 5)
+                {
+                    break;
+                }
+                var along = new float[m];
+                for (int k = 1; k < m; k++)
+                {
+                    along[k] = along[k - 1] + Dist(xs[k - 1], zs[k - 1], xs[k], zs[k]);
+                }
+                bool cutOne = false;
+                for (int i = 0; i < m - 3 && !cutOne; i++)
+                {
+                    for (int j = m - 1; j > i + 1; j--)
+                    {
+                        if (j - i >= m - 3)
+                        {
+                            continue;
+                        }
+                        float arc = along[j] - along[i];
+                        if (arc < minLoopArc)
+                        {
+                            break;
+                        }
+                        float chord = Dist(xs[i], zs[i], xs[j], zs[j]);
+                        if (chord < neckClearance && arc >= 2.25f * Math.Max(chord, 25f))
+                        {
+                            xs.RemoveRange(i + 1, j - i - 1);
+                            zs.RemoveRange(i + 1, j - i - 1);
+                            cuts++;
+                            cutOne = true;
+                            break;
+                        }
+                    }
+                }
+                if (!cutOne)
+                {
+                    break;
+                }
+            }
+            if (cuts > 0 && spacing > 0f && xs.Count >= 3)
+            {
+                Resample(xs, zs, spacing);
+            }
+            return cuts;
+        }
+
+        /// <summary>True if the moved part of the line does not leave the map (20 m margin), does not cross itself, and no two reaches separated by >= 1.85 * lim along the channel come within 1.2 W (or 150 m).</summary>
         private static bool MeanderFits(float[] px, float[] pz, float[] ox, float[] oz, float[] wid, float[] gate)
         {
             int m = px.Length;
+            var pAlong = new float[m];
+            for (int i = 1; i < m; i++)
+            {
+                pAlong[i] = pAlong[i - 1] + Dist(px[i - 1], pz[i - 1], px[i], pz[i]);
+            }
             var cells = new Dictionary<long, List<int>>();
             const float cell = 300f;
             for (int i = 0; i < m; i++)
@@ -400,9 +467,19 @@ namespace RandomMap.Generation
                         }
                         foreach (int j in l)
                         {
-                            if (Math.Abs(j - i) > 15 && Dist(px[i], pz[i], px[j], pz[j]) < lim && Dist(ox[i], oz[i], ox[j], oz[j]) >= lim)
+                            if (Math.Abs(j - i) > 2 && i + 1 < m && j + 1 < m
+                                && SegmentIntersection(px[i], pz[i], px[i + 1], pz[i + 1], px[j], pz[j], px[j + 1], pz[j + 1], out _, out _))
                             {
                                 return false;
+                            }
+                            if (Math.Abs(j - i) > 3 && Math.Abs(pAlong[j] - pAlong[i]) >= 1.85f * lim)
+                            {
+                                float dNew = Dist(px[i], pz[i], px[j], pz[j]);
+                                float dOld = Dist(ox[i], oz[i], ox[j], oz[j]);
+                                if (dNew < lim && (dOld >= lim || dNew < 0.85f * dOld))
+                                {
+                                    return false;
+                                }
                             }
                         }
                     }

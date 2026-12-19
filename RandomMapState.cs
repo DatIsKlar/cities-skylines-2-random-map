@@ -77,12 +77,9 @@ namespace RandomMap
         /// <summary>Where the last random map's railway crosses over the avenue (x, z), or null.</summary>
         public static float[] LastRailCrossing;
 
-        /// <summary>Centre of the last random map's chosen starting tiles (x, z), or null when the base map's were kept.</summary>
+        /// <summary>Centre of the last random map's chosen starting tiles (x, z).</summary>
         public static float[] LastStartCentre;
 #endif
-
-        /// <summary>Build the mod's own connections instead of keeping the base map's.</summary>
-        public static bool OwnConnections;
     }
 
 #if DEV_BUILD

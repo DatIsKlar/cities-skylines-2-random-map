@@ -25,9 +25,6 @@ namespace RandomMap
         /// </summary>
         public const string kGeneratorId = kIdPrefix + "Generator";
 
-        /// <summary>Set by the self-test's "own" keyword so the option cannot switch it off for that run.</summary>
-        public static bool s_ForcedOwn;
-
         private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<List<MapInfo>>> s_MapsBinding =
             AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<List<MapInfo>>>("m_MapsBinding");
         private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<HashSet<int>>> s_AvailableFilters =
@@ -237,8 +234,6 @@ namespace RandomMap
             entry.displayName = string.Format(CultureInfo.InvariantCulture, "Random {0} #{1}", StyleName(style), seed)
                                 + (region != RegionChoice.BaseMap ? " (" + Biomes.DisplayName(region) + ")" : "");
 
-            // The option decides, unless the self-test forced it on for its run.
-            RandomMapState.OwnConnections = s_ForcedOwn || (Mod.Settings?.OwnConnections ?? true);
             RandomMapState.Pending = new PendingMap
             {
                 m_Style = style,

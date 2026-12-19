@@ -39,16 +39,7 @@ namespace RandomMap.Generation
             }
             if (m_Erosion == null)
             {
-                m_FErosionSmooth = !m_Req.Flag(Flags.NoErosionSmooth);
-                if (!m_FErosionSmooth)
-                {
-                    return;
-                }
                 m_Erosion = new float[m_Sediment.Length];
-            }
-            if (!m_FErosionSmooth)
-            {
-                return;
             }
             for (int i = 0; i < m_Erosion.Length; i++)
             {
@@ -77,7 +68,7 @@ namespace RandomMap.Generation
                 return;
             }
 
-            int n = kCtrlRes;
+            int n = kEroRes;
             int total = n * n;
             float[] g = m_WorkG;
             float[] keep = m_WorkKeep;
@@ -107,11 +98,11 @@ namespace RandomMap.Generation
 
             if (hardGrid == null)
             {
-                hardGrid = BuildHardnessCtrlGrid(n);
+                hardGrid = BuildHardnessHaloGrid(n);
             }
             if (parent == null || acc == null)
             {
-                DrainGrid(h, n, !m_Req.Flag(Flags.NoBucketFlood), out parent, out acc);
+                DrainGrid(h, n, true, out parent, out acc);
             }
 
             if (doDiff)
@@ -188,82 +179,109 @@ namespace RandomMap.Generation
             return hardGrid;
         }
 
+        private float[] BuildHardnessHaloGrid(int n)
+        {
+            int nc = n / 4;
+            float cCell = 2f * kEroHalf / nc;
+            var coarse = new float[nc * nc];
+            Parallel.For(0, nc, cz =>
+            {
+                float wz = -kEroHalf + (cz + 0.5f) * cCell;
+                for (int cx = 0; cx < nc; cx++)
+                {
+                    float wx = -kEroHalf + (cx + 0.5f) * cCell;
+                    coarse[cz * nc + cx] = HardnessAt(wx, wz);
+                }
+            });
+            var hardGrid = new float[n * n];
+            UpsampleBilinear(coarse, nc, hardGrid, n, multiply: false);
+            return hardGrid;
+        }
+
         private void ApplyBowlProtection(float[] keep, int n)
         {
             if (!m_P.m_Bowls)
             {
                 return;
             }
-            const int nc = 256;
-            float cCell = 2f * kHalf / nc;
-            var bk256 = new float[nc * nc];
+            int nc = n / 4;
+            float cCell = 2f * kEroHalf / nc;
+            var bk = new float[nc * nc];
             bool anyBowl = false;
             Parallel.For(0, nc, cz =>
             {
-                float pz = (-kHalf + (cz + 0.5f) * cCell) / kHalf;
+                float pz = (-kEroHalf + (cz + 0.5f) * cCell) / kHalf;
                 for (int cx = 0; cx < nc; cx++)
                 {
-                    float px = (-kHalf + (cx + 0.5f) * cCell) / kHalf;
+                    float px = (-kEroHalf + (cx + 0.5f) * cCell) / kHalf;
                     float qx = Layer(kLWarpX, px, pz, 0f, 0f, false);
                     float qz = Layer(kLWarpZ, px, pz, 0f, 0f, false);
-                    bk256[cz * nc + cx] = BowlNoise(qx, qz, false, null) > m_P.m_BowlThreshold + 0.01f ? 0f : 1f;
+                    bk[cz * nc + cx] = BowlNoise(qx, qz, false, null) > m_P.m_BowlThreshold + 0.01f ? 0f : 1f;
                 }
             });
-            for (int i = 0; i < bk256.Length; i++)
+            for (int i = 0; i < bk.Length; i++)
             {
-                if (bk256[i] == 0f) { anyBowl = true; break; }
+                if (bk[i] == 0f) { anyBowl = true; break; }
             }
             if (anyBowl)
             {
-                bk256 = MinFilter(bk256, nc, 2);
-                bk256 = BoxBlur(bk256, nc, 1);
-                UpsampleBilinear(bk256, nc, keep, n, multiply: true);
+                bk = MinFilter(bk, nc, 2);
+                bk = BoxBlur(bk, nc, 1);
+                UpsampleBilinear(bk, nc, keep, n, multiply: true);
             }
         }
 
-        /// <summary>Shared control-grid height and open-land keep mask for BuildErosion and BuildSlopesAndSediment.</summary>
+        /// <summary>
+        /// Stage-A pure natural height and open-land keep mask on the 1080×1080 halo grid (±7560 m) for BuildErosion
+        /// and BuildSlopesAndSediment. Contains ZERO road, rail, tunnel, bridge, or start-area masks.
+        /// </summary>
         private void BuildErosionBaseGrids(int n, bool protectLakeRims, out float[] g, out float[] keep)
         {
             g = new float[n * n];
             var gLocal = g;
             Parallel.For(0, n, z =>
             {
-                float wz = -kHalf + (z + 0.5f) * kCtrlCell;
+                float wz = -kEroHalf + (z + 0.5f) * kCtrlCell;
                 for (int x = 0; x < n; x++)
                 {
-                    gLocal[z * n + x] = FinalHeight(-kHalf + (x + 0.5f) * kCtrlCell, wz);
+                    float wx = -kEroHalf + (x + 0.5f) * kCtrlCell;
+                    RiverSample rv = SampleRiver(wx, wz);
+                    float gh = RavineCarve(wx, wz, RiverCarve(ShapeWith(wx, wz, false), rv));
+                    if (m_CkGrid != null)
+                    {
+                        gh = CreekCarve(wx, wz, gh);
+                    }
+                    gLocal[z * n + x] = gh;
                 }
             });
-            // Where erosion/sediment may act: 1 on open land, fading out near anything planned.
-            bool protectCuts = !m_Req.Flag(Flags.NoRoutePolish);
+            // Where erosion/sediment may act: 1 across all open dry land (fading only near rivers, major branches, sea,
+            // and the outer halo rim so playable ±7168 m borders stay 100% uninterrupted).
             keep = new float[n * n];
             var kLocal = keep;
             Parallel.For(0, n, z =>
             {
-                float wz = -kHalf + (z + 0.5f) * kCtrlCell;
+                float wz = -kEroHalf + (z + 0.5f) * kCtrlCell;
                 for (int x = 0; x < n; x++)
                 {
                     int i = z * n + x;
-                    float wx = -kHalf + (x + 0.5f) * kCtrlCell;
-                    float built = Math.Max(Math.Max(Mask(m_RoadMask, x, z), Mask(m_GroundW, x, z)),
-                        Math.Max(Math.Max(Mask(m_TunnelW, x, z), Mask(m_ElevW, x, z)), Mask(m_StartMask, x, z)));
-                    if (protectCuts && m_CutFloor != null && m_CutFloor[i] < float.MaxValue)
-                    {
-                        built = 1f;
-                    }
-                    float k = built > 0.001f ? 0f : 1f;
+                    float wx = -kEroHalf + (x + 0.5f) * kCtrlCell;
+                    float k = SmoothStep(4f, 15f, gLocal[i]);
                     RiverSample rv = SampleRiver(wx, wz);
                     if (rv.m_Has)
                     {
                         k *= SmoothStep(rv.m_W + kBankFade, rv.m_W + kBankReach, rv.m_D);
                     }
-                    k *= SmoothStep(4f, 15f, gLocal[i]);
-                    float edge = kHalf - Math.Max(Math.Abs(wx), Math.Abs(wz));
-                    k *= SmoothStep(100f, 400f, edge);
+                    if (m_CkGrid != null && !float.IsNaN(CreekSurfaceAt(wx, wz, 140f)))
+                    {
+                        // Protect pre-erosion major branch riverbeds from gully erosion while letting dendritic gullies
+                        // carve down the outer branch valley walls into the branch river.
+                        k *= float.IsNaN(CreekSurfaceAt(wx, wz, 35f)) ? 0.45f : 0f;
+                    }
+                    float edge = kEroHalf - Math.Max(Math.Abs(wx), Math.Abs(wz));
+                    k *= SmoothStep(28f, 168f, edge);
                     kLocal[i] = k;
                 }
             });
-            // Spread the "built" zero outwards so the cut fades in over ~150 m around it.
             keep = MinFilter(keep, n, 4);
             keep = BoxBlur(keep, n, 5);
             if (protectLakeRims && (m_HlMask != null || m_TlMask != null))
@@ -273,10 +291,10 @@ namespace RandomMap.Generation
                 bool any = false;
                 Parallel.For(0, n, z =>
                 {
-                    float wz = -kHalf + (z + 0.5f) * kCtrlCell;
+                    float wz = -kEroHalf + (z + 0.5f) * kCtrlCell;
                     for (int x = 0; x < n; x++)
                     {
-                        float wx = -kHalf + (x + 0.5f) * kCtrlCell;
+                        float wx = -kEroHalf + (x + 0.5f) * kCtrlCell;
                         float m = Math.Max(m_HlMask != null ? HeadLakeField(m_HlMask, wx, wz) : 0f,
                             m_TlMask != null ? TerminalField(m_TlMask, wx, wz) : 0f);
                         lk[z * n + x] = m > 0.02f ? 0f : 1f;
@@ -505,15 +523,15 @@ namespace RandomMap.Generation
         {
             int total = n * n;
             var screeNoise = new Noise(m_Req.m_Seed ^ 0x5C8EE);
-            const int nc = 256;
-            float cCell = 2f * kHalf / nc;
+            int nc = n / 4;
+            float cCell = 2f * kEroHalf / nc;
             var cone256 = new float[nc * nc];
             Parallel.For(0, nc, cz =>
             {
-                float wz = -kHalf + (cz + 0.5f) * cCell;
+                float wz = -kEroHalf + (cz + 0.5f) * cCell;
                 for (int cx = 0; cx < nc; cx++)
                 {
-                    float wx = -kHalf + (cx + 0.5f) * cCell;
+                    float wx = -kEroHalf + (cx + 0.5f) * cCell;
                     cone256[cz * nc + cx] = screeNoise.Fbm(wx * 0.0045f + 3.1f, wz * 0.0045f - 6.7f, 2);
                 }
             });

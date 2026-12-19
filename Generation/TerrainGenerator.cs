@@ -36,7 +36,7 @@ namespace RandomMap.Generation
         private float[] m_ElevW, m_ElevCap;
         private float[] m_TunnelW, m_TunnelFloor;
         private float[] m_WaterW;
-        private const float kWaterCap = -10f;
+        private const float kWaterCap = Cs2Contract.kShipLaneFloor;
         private float[] m_RoadMask;
         private readonly bool m_FHardnessErosion;
         /// <summary>
@@ -168,6 +168,8 @@ namespace RandomMap.Generation
 
             m_LapAt = 0;
             Lap("start");
+
+            // ---- STAGE A: PURE IMMUTABLE NATURE (zero road, rail, tunnel, or start-area coupling) ----
             BuildInlets();
             m_InletsDone = true;
             Lap("inlets");
@@ -177,51 +179,24 @@ namespace RandomMap.Generation
             {
                 TraceRiver();
                 RecordRiverSeaMouth();
+                BuildMajorRiverBranches();
                 Lap("traceriver");
                 Log($"river traced {sw.ElapsedMilliseconds} ms");
             }
             UseCoreAsSite();
-            if (m_Req.m_ChooseStart)
-            {
-                ChooseStartTiles();
-                Lap("choosestart");
-                Log($"starting tiles chosen {sw.ElapsedMilliseconds} ms");
-            }
-            BuildTrendField();
-            BuildStartFields();
-            BuildConstraintFields();
-            if (m_Req.m_OwnConnections)
-            {
-                // Routes are planned directly on the natural terrain (with the starting area already levelled).
-                // Do NOT re-run BuildTrendField / BuildStartFields afterwards: lowering the surrounding hills and
-                // starting area under already-frozen road heights left highways standing on +4..9 m earthen wedges.
-                Lap("fields1");
-                PlanConnections();
-                if (s_RouteDiag)
-                {
-                    m_Out.m_RouteDiag = new RouteDiagData { m_N = kRouteRes, m_H = m_RouteH, m_Hs = m_RouteHs, m_River = m_RouteRiver, m_RiverNear = m_RouteRiverNear, m_Lake = m_RouteLake, m_Wet = m_RouteWet };
-                }
-                Lap("planconnections");
-                BuildConstraintFields();
-            }
-            Lap("fields2");
-            Log($"control fields {sw.ElapsedMilliseconds} ms");
             BuildErosion();
             Lap("erosion");
             Log($"erosion {sw.ElapsedMilliseconds} ms");
             BuildSlopesAndSediment();
             Lap("slopessediment");
-            if (m_P.m_River)
-            {
-                BuildTributaries();
-                Lap("tributaries");
-                ProtectCreekCorridors();
-                Lap("protectcreekcorridors");
-                Log($"tributaries {sw.ElapsedMilliseconds} ms");
-            }
+            BuildWaterNetwork();
+            GradeShorelineGulliesToLakes();
+            m_EroBaseG = null;
+            Lap("waternetwork");
+            Log($"water network {sw.ElapsedMilliseconds} ms");
             BakeSedimentIntoErosion();
 
-            // The smooth noise layers on a node grid (LayerCache.cs), interpolated by the playable pass.
+            // Smooth noise layers on a node grid (LayerCache.cs), interpolated by the Stage-A natural pass.
             float lcell = 2f * kHalf / kLNodes;
             BuildLayers(-kHalf, lcell, lod: false, skipInside: 0f);
             Lap("layers");
@@ -233,7 +208,7 @@ namespace RandomMap.Generation
 
             int res = m_Req.m_Resolution;
             float[] heights = BuildPlayableHeights(res, lcell);
-            Log($"playable heights {sw.ElapsedMilliseconds} ms");
+            Log($"playable natural heights {sw.ElapsedMilliseconds} ms");
             Lap("playableheights");
 
             if (DebugRiver)
@@ -243,12 +218,43 @@ namespace RandomMap.Generation
             DeStepRiverBanks(heights, res);
             Lap("destep");
             RunHydrology(heights, res);
-            if (!m_Req.Flag(Flags.NoDryBelowSeaRaise))
-            {
-                RaiseDryBelowSea(heights, res);
-            }
+            RaiseDryBelowSea(heights, res);
+            BuildWaterProtectMask();
             Lap("hydrology");
             Log($"hydrology {sw.ElapsedMilliseconds} ms: {m_Out.m_Lakes.Count} lake sources");
+
+            if (m_Req.m_CaptureDiscover)
+            {
+                CaptureDiscoverNatural(heights, res);
+            }
+            if (m_Req.m_WorldResolution > 0)
+            {
+                // Build outer world backdrop from pure Stage-A nature before Stage B modifies road corridors.
+                BuildWorld(heights, res);
+                Lap("world");
+                Log($"world backdrop (Stage A) {sw.ElapsedMilliseconds} ms");
+            }
+
+            // ---- STAGE B: CIVIL ENGINEERING & ECOLOGY (reads frozen Stage-A NaturalWorld) ----
+            if (m_Req.m_ChooseStart)
+            {
+                ChooseStartTiles();
+                Lap("choosestart");
+                Log($"starting tiles chosen {sw.ElapsedMilliseconds} ms");
+            }
+            BuildStartMask();
+            ComputeStartAreaLandFraction();
+            Lap("fields1");
+            PlanConnections();
+            if (s_RouteDiag)
+            {
+                m_Out.m_RouteDiag = new RouteDiagData { m_N = kRouteRes, m_H = m_RouteH, m_Hs = m_RouteHs, m_River = m_RouteRiver, m_RiverNear = m_RouteRiverNear, m_Lake = m_RouteLake, m_Wet = m_RouteWet };
+            }
+            Lap("planconnections");
+            ApplyCivilEarthworks(heights, res);
+            RaiseDryBelowSea(heights, res);
+            Lap("fields2");
+            Log($"civil engineering {sw.ElapsedMilliseconds} ms");
 
             m_Out.m_Resolution = res;
             m_Out.m_Heights = heights;
@@ -261,10 +267,9 @@ namespace RandomMap.Generation
 
             if (m_Req.m_WorldResolution > 0)
             {
-                BuildWorld(heights, res);
+                SyncPlayableIntoWorld(heights, res);
                 BuildWorldSurfaceSplat();
-                Lap("world");
-                Log($"world map {sw.ElapsedMilliseconds} ms");
+                Log($"world map synced {sw.ElapsedMilliseconds} ms");
             }
             m_Layers = null;
         }
@@ -328,33 +333,29 @@ namespace RandomMap.Generation
                 {
                     float x = -kHalf + (xi + 0.5f) * step;
                     LayerPixel(b.Row, -kHalf, lcell, x, b.L);
-                    float h = FinalHeight(x, z, b.L) + sea;
+                    float h = NaturalCarvedHeight(x, z, b.L) + sea;
                     heights[row + xi] = h < lo ? lo : (h > hi ? hi : h);
                 }
             });
-            if (m_Req.m_CaptureDiscover)
-            {
-                int dRes = m_Req.m_DiscoverNaturalRes > 0 ? m_Req.m_DiscoverNaturalRes : 512;
-                float dStep = 2f * kHalf / dRes;
-                var nat = new float[dRes * dRes];
-                ParallelRows("discover natural", dRes, zi =>
-                {
-                    LayerBuffers b = buffers.Value;
-                    float z = -kHalf + (zi + 0.5f) * dStep;
-                    LayerRow(-kHalf, lcell, z, b.Row);
-                    int row = zi * dRes;
-                    for (int xi = 0; xi < dRes; xi++)
-                    {
-                        float x = -kHalf + (xi + 0.5f) * dStep;
-                        LayerPixel(b.Row, -kHalf, lcell, x, b.L);
-                        float h = NaturalCarvedHeight(x, z, b.L) + sea;
-                        nat[row + xi] = h < lo ? lo : (h > hi ? hi : h);
-                    }
-                });
-                m_Out.m_NaturalResolution = dRes;
-                m_Out.m_NaturalHeights512 = nat;
-            }
             return heights;
+        }
+
+        /// <summary>Downsamples the finished Stage-A natural heights (before Stage B earthworks) for offline discovery audit.</summary>
+        private void CaptureDiscoverNatural(float[] heights, int res)
+        {
+            int dRes = m_Req.m_DiscoverNaturalRes > 0 ? m_Req.m_DiscoverNaturalRes : 512;
+            var nat = new float[dRes * dRes];
+            float ratio = (float)res / dRes;
+            Parallel.For(0, dRes, zi =>
+            {
+                int row = zi * dRes;
+                for (int xi = 0; xi < dRes; xi++)
+                {
+                    nat[row + xi] = AverageBlock(heights, res, xi * ratio, zi * ratio, ratio);
+                }
+            });
+            m_Out.m_NaturalResolution = dRes;
+            m_Out.m_NaturalHeights512 = nat;
         }
 
         private void LogRiverDiagnostics()
@@ -376,10 +377,10 @@ namespace RandomMap.Generation
                     {
                         float X = ck.X[wk], Z = ck.Z[wk];
                         RiverSample rv = SampleRiver(X, Z);
-                        float a = ShapeWith(X, Z, false, true, null), b = TrendBesideRiver(X, Z, a, rv);
-                        float c = b - (m_Erosion != null ? ErosionAt(ecx, ecz) : 0f);
+                        float a = ShapeWith(X, Z, false, true, null);
+                        float c = a - (m_Erosion != null ? ErosionAtWorld(X, Z) : 0f);
                         float d = RiverCarve(c, rv), e = RavineCarve(X, Z, d), f = CreekCarve(X, Z, e);
-                        Log($"DBG   stages: shape {a:F1}, trend {b:F1}, eroded {c:F1}, river carve {d:F1}, ravine {e:F1}, creek {f:F1}, final {FinalHeight(X, Z):F1}; river d {rv.m_D:F0}");
+                        Log($"DBG   stages: shape {a:F1}, eroded {c:F1}, river carve {d:F1}, ravine {e:F1}, creek {f:F1}, natural {NaturalCarvedHeight(X, Z):F1}; river d {rv.m_D:F0}");
                     }
                     Log($"DBG creek {t + 1}: final ground lowest {-worst:F1} m under its bed at ({ck.X[wk]:F0},{ck.Z[wk]:F0}), fitted to {ck.G[wk]:F1}, bed {ck.Bed[wk]:F1}");
                 }
@@ -404,9 +405,8 @@ namespace RandomMap.Generation
                         float x = ax + (bx - ax) * k / 16f, z = az + (bz - az) * k / 16f;
                         RiverSample rv = SampleRiver(x, z);
                         float shaped = ShapeWith(x, z, false);
-                        float trended = TrendBesideRiver(x, z, shaped, rv);
                         Log($"DBG seg {k}: with the river's valley {shaped:F1}, " +
-                            $"with road trends {trended:F1}, river cut {RiverCarve(trended, rv):F2}, final {FinalHeight(x, z):F2}; " +
+                            $"river cut {RiverCarve(shaped, rv):F2}, final {FinalHeight(x, z):F2}; " +
                             $"river d {rv.m_D:F1} w {rv.m_W:F1} surface {rv.m_Surface:F2} gorge {rv.m_Gorge:F2} head {rv.m_Head:F2}" +
                             (m_HlMask != null ? $", head lake mask {HeadLakeField(m_HlMask, x, z):F2} deep {HeadLakeField(m_HlDeep, x, z):F2}" : ""));
                     }
@@ -505,67 +505,6 @@ namespace RandomMap.Generation
             public float m_Size;
         }
 
-        private sbyte m_RiverFlatCalm = -1;
-        // Per-pixel flag lookups, read once on first use (a request's flags are fixed once its generator exists).
-        private sbyte m_NoTunnelClampFix = -1, m_NoBluffFadeLong = -1;
-
-        private bool CachedFlag(ref sbyte cache, string name)
-        {
-            sbyte cached = System.Threading.Volatile.Read(ref cache);
-            if (cached < 0)
-            {
-                cached = (sbyte)(m_Req.Flag(name) ? 1 : 0);
-                System.Threading.Volatile.Write(ref cache, cached);
-            }
-            return cached != 0;
-        }
-
-        /// <summary>
-        /// Flag river-flat-calm (opt-in): share of the fine noise (micro noise, dunes) kept in the river band on low-gradient
-        /// ground. The band is the smooth river field (m_SurfW, a few hundred m round the channel), the grade that of the river's
-        /// water level (m_SurfWL / m_SurfW over +-1 trace cell). Full noise off the band and on grade above ~1.2 %; below 0.5 %
-        /// fine noise is damped to zero inside full-weight cells. 1 when the flag is off or no river field exists yet.
-        /// </summary>
-        private float RiverFlatCalm(float x, float z)
-        {
-            float[] sw = m_SurfW;
-            if (sw == null)
-            {
-                return 1f;
-            }
-            sbyte cached = System.Threading.Volatile.Read(ref m_RiverFlatCalm);
-            if (cached < 0)
-            {
-                cached = (sbyte)(m_Req.Flag(Flags.RiverFlatCalm) ? 1 : 0);
-                System.Threading.Volatile.Write(ref m_RiverFlatCalm, cached);
-            }
-            if (cached == 0)
-            {
-                return 1f;
-            }
-            float fx = Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
-            float fz = Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
-            float w = BilinearN(sw, kTraceRes, fx, fz);
-            if (w < 1e-3f)
-            {
-                return 1f;
-            }
-            float[] lv = m_SurfWL;
-            float ax = Clamp(fx - 1f, 0f, kTraceRes - 1), bx = Clamp(fx + 1f, 0f, kTraceRes - 1);
-            float az = Clamp(fz - 1f, 0f, kTraceRes - 1), bz = Clamp(fz + 1f, 0f, kTraceRes - 1);
-            float wxa = BilinearN(sw, kTraceRes, ax, fz), wxb = BilinearN(sw, kTraceRes, bx, fz);
-            float wza = BilinearN(sw, kTraceRes, fx, az), wzb = BilinearN(sw, kTraceRes, fx, bz);
-            if (wxa < 1e-3f || wxb < 1e-3f || wza < 1e-3f || wzb < 1e-3f)
-            {
-                return 1f;
-            }
-            float gx = (BilinearN(lv, kTraceRes, bx, fz) / wxb - BilinearN(lv, kTraceRes, ax, fz) / wxa) / ((bx - ax) * kTraceCell);
-            float gz = (BilinearN(lv, kTraceRes, fx, bz) / wzb - BilinearN(lv, kTraceRes, fx, az) / wza) / ((bz - az) * kTraceCell);
-            float grade = (float)Math.Sqrt(gx * gx + gz * gz);
-            float calm = Math.Min(1f, w) * (1f - SmoothStep(0.005f, 0.012f, grade));
-            return 1f - calm;
-        }
-
         private List<int>[] BuildConstraintBuckets(int bucketsPerSide, Func<Constraint, float> reachFor, out float bucketSize)
         {
             bucketSize = 2f * kHalf / bucketsPerSide;
@@ -623,154 +562,40 @@ namespace RandomMap.Generation
 
         // ------------------------------------------------------------------ height function
 
-        /// <summary> The road trend (ApplyTrend), but never lowering the land beside a river below its floodplain (the
-        /// water was set on the old land, so the river would stand over its banks). Full within 150 m of the channel,
-        /// gone at 450 m. </summary>
-        private float TrendBesideRiver(float x, float z, float h, in RiverSample river)
-        {
-            float t = ApplyTrend(x, z, h);
-            if (t < h && m_BankW != null)
-            {
-                // From the smooth fields (BuildValleyField), not the nearest river piece, which jumped between levels
-                // at bends.
-                float fx = Clamp((x + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
-                float fz = Clamp((z + GenRequest.kWorldHalf) / kTraceCell - 0.5f, 0f, kTraceRes - 1);
-                float w = BilinearN(m_BankW, kTraceRes, fx, fz);
-                if (w > 1e-3f)
-                {
-                    float floor = Math.Min(h, BilinearN(m_BankWL, kTraceRes, fx, fz) / w);
-                    if (t < floor)
-                    {
-                        t += (floor - t) * Math.Min(1f, w);
-                    }
-                }
-            }
-            return t;
-        }
-
-        /// <summary>L: the layer cache's values at this point (ShapeWith), or null.</summary>
         /// <summary>
-        /// Natural landform + erosion + sediment + river/ravine/creek carve WITHOUT start-area flattening, road/rail
-        /// fills/cuts/tunnels/bridges, riverbank levee lift, or hydrology pit-fill. Used by offline discovery audit.
+        /// Stage-A pure natural height (metres above sea): geology/relief + 1080-halo erosion &amp; sediment +
+        /// river/ravine/creek carve + natural riverbank containment levee. Contains ZERO road/rail/start overrides.
         /// </summary>
         private float NaturalCarvedHeight(float x, float z, float[] L = null)
         {
             RiverSample river = SampleRiver(x, z);
             float h = ShapeWith(x, z, false, true, L);
-            float cx = (x + kHalf) / kCtrlCell - 0.5f;
-            float cz = (z + kHalf) / kCtrlCell - 0.5f;
-            if (m_Erosion != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            if (m_Erosion != null && Math.Abs(x) < kEroHalf && Math.Abs(z) < kEroHalf)
             {
-                h -= ErosionAt(cx, cz);
+                h -= ErosionAtWorld(x, z);
             }
-            if (m_Sediment != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
+            if (m_Sediment != null && Math.Abs(x) < kEroHalf && Math.Abs(z) < kEroHalf)
             {
-                h += BSplineN(m_Sediment, kCtrlRes, cx, cz);
+                h += SedimentAtWorld(x, z);
             }
-            return CreekCarve(x, z, RavineCarve(x, z, RiverCarve(h, river)));
-        }
-
-        private float FinalHeight(float x, float z, float[] L = null)
-        {
-            RiverSample river = SampleRiver(x, z);
-            float h = TrendBesideRiver(x, z, ShapeWith(x, z, false, true, L), river);
-            float cx = (x + kHalf) / kCtrlCell - 0.5f;
-            float cz = (z + kHalf) / kCtrlCell - 0.5f;
-            if (m_Erosion != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
-            {
-                h -= ErosionAt(cx, cz);
-            }
-            if (m_Sediment != null && Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
-            {
-                h += BSplineN(m_Sediment, kCtrlRes, cx, cz);
-            }
-
-            float s = Bilinear(m_StartMask, cx, cz);
-            if (s > 0f)
-            {
-                h += (StartTarget(h) - h) * s;
-            }
-
             h = CreekCarve(x, z, RavineCarve(x, z, RiverCarve(h, river)));
-            float carved = h;
-
-            float gw = Bilinear(m_GroundW, cx, cz);
-            if (gw > 0f)
-            {
-                float t = BilinearMasked(m_GroundT, m_GroundW, cx, cz);
-                h += (t - h) * gw;
-            }
-            // Bridge clearance and tunnel cover give way only on an at-grade road's own footprint, not its whole blend
-            // zone, or mountains stay above decks. Cover first, clearance last, so a viaduct leaving a tunnel mouth
-            // stays clear.
-            float onRoad = Bilinear(m_RoadMask, cx, cz);
-            if (m_P.m_River && gw > 0f)
-            {
-                // A road's blend zone may not fill the river (an avenue beside it raised the channel and left it dry).
-                // Only the road's own footprint (a crossing at grade) may dam it.
-                float limit = RiverFillLimit(carved, river);
-                if (h > limit)
-                {
-                    h += (limit - h) * (1f - onRoad);
-                }
-            }
-            float tw = Bilinear(m_TunnelW, cx, cz) * (1f - onRoad);
-            if (tw > 0f)
-            {
-                float floor = BilinearMasked(m_TunnelFloor, m_TunnelW, cx, cz);
-                if (h < floor)
-                {
-                    // For land mountain tunnels (smoothly above sea-level shore/undersea cover), monotonically
-                    // soft-cap tunnel roof lift to <= 12 m above true post-erosion ground so steep cliffs/valleys
-                    // never get +60 m earthen dikes extruded off them while keeping d(h)/dh in [0, 1] (no spikes).
-                    float gap = floor - h;
-                    float landFactor = SmoothStep(10f, 22f, floor);
-                    float cappedGap = gap > 8f ? 8f + 4f * MathF.Tanh((gap - 8f) / 8f) : gap;
-                    float lift = gap + (cappedGap - gap) * landFactor;
-                    h += lift * tw;
-                    // Nor may the ground kept over a tunnel fill the river (tunnels never pass under rivers; the
-                    // profile bridges them).
-                    if (m_P.m_River)
-                    {
-                        h += (Math.Min(h, RiverFillLimit(carved, river)) - h) * (CachedFlag(ref m_NoTunnelClampFix, Flags.NoTunnelClampFix) ? 1f : 1f - onRoad);
-                    }
-                }
-            }
-            float ew = Bilinear(m_ElevW, cx, cz) * (1f - onRoad);
-            if (ew > 0f)
-            {
-                float cap = BilinearMasked(m_ElevCap, m_ElevW, cx, cz);
-                if (h > cap)
-                {
-                    h += (cap - h) * ew;
-                }
-            }
-            // Likewise the ship-lane channel stops at a road's footprint (bridge ends at the shore).
-            float ww = Bilinear(m_WaterW, cx, cz) * (1f - onRoad);
-            if (ww > 0f && h > kWaterCap)
-            {
-                h += (kWaterCap - h) * ww;
-            }
-            // Low bank along a flowing river: the land beside it stays at least 0.8 m above the water for 60 m, then
-            // may fall at 1 in 4. Road pull, fitting and ship lanes could lower it below the water, and it spilled
-            // sideways. Not on a road's footprint, in a ship lane, or on the sea-level stretch. Up the bank, no higher
-            // than the bank's own slope (a one-pixel wall drew as a sawtooth on diagonal banks).
+            // Natural riverbank levee along flowing reaches: keeps low natural noise/erosion beside a flowing river
+            // from spilling sideways (exempt at springs, lake bowls, terminal lake mouths, and creek confluences).
             if (river.m_Has && river.m_Surface > 0.3f && river.m_D >= river.m_W && river.m_D < river.m_W + kBankFade)
             {
                 float floor = Math.Min(river.m_Surface + 0.8f - 0.25f * Math.Max(0f, river.m_D - river.m_W - 60f),
                     RiverProfile(river.m_D, river.m_W, river.m_Surface, river.m_Head));
                 if (h < floor)
                 {
-                    // Not round the spring (it made a rim round the channel's end), across a lake bowl the river
-                    // crosses (m_Fill), or round the mouth of a river ending in a lake (a rim parted the lake from the
-                    // river).
                     float tl = m_TlMask != null ? Math.Min(1f, 2f * TerminalField(m_TlMask, x, z)) : 0f;
                     float ckGate = m_CkGrid != null ? CreekLeveeGate(x, z) : 1f;
-                    h += (floor - h) * (1f - onRoad) * (1f - ww) * ckGate * river.m_Valley * river.m_Head * (1f - SmoothStep(1f, 4f, river.m_Fill)) * (1f - tl);
+                    h += (floor - h) * ckGate * river.m_Valley * river.m_Head * (1f - SmoothStep(1f, 4f, river.m_Fill)) * (1f - tl);
                 }
             }
             return h;
         }
+
+        private float FinalHeight(float x, float z, float[] L = null) => NaturalCarvedHeight(x, z, L);
 
         /// <summary>The style's terrain, metres above sea level, before any fitting. Has the river's valley once BuildValleyField has run.</summary>
         private float Shape(float x, float z, bool lod, bool bowls = true) =>
@@ -1018,12 +843,11 @@ namespace RandomMap.Generation
                 if (!lod)
                 {
                     // Finest octave 46 m across (was 39 m at *45).
-                    float calmKeep = RiverFlatCalm(x, z);
-                    h += m_NMicro.Fbm(px * 38f, pz * 38f, 3) * 1.6f * SmoothStep(0f, 4f, h) * calmKeep;
+                    h += m_NMicro.Fbm(px * 38f, pz * 38f, 3) * 1.6f * SmoothStep(0f, 4f, h);
                     if (m_Landform != 0)
                     {
                         // Dunes or drumlins on the open low land, fading out on hills and mountains and at the water.
-                        h += Landform(x, z) * e * (1f - mask) * (1f - SmoothStep(0.45f, 0.75f, hn)) * SmoothStep(0f, 4f, h) * calmKeep;
+                        h += Landform(x, z) * e * (1f - mask) * (1f - SmoothStep(0.45f, 0.75f, hn)) * SmoothStep(0f, 4f, h);
                     }
                 }
             }
@@ -1218,6 +1042,17 @@ namespace RandomMap.Generation
             return r.m_Has && r.m_D < r.m_W + extra ? r.m_Surface : float.NaN;
         }
 
+        /// <summary>Highest flowing channel surface (main river or tributary creek) at (x, z), else NaN.</summary>
+        internal float ChannelSurfaceAt(float x, float z, float extra)
+        {
+            float rs = RiverSurfaceAt(x, z, extra);
+            if (!float.IsNaN(rs))
+            {
+                return rs;
+            }
+            return m_CkGrid != null ? CreekSurfaceAt(x, z, Math.Min(extra, 14f)) : float.NaN;
+        }
+
         /// <summary>
         /// Channel and bank profile at a sample. Beyond 60-100 m of the channel, level, width and head factor come from
         /// the smooth fields (m_SurfW); the nearest piece's values stepped at bends and left cliffs. w and head: values
@@ -1270,9 +1105,8 @@ namespace RandomMap.Generation
             // horseshoe into the hillside. The bank at the water stays. Uses the straight distance from the spring,
             // which has no seams.
             float fromSpring = m_RvSpring && m_RvCount > 0 ? Dist(river.m_X, river.m_Z, m_RvX[0], m_RvZ[0]) : float.MaxValue;
-            bool longFade = !CachedFlag(ref m_NoBluffFadeLong, Flags.NoBluffFadeLong);
             // Apply the long fade only beyond kLongFadeFrom..kLongFadeTo of the spring; near it keep the short fade (no head slot).
-            float lf = longFade ? SmoothStep(kLongFadeFrom, kLongFadeTo, fromSpring) : 0f;
+            float lf = SmoothStep(kLongFadeFrom, kLongFadeTo, fromSpring);
             float bluff = 1f + (SmoothStep(0f, 1000f, fromSpring) - 1f) * SmoothStep(w + 10f + 50f * lf, w + 60f + 100f * lf, d);
             // A gorge's walls reach further up (a 300 m ridge is cut 400 m out from the floor).
             return h + (cut - h) * (1f - SmoothStep(w + kBankFade + 0.8f * kGorgeReach * gorge, w + kBankReach + kGorgeReach * gorge, d)) * bluff;

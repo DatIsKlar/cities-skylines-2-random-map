@@ -43,7 +43,7 @@ namespace RandomMap.Generation
             int w = ClampInt((int)Math.Round(d.WaterAmount * 10f), 5, 20);
             int r = ClampInt((int)Math.Round(d.ResourceAmount * 10f), 5, 20);
             int f = ClampInt((int)Math.Round(d.ForestAmount * 10f), 0, 15);
-            string own = d.OwnConnections ? "1" : "0";
+            string own = "1";
             string core = string.Format(ci, "{0}-{1}-{2}-{3}-{4}.{5}.{6}.{7}-{8}-{9}",
                 kPrefix, preset, RegionCode(d.Region), StreamCode(d.Streams), h, w, r, f, own, Math.Max(1, d.Seed));
             string bm = (d.BaseMap ?? string.Empty).Trim();
@@ -123,7 +123,8 @@ namespace RandomMap.Generation
                 WaterAmount = w / 10f,
                 ResourceAmount = r / 10f,
                 ForestAmount = f / 10f,
-                OwnConnections = parts[5] == "1",
+                // Legacy slot 5 ("0" or "1") accepted for backwards compatibility; RandomMap always routes its own connections.
+                OwnConnections = true,
                 Seed = seed,
                 BaseMap = baseMap,
             };

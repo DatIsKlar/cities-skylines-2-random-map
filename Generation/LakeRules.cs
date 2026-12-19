@@ -9,8 +9,8 @@ namespace RandomMap.Generation
         Head,
         /// <summary>A closed basin of the land (hydrology), kept as a lake when big and deep enough, up to a count.</summary>
         Basin,
-        /// <summary>A bowl the river runs through: a lake at any size, 2 m deep, outside the count. Filled as a pit, the
-        /// strip beside the channel (never filled) would stay far below the river's water: keep it.</summary>
+        /// <summary>A substantial natural lake bowl the river runs through (>= 10 ha; smaller bank pockets are filled
+        /// cleanly right up to the bank crest so they never poke out of the river like dead-end flat-ground stubs).</summary>
         RiverBowl,
     }
 
@@ -20,12 +20,14 @@ namespace RandomMap.Generation
         public const float kHeadMinArea = 50000f;
         /// <summary>Smallest pool kept in a head-lake-only basin (hydrology basin filter).</summary>
         public const float kHeadLakeOnlyMinArea = 30000f;
+        /// <summary>Smallest incidental river-connected lake bowl; smaller river-bank pockets are filled as floodplain banks.</summary>
+        public const float kRiverBowlMinArea = 100000f;
 
         public static float MinArea(LakeKind kind, StyleParams p) => kind switch
         {
             LakeKind.Head => kHeadMinArea,
             LakeKind.Basin => p.m_MinLakeArea,
-            _ => 0f,
+            _ => Math.Max(kRiverBowlMinArea, 0.60f * p.m_MinLakeArea),
         };
 
         /// <summary>Head: 2 m more than the basin minimum, as the outlet cuts the rim 1-2 m and the hydrology fills

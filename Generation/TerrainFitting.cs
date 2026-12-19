@@ -8,10 +8,15 @@ namespace RandomMap.Generation
     {
         // ------------------------------------------------------------------ control fields
 
-        private void BuildStartFields()
+        /// <summary>
+        /// Builds the starting-tile footprint mask (1 inside the chosen starting tiles, fading out over 450 m) so
+        /// railways, power lines, and procedural boulders stay out of town. Does NOT flatten or alter terrain height.
+        /// </summary>
+        private void BuildStartMask()
         {
             int n = kCtrlRes;
             var inside = new bool[n * n];
+            int count = 0;
             foreach (float[] poly in m_Req.m_StartAreas)
             {
                 float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
@@ -34,6 +39,7 @@ namespace RandomMap.Generation
                         float x = -kHalf + (xi + 0.5f) * kCtrlCell;
                         if (PointInPolygon(poly, x, z))
                         {
+                            if (!inside[zi * n + xi]) count++;
                             inside[zi * n + xi] = true;
                         }
                     }
@@ -46,54 +52,19 @@ namespace RandomMap.Generation
             {
                 m_StartMask[i] = 1f - SmoothStep(0f, 450f, startDist[i]);
             }
-
-            // The starting area keeps its natural altitude (not sunk into a bowl) with the relief flattened round it,
-            // and always stays a few metres above the sea.
-            double sum = 0;
-            int count = 0;
-            // Intentional stride-3 subsample for speed (keep as-is for seed stability; E3).
-            for (int i = 0; i < inside.Length; i += 3)
-            {
-                if (inside[i])
-                {
-                    float sx = -kHalf + (i % n + 0.5f) * kCtrlCell, sz = -kHalf + (i / n + 0.5f) * kCtrlCell;
-                    sum += ApplyTrend(sx, sz, Shape(sx, sz, lod: true));
-                    count++;
-                }
-            }
-            m_StartLevel = Math.Max(6f, count > 0 ? (float)(sum / count) : 6f);
-            Log($"starting area: {count * 3} control cells, level {m_StartLevel:F1} m above sea");
+            Log($"starting area mask: {count} control cells (natural ground preserved)");
         }
 
-        private const float kStartMinHeight = 6f, kStartKeepRelief = 0.3f;
-        // kElevClearance (the deck's drop to m_ElevCap) and kBridgeFillSlack (Hydrology.cs: water may rise this much back above
-        // m_ElevCap) are a pair: water under a bridge stays 8 - 3 = 5 m below the deck. Change one, change the other.
-        private const float kRoadMaskPad = 30f, kElevClearance = 8f, kElevInner = 20f, kElevOuter = 170f;
-        private const float kTunnelDefaultCover = 15f, kTunnelInner = 10f, kTunnelOuter = 55f;
-        private const float kTunnelSeaInner = 30f, kTunnelSeaOuter = 160f, kMaxLandTunnelLift = 14f;
+        private const float kRoadMaskPad = 30f, kElevClearance = Cs2Contract.kElevClearance, kElevInner = 16f, kElevOuter = 90f;
+        private const float kTunnelSeaInner = 30f, kTunnelSeaOuter = 160f;
         private const float kCutPad = 20f, kShipLaneInner = 110f, kShipLaneOuter = 360f, kWorldEdgeBlend = 300f;
 
-        private float m_StartLevel = kStartMinHeight;
-
-        private float StartTarget(float h)
-        {
-            float d = h - m_StartLevel;
-            float target = m_StartLevel + d * kStartKeepRelief;
-            // Smoothly cap extreme start-area cuts and fills (> 30 m -> max 45 m) when a steep mountain peak or deep
-            // valley clips the start-area blend, keeping normal terrain identical and staying above sea level.
-            float delta = target - h;
-            if (delta < -30f)
-            {
-                target = h - (30f + 15f * MathF.Tanh((-delta - 30f) / 25f));
-            }
-            else if (delta > 30f)
-            {
-                target = h + (30f + 15f * MathF.Tanh((delta - 30f) / 25f));
-            }
-            return Math.Max(kStartMinHeight, target);
-        }
-
-        private void BuildConstraintFields()
+        /// <summary>
+        /// Stage B localized, water-masked civil earthworks: builds corridor fields around planned constraints
+        /// (with ZERO terrain lifting over land tunnels) and stamps them directly onto finished Stage-A heights only
+        /// in touched corridors, keeping all Stage-A freshwater bodies protected.
+        /// </summary>
+        private void ApplyCivilEarthworks(float[] heights, int res)
         {
             int n = kCtrlRes;
             m_GroundW = new float[n * n];
@@ -116,14 +87,18 @@ namespace RandomMap.Generation
                 return;
             }
 
-            const float kReach = 1100f;
+            const float kReach = 450f;
             const int kBuckets = 64;
             List<int>[] buckets = BuildConstraintBuckets(kBuckets, _ => kReach, out float bucketSize);
+            var activeRow = new bool[n];
+            var activeCell = new bool[n * n];
 
             bool island = m_P.m_Sea == SeaMode.Island;
+            float sea = m_Req.m_SeaLevel;
             Parallel.For(0, n, zi =>
             {
                 float z = -kHalf + (zi + 0.5f) * kCtrlCell;
+                bool rowTouched = false;
                 for (int xi = 0; xi < n; xi++)
                 {
                     float x = -kHalf + (xi + 0.5f) * kCtrlCell;
@@ -134,7 +109,8 @@ namespace RandomMap.Generation
                         continue;
                     }
 
-                    float natural = float.NaN;
+                    int idx = zi * n + xi;
+                    float natural = m_Hydro[idx];
                     float gMax = 0f, gSumW = 0f, gSumWT = 0f, roadMask = 0f;
                     float eW = 0f, eCap = 0f, tW = 0f, tFloor = 0f, wW = 0f, cutFloor = float.MaxValue;
                     for (int k = 0; k < list.Count; k++)
@@ -154,25 +130,21 @@ namespace RandomMap.Generation
                                 {
                                     roadMask = 1f;
                                 }
-                                if (float.IsNaN(natural))
-                                {
-                                    natural = NaturalCtrlHeight(x, z) + m_Req.m_SeaLevel;
-                                }
-                                // Over open water (islands) the fill stays a narrow causeway.
-                                bool causeway = island && natural < m_Req.m_SeaLevel;
-                                float inner = c.m_HalfWidth + (causeway ? 6f : 15f);
-                                float diff = Math.Abs(natural - y);
-                                // Keep cuts compact enough (40..160 m) that cliffside roads never scoop giant shelves
-                                // out of steep fjord/alpine walls, while staying gentle enough (~15-22%) to stay grassed.
-                                float blend = causeway ? Clamp(diff * 1.0f, 40f, 150f)
-                                    : natural > y ? Clamp(diff * 4.5f, 40f, 160f)
-                                    : Clamp(diff * 3.5f, 35f, 180f);
+                                bool causeway = island && natural < sea;
+                                float inner = c.m_HalfWidth + 6f;
+                                // Size the blend skirt from the centerline cut/fill offset rather than pixel height so an
+                                // at-grade track on a steep mountainside never snowballs into a 160 m wide side-hill shelf.
+                                float px = c.m_X0 + (c.m_X1 - c.m_X0) * t;
+                                float pz = c.m_Z0 + (c.m_Z1 - c.m_Z0) * t;
+                                float centerNat = NaturalCtrlHeight(px, pz) + sea;
+                                float centerDiff = Math.Abs(centerNat - y);
+                                float blend = causeway ? Clamp(Math.Abs(natural - y) * 1.0f, 35f, 140f)
+                                    : centerNat > y ? Clamp(centerDiff * 4.5f, 30f, 115f)
+                                    : Clamp(centerDiff * 4.2f, 28f, 120f);
                                 float w = 1f - SmoothStep(inner, inner + blend, d);
                                 if (w > 0f)
                                 {
                                     gMax = Math.Max(gMax, w);
-                                    // Inverse-distance weighting: on a road its own height wins, even with another road
-                                    // at a different height nearby.
                                     float dd = Math.Max(0f, d - c.m_HalfWidth) + 10f;
                                     float wi = w * w / (dd * dd);
                                     gSumW += wi;
@@ -196,33 +168,25 @@ namespace RandomMap.Generation
                             }
                             case ConstraintKind.Tunnel:
                             {
-                                // Undersea/shore tunnels (c.m_Cover > 0) keep a wider protective seabed blanket; land
-                                // tunnels stay compact (10..55 m) and never extrude +100 m earthen dams sideways off
-                                // steep alpine cliffs into adjacent valleys.
-                                bool seaTunnel = c.m_Cover > 0f;
-                                float tIn = seaTunnel ? kTunnelSeaInner : kTunnelInner;
-                                float tOut = seaTunnel ? kTunnelSeaOuter : kTunnelOuter;
-                                float w = 1f - SmoothStep(c.m_HalfWidth + tIn, c.m_HalfWidth + tOut, d);
-                                if (w > 0f)
+                                // Stage A terrain is already finished and eroded: land tunnels (c.m_Cover == 0) NEVER
+                                // lift mountain roofs. Only undersea/shore island tunnels (c.m_Cover > 0) keep seabed cover.
+                                if (c.m_Cover > 0f)
                                 {
-                                    float floor = y + (seaTunnel ? c.m_Cover : kTunnelDefaultCover);
-                                    if (float.IsNaN(natural))
+                                    float w = 1f - SmoothStep(c.m_HalfWidth + kTunnelSeaInner, c.m_HalfWidth + kTunnelSeaOuter, d);
+                                    if (w > 0f)
                                     {
-                                        natural = NaturalCtrlHeight(x, z) + m_Req.m_SeaLevel;
-                                    }
-                                    if (!seaTunnel)
-                                    {
-                                        floor = Math.Min(floor, natural + kMaxLandTunnelLift);
-                                    }
-                                    else if (natural < m_Req.m_SeaLevel - 1.5f && y < m_Req.m_SeaLevel - 2f)
-                                    {
-                                        // Undersea tunnel cover over open ocean stays underwater (never extrudes a land dike).
-                                        floor = Math.Min(floor, m_Req.m_SeaLevel - 1.5f);
-                                    }
-                                    if (w > tW || (w == tW && floor > tFloor))
-                                    {
-                                        tW = w;
-                                        tFloor = floor;
+                                        float floor = y + c.m_Cover;
+                                        // Over open sea, seabed cover over an undersea tunnel may NEVER rise above sea - 1.5 m
+                                        // (prevents artificial coastal peninsulas even beneath tall island cliffs).
+                                        if (natural < sea - 1.5f)
+                                        {
+                                            floor = Math.Min(floor, sea - 1.5f);
+                                        }
+                                        if (w > tW || (w == tW && floor > tFloor))
+                                        {
+                                            tW = w;
+                                            tFloor = floor;
+                                        }
                                     }
                                 }
                                 break;
@@ -241,42 +205,164 @@ namespace RandomMap.Generation
                                 wW = Math.Max(wW, w);
                                 break;
                             }
-                            default:
-                                // All five kinds are handled above; a kind added later must get its own case here.
-                                break;
                         }
                     }
 
-                    int idx = zi * n + xi;
                     if (gSumW > 0f)
                     {
                         m_GroundW[idx] = gMax;
-                        m_GroundT[idx] = gSumWT / gSumW - m_Req.m_SeaLevel;
+                        m_GroundT[idx] = gSumWT / gSumW - sea;
                     }
                     m_RoadMask[idx] = roadMask;
-                    m_CutFloor[idx] = cutFloor < float.MaxValue ? cutFloor - m_Req.m_SeaLevel : float.MaxValue;
+                    m_CutFloor[idx] = cutFloor < float.MaxValue ? cutFloor - sea : float.MaxValue;
                     m_ElevW[idx] = eW;
-                    m_ElevCap[idx] = eW > 0f ? eCap - m_Req.m_SeaLevel : 0f;
+                    m_ElevCap[idx] = eW > 0f ? eCap - sea : 0f;
                     m_TunnelW[idx] = tW;
-                    m_TunnelFloor[idx] = tW > 0f ? tFloor - m_Req.m_SeaLevel : 0f;
+                    m_TunnelFloor[idx] = tW > 0f ? tFloor - sea : 0f;
                     m_WaterW[idx] = wW;
+                    if (gMax > 0f || eW > 0f || tW > 0f || wW > 0f)
+                    {
+                        activeCell[idx] = true;
+                        rowTouched = true;
+                    }
+                }
+                if (rowTouched)
+                {
+                    activeRow[zi] = true;
                 }
             });
+
+            // Stamp localized earthworks directly onto heights[] only in active corridor rows/cells.
+            float lo = m_Req.m_MinHeight + 0.5f;
+            float hi = m_Req.m_MaxHeight - 0.5f;
+            float step = 2f * kHalf / res;
+            int touchedPx = 0;
+            Parallel.For(0, res, zi =>
+            {
+                float z = -kHalf + (zi + 0.5f) * step;
+                float cz = (z + kHalf) / kCtrlCell - 0.5f;
+                int rz = Clamp((int)Math.Floor(cz), 0, n - 1);
+                int rz1 = Math.Min(n - 1, rz + 1);
+                if (!activeRow[rz] && !activeRow[rz1])
+                {
+                    return;
+                }
+                int row = zi * res;
+                int localTouched = 0;
+                for (int xi = 0; xi < res; xi++)
+                {
+                    float x = -kHalf + (xi + 0.5f) * step;
+                    float cx = (x + kHalf) / kCtrlCell - 0.5f;
+                    int rx = Clamp((int)Math.Floor(cx), 0, n - 1);
+                    int rx1 = Math.Min(n - 1, rx + 1);
+                    if (!activeCell[rz * n + rx] && !activeCell[rz * n + rx1]
+                        && !activeCell[rz1 * n + rx] && !activeCell[rz1 * n + rx1])
+                    {
+                        continue;
+                    }
+
+                    // Exact Stage-B freshwater invariant: pixels inside any Stage-A wet freshwater control cell are never modified.
+                    int ownCz = Clamp((int)((z + kHalf) / kCtrlCell), 0, n - 1);
+                    int ownCx = Clamp((int)((x + kHalf) / kCtrlCell), 0, n - 1);
+                    if (m_FreshWet != null && m_FreshWet[ownCz * n + ownCx])
+                    {
+                        continue;
+                    }
+
+                    float hNat = heights[row + xi] - sea;
+                    float h = hNat;
+                    float onRoad = Bilinear(m_RoadMask, cx, cz);
+                    float wp = m_WaterProtect != null ? Bilinear(m_WaterProtect, cx, cz) : 0f;
+
+                    float gw = Bilinear(m_GroundW, cx, cz);
+                    if (gw > 0f)
+                    {
+                        float t = BilinearMasked(m_GroundT, m_GroundW, cx, cz);
+                        float nextH = h + (t - h) * gw;
+                        // Hard Stage-B freshwater invariant: corridor earthworks neither fill channels/lakes nor cut
+                        // through protective riverbanks.
+                        if (wp > 0f)
+                        {
+                            nextH = hNat + (nextH - hNat) * (1f - wp);
+                        }
+                        h = nextH;
+                    }
+                    float tw = Bilinear(m_TunnelW, cx, cz) * (1f - onRoad);
+                    if (tw > 0f)
+                    {
+                        float floor = BilinearMasked(m_TunnelFloor, m_TunnelW, cx, cz);
+                        if (h < floor)
+                        {
+                            h += (floor - h) * tw * (1f - wp);
+                        }
+                    }
+                    float ew = Bilinear(m_ElevW, cx, cz) * (1f - onRoad);
+                    if (ew > 0f)
+                    {
+                        float cap = BilinearMasked(m_ElevCap, m_ElevW, cx, cz);
+                        if (h > cap)
+                        {
+                            h += (cap - h) * ew * (1f - wp);
+                        }
+                    }
+                    float ww = Bilinear(m_WaterW, cx, cz) * (1f - onRoad);
+                    if (ww > 0f && h > kWaterCap)
+                    {
+                        h += (kWaterCap - h) * ww;
+                    }
+                    if (h != hNat)
+                    {
+                        float absH = h + sea;
+                        heights[row + xi] = absH < lo ? lo : (absH > hi ? hi : absH);
+                        localTouched++;
+                    }
+                }
+                if (localTouched > 0)
+                {
+                    System.Threading.Interlocked.Add(ref touchedPx, localTouched);
+                }
+            });
+
+            // Sync m_Hydro on modified corridor control cells so Resources, Forests & SurfaceDetail see final ground.
+            int f = res / n;
+            Parallel.For(0, n, cz =>
+            {
+                if (!activeRow[cz]) return;
+                int rowC = cz * n;
+                for (int cx = 0; cx < n; cx++)
+                {
+                    if (!activeCell[rowC + cx]) continue;
+                    float sum = 0f;
+                    for (int dz = 0; dz < f; dz++)
+                    {
+                        int rRow = (cz * f + dz) * res + cx * f;
+                        for (int dx = 0; dx < f; dx++)
+                        {
+                            sum += heights[rRow + dx];
+                        }
+                    }
+                    m_Hydro[rowC + cx] = sum / (f * f);
+                    // Ship-lane dredging below sea level extends open sea water cleanly into the dredged channel.
+                    if (m_WaterW[rowC + cx] > 0.01f && m_Hydro[rowC + cx] < sea)
+                    {
+                        m_Surface[rowC + cx] = sea;
+                        m_IsSea[rowC + cx] = true;
+                    }
+                }
+            });
+            Log($"civil earthworks: stamped {touchedPx / (float)(res * res):P1} of playable pixels ({segs.Count} constraint segments)");
         }
 
-        /// <summary>Shape plus start-area and river adjustments, without fitting; used to size blends and plan routes.</summary>
+        /// <summary>Finished Stage-A natural ground (metres above sea) from the frozen 1024 hydrology control grid.</summary>
         private float NaturalCtrlHeight(float x, float z)
         {
-            RiverSample river = SampleRiver(x, z);
-            float h = TrendBesideRiver(x, z, ShapeWith(x, z, false), river);
-            float cx = (x + kHalf) / kCtrlCell - 0.5f;
-            float cz = (z + kHalf) / kCtrlCell - 0.5f;
-            float s = Bilinear(m_StartMask, cx, cz);
-            if (s > 0f)
+            if (m_Hydro != null)
             {
-                h += (StartTarget(h) - h) * s;
+                float cx = (x + kHalf) / kCtrlCell - 0.5f;
+                float cz = (z + kHalf) / kCtrlCell - 0.5f;
+                return Bilinear(m_Hydro, cx, cz) - m_Req.m_SeaLevel;
             }
-            return RavineCarve(x, z, RiverCarve(h, river));
+            return NaturalCarvedHeight(x, z);
         }
 
         // ------------------------------------------------------------------ world map
@@ -319,7 +405,7 @@ namespace RandomMap.Generation
                     {
                         RiverSample river = SampleRiver(x, z);
                         LayerPixel(b.Row, -GenRequest.kWorldHalf, wcell, x, b.L);
-                        h = RiverCarve(TrendBesideRiver(x, z, ShapeWith(x, z, true, true, b.L), river), river) + sea;
+                        h = RiverCarve(ShapeWith(x, z, true, true, b.L), river) + sea;
                         h = h < lo ? lo : (h > hi ? hi : h);
                         // The ring runs a reduced cascade (no erosion, fitting, creeks), so its ground stepped against the
                         // playable edge: ease from the edge's own height out to the ring's over kWorldEdgeBlend.
@@ -352,7 +438,9 @@ namespace RandomMap.Generation
         private void BuildBackdropRiverSources()
         {
             m_Out.m_BackdropSources.Clear();
-            if (!m_P.m_River || m_RvCount < 2)
+            bool hasRiver = m_P.m_River && m_RvCount >= 2;
+            bool hasCreeks = m_Creeks != null && m_Creeks.Count > 0;
+            if (!hasRiver && !hasCreeks)
             {
                 return;
             }
@@ -360,41 +448,44 @@ namespace RandomMap.Generation
             const float kMarginOut = 280f;
             const float kOuterLimit = GenRequest.kWorldHalf - 600f;
             const float kStepDist = 1100f;
-            float run = kStepDist;
-            for (int i = 0; i < m_RvCount; i++)
+            if (hasRiver)
             {
-                if (i > 0)
+                float run = kStepDist;
+                for (int i = 0; i < m_RvCount; i++)
                 {
-                    run += m_RvS[i] - m_RvS[i - 1];
+                    if (i > 0)
+                    {
+                        run += m_RvS[i] - m_RvS[i - 1];
+                    }
+                    float x = m_RvX[i], z = m_RvZ[i];
+                    float ax = Math.Abs(x), az = Math.Abs(z);
+                    bool outsidePlayable = ax > kHalf + kMarginOut || az > kHalf + kMarginOut;
+                    bool insideWorld = ax < kOuterLimit && az < kOuterLimit;
+                    if (!outsidePlayable || !insideWorld || m_RvSurf[i] <= 0.3f)
+                    {
+                        // Reset run when re-entering playable area so the first point outside an exit gets a source quickly.
+                        if (!outsidePlayable) run = kStepDist;
+                        continue;
+                    }
+                    if (run < kStepDist)
+                    {
+                        continue;
+                    }
+                    run = 0f;
+                    float radius = Clamp(Math.Max(m_RvW[i] * 1.15f, 80f), 80f, 170f);
+                    m_Out.m_BackdropSources.Add(new LakeSource
+                    {
+                        m_X = x,
+                        m_Z = z,
+                        m_Level = sea + m_RvSurf[i] + 0.5f,
+                        m_Radius = radius,
+                    });
                 }
-                float x = m_RvX[i], z = m_RvZ[i];
-                float ax = Math.Abs(x), az = Math.Abs(z);
-                bool outsidePlayable = ax > kHalf + kMarginOut || az > kHalf + kMarginOut;
-                bool insideWorld = ax < kOuterLimit && az < kOuterLimit;
-                if (!outsidePlayable || !insideWorld || m_RvSurf[i] <= 0.3f)
-                {
-                    // Reset run when re-entering playable area so the first point outside an exit gets a source quickly.
-                    if (!outsidePlayable) run = kStepDist;
-                    continue;
-                }
-                if (run < kStepDist)
-                {
-                    continue;
-                }
-                run = 0f;
-                float radius = Clamp(Math.Max(m_RvW[i] * 1.15f, 80f), 80f, 170f);
-                m_Out.m_BackdropSources.Add(new LakeSource
-                {
-                    m_X = x,
-                    m_Z = z,
-                    m_Level = sea + m_RvSurf[i] + 0.5f,
-                    m_Radius = radius,
-                });
             }
             AddBackdropCreekSources(kMarginOut, kOuterLimit, kStepDist);
             if (m_Out.m_BackdropSources.Count > 0)
             {
-                Log($"river outside the map: {m_Out.m_BackdropSources.Count} backdrop water source(s)");
+                Log($"water outside the map: {m_Out.m_BackdropSources.Count} backdrop water source(s)");
             }
         }
 
@@ -412,7 +503,9 @@ namespace RandomMap.Generation
             {
                 water[i] = float.MinValue;
             }
-            if (m_P.m_River)
+            bool hasRiver = m_P.m_River;
+            bool hasCreeks = m_Creeks != null && m_Creeks.Count > 0;
+            if (hasRiver || hasCreeks)
             {
                 Parallel.For(0, bres, zi =>
                 {
@@ -424,9 +517,9 @@ namespace RandomMap.Generation
                         {
                             continue;
                         }
-                        // Half a cell wider than the channel, so even a narrow river is a line of cells.
-                        float rs = RiverSurfaceAt(x, z, 0.5f * cell);
-                        if (float.IsNaN(rs) && m_Creeks != null)
+                        // Half a cell wider than the channel, so even a narrow stream is a line of cells.
+                        float rs = hasRiver ? RiverSurfaceAt(x, z, 0.5f * cell) : float.NaN;
+                        if (float.IsNaN(rs) && hasCreeks)
                         {
                             rs = CreekBackdropSurfaceAt(x, z, 0.5f * cell);
                         }

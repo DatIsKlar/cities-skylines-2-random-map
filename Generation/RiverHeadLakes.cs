@@ -254,10 +254,8 @@ namespace RandomMap.Generation
             });
             // lake-head-fix: where a later stretch of the river itself (over 300 m of river on, its water 2 m+ under the
             // lake's) comes back within reach of the lake, the river's carving breaches the rim and drains the lake.
-            bool[] riverReach = null;
-            if (!m_Req.Flag(Flags.NoLakeHeadFix))
+            bool[] riverReach = new bool[res * res];
             {
-                riverReach = new bool[res * res];
                 float along = 0f;
                 for (int j = at + 1; j < m_RvCount; j++)
                 {

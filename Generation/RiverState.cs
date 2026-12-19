@@ -248,8 +248,6 @@ namespace RandomMap.Generation
         private const float kVfFixedSpan = 350f;
         /// <summary>Young valley: m_Narrow below From flattens a fifth, above To all of it.</summary>
         private const float kVfYoungFrom = 0.4f, kVfYoungTo = 0.85f;
-        /// <summary>The banks' water-level mask falls off between these distances past the channel's edge.</summary>
-        private const float kVfBankMaskInner = 150f, kVfBankMaskOuter = 450f;
         /// <summary>The level field is kept unblurred within this far of the channel's edge.</summary>
         private const float kVfNearChannel = 100f;
 
@@ -267,10 +265,6 @@ namespace RandomMap.Generation
             var fixedCell = new bool[n * n];
             var exactF = new float[n * n];
             var exactG = new float[n * n];
-            var bw = new float[n * n];
-            var bwl = new float[n * n];
-            var exactBw = new float[n * n];
-            var exactBwl = new float[n * n];
             var sw = new float[n * n];
             var swl = new float[n * n];
             var sww = new float[n * n];
@@ -341,11 +335,6 @@ namespace RandomMap.Generation
                     // Where the water stands over a hollow (CapBreach), its floor is raised to the floodplain.
                     rw[i] = exactRw[i] = (1f - keep) * r.m_Valley * SmoothStep(0.5f, 2f, r.m_Alluv);
                     rwl[i] = exactRwl[i] = rw[i] * (Floodplain(r.m_W) + r.m_Surface);
-                    if (r.m_Surface > 0.3f)
-                    {
-                        bw[i] = exactBw[i] = 1f - SmoothStep(r.m_W + kVfBankMaskInner, r.m_W + kVfBankMaskOuter, r.m_D);
-                        bwl[i] = exactBwl[i] = bw[i] * (Floodplain(r.m_W) + r.m_Surface);
-                    }
                     sw[i] = 1f;
                     swl[i] = exactSwl[i] = r.m_Surface;
                     sww[i] = exactSww[i] = r.m_W;
@@ -407,7 +396,7 @@ namespace RandomMap.Generation
             // Three passes of a 7-cell box blur, rows then columns, keeping the floodplain cells as they are.
             for (int pass = 0; pass < 3; pass++)
             {
-                foreach (float[] field in new[] { f, g, bw, bwl, rw, rwl })
+                foreach (float[] field in new[] { f, g, rw, rwl })
                 {
                     BoxBlurBox(field, tmp, n, 3, true, vx0, vx1, vz0, vz1);
                     BoxBlurBox(tmp, field, n, 3, false, vx0, vx1, vz0, vz1);
@@ -423,8 +412,6 @@ namespace RandomMap.Generation
                         {
                             f[i] = exactF[i];
                             g[i] = exactG[i];
-                            bw[i] = exactBw[i];
-                            bwl[i] = exactBwl[i];
                             rw[i] = exactRw[i];
                             rwl[i] = exactRwl[i];
                         }
@@ -433,8 +420,6 @@ namespace RandomMap.Generation
             }
             m_ValleyF = f;
             m_ValleyG = g;
-            m_BankW = bw;
-            m_BankWL = bwl;
             m_RaiseW = rw;
             m_RaiseWL = rwl;
         }

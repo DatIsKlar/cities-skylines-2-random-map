@@ -9,12 +9,52 @@ namespace RandomMap.Generation
     {
         public readonly float[] m_Cost = new float[TerrainGenerator.kRouteCellsTotal];
         public readonly int[] m_Parent = new int[TerrainGenerator.kRouteCellsTotal];
-        internal readonly MinHeap m_Heap = new MinHeap(16384);
+        internal readonly MinHeap m_Heap = new MinHeap(65536);
     }
 
     public sealed partial class TerrainGenerator
     {
         internal const int kRouteCellsTotal = kRouteRes * kRouteRes;
+        internal const int kRouteDirs = 16;
+
+        // 16-direction neighborhood: 4 cardinal, 4 diagonal, and 8 knight moves (~26.6 deg angular resolution)
+        // for smooth contour-following along slopes and valley benches.
+        private static readonly int[] kRouteDx = { 1, -1, 0, 0, 1, 1, -1, -1, 2, 2, -2, -2, 1, -1, 1, -1 };
+        private static readonly int[] kRouteDz = { 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 2, 2, -2, -2 };
+        private static readonly int[] kRouteMid1Dx = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, -1, 0, 0, 0, 0 };
+        private static readonly int[] kRouteMid1Dz = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, -1 };
+        private static readonly int[] kRouteMid2Dx = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, -1, 1, -1, 1, -1 };
+        private static readonly int[] kRouteMid2Dz = { 0, 0, 0, 0, 0, 0, 0, 0, 1, -1, 1, -1, 1, 1, -1, -1 };
+        private static readonly float[] kRouteDist;
+        private static readonly float[] kRouteInvDist;
+        private static readonly float[] kRouteUx;
+        private static readonly float[] kRouteUz;
+        private static readonly int[] kRouteDOff;
+        private static readonly int[] kRouteM1Off;
+        private static readonly int[] kRouteM2Off;
+
+        static TerrainGenerator()
+        {
+            kRouteDist = new float[kRouteDirs];
+            kRouteInvDist = new float[kRouteDirs];
+            kRouteUx = new float[kRouteDirs];
+            kRouteUz = new float[kRouteDirs];
+            kRouteDOff = new int[kRouteDirs];
+            kRouteM1Off = new int[kRouteDirs];
+            kRouteM2Off = new int[kRouteDirs];
+            for (int k = 0; k < kRouteDirs; k++)
+            {
+                float dx = kRouteDx[k], dz = kRouteDz[k];
+                float len = (float)Math.Sqrt(dx * dx + dz * dz);
+                kRouteDist[k] = len * kRouteCell;
+                kRouteInvDist[k] = 1f / kRouteDist[k];
+                kRouteUx[k] = dx / len;
+                kRouteUz[k] = dz / len;
+                kRouteDOff[k] = kRouteDz[k] * kRouteRes + kRouteDx[k];
+                kRouteM1Off[k] = kRouteMid1Dz[k] * kRouteRes + kRouteMid1Dx[k];
+                kRouteM2Off[k] = kRouteMid2Dz[k] * kRouteRes + kRouteMid2Dx[k];
+            }
+        }
 
         private readonly Stack<RouteScratch> m_RouteScratchPool = new Stack<RouteScratch>();
 
@@ -36,41 +76,26 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// The step costs for one search, or null where computing all 8 x 65k of them would not pay: ship lanes and land-only
-        /// roads reach only part of the grid (measured: precomputing was slower there).
+        /// Precomputed per-cell direction-independent step cost (per metre) for one search (~1 MB, &lt;1 ms parallel),
+        /// +inf where the kind cannot enter. Keeps 512x512 16-dir Dijkstra cache-hot with zero 16 MB edge array.
         /// </summary>
-        private float[] EdgeCostsFor(PlannedKind kind) => kind == PlannedKind.Ship || m_LandOnly ? null : ComputeEdgeCosts(kind);
-
-        /// <summary>
-        /// Every step cost of the route grid for one kind, computed once in parallel: edge[a * 8 + k] is StepCost(kind, a, b, dist)
-        /// for the k-th neighbour b of a (the order of kDx/kDz), +inf where b is off the grid or the kind cannot go there. Same
-        /// function, same arguments as the on-the-fly call in Search, so the values are bit-identical. Depends on kind, m_Avoid,
-        /// m_Occupied and m_LandOnly: compute again whenever one of them changed (the rail via-candidate searches share one).
-        /// </summary>
-        private float[] ComputeEdgeCosts(PlannedKind kind)
+        private float[] ComputeNodeCosts(PlannedKind kind)
         {
             int n = kRouteRes;
-            var edge = new float[n * n * 8];
-            Parallel.For(0, n, az =>
+            var node = new float[n * n];
+            Parallel.For(0, n, z =>
             {
-                for (int ax = 0; ax < n; ax++)
+                int row = z * n;
+                for (int x = 0; x < n; x++)
                 {
-                    int a = az * n + ax;
-                    for (int k = 0; k < 8; k++)
-                    {
-                        int bx = ax + kDx[k], bz = az + kDz[k];
-                        if (bx < 0 || bz < 0 || bx >= n || bz >= n)
-                        {
-                            edge[a * 8 + k] = float.PositiveInfinity;
-                            continue;
-                        }
-                        float dist = (k < 4 ? 1f : kDiag4) * kRouteCell;
-                        edge[a * 8 + k] = StepCost(kind, a, bz * n + bx, dist);
-                    }
+                    node[row + x] = NodePenaltyPerMetre(kind, row + x);
                 }
             });
-            return edge;
+            return node;
         }
+
+        /// <summary>Node cost array for one search (all kinds benefit at 512x512 because 16 neighbors share each cell).</summary>
+        private float[] EdgeCostsFor(PlannedKind kind) => ComputeNodeCosts(kind);
 
         /// <summary>
         /// When a search may stop before it has settled the whole grid. Dijkstra settles cells in nondecreasing cost, so once
@@ -104,19 +129,23 @@ namespace RandomMap.Generation
             private readonly TerrainGenerator m_Gen;
             private readonly Mode m_Mode;
             private readonly PlannedKind m_Kind;
+            private readonly int m_Source;
             private readonly Func<int, bool> m_Preferred;
             private float m_Best = float.PositiveInfinity;
+            private float m_FirstEdgeCost = float.PositiveInfinity;
             private bool m_Found;
+            private int m_EasyPicked;
             private readonly List<Pending> m_Pending = new List<Pending>();
 
             /// <summary>GreedyEdges: the picked edge cells, in pick order (what the sorted full list gave).</summary>
             public readonly List<int> m_Picked = new List<int>();
 
-            public RouteStop(TerrainGenerator gen, Mode mode, PlannedKind kind, Func<int, bool> preferred)
+            public RouteStop(TerrainGenerator gen, Mode mode, PlannedKind kind, Func<int, bool> preferred, int source = -1)
             {
                 m_Gen = gen;
                 m_Mode = mode;
                 m_Kind = kind;
+                m_Source = source;
                 m_Preferred = preferred;
             }
 
@@ -136,11 +165,18 @@ namespace RandomMap.Generation
                         {
                             FlushBelow(c);
                         }
-                        return m_Picked.Count >= kGreedyEdgeCap;
+                        if (m_Picked.Count < kGreedyEdgeCap)
+                        {
+                            return false;
+                        }
+                        // If all initial picks are steep mountaintop/high-rim edges, keep searching up to 2.5x the first
+                        // edge's cost so a slightly farther low-valley exit can still be discovered and scored.
+                        return m_EasyPicked >= kGreedyEasyMin || c > 2.5f * m_FirstEdgeCost;
                 }
             }
 
             private const int kGreedyEdgeCap = 6;
+            private const int kGreedyEasyMin = 2;
             private const float kGreedyEdgeSpacing = 1000f;
             private static readonly Comparer<Pending> s_PendingComparer =
                 Comparer<Pending>.Create((x, y) => x.m_Cost != y.m_Cost ? x.m_Cost.CompareTo(y.m_Cost) : x.m_Cell.CompareTo(y.m_Cell));
@@ -169,7 +205,7 @@ namespace RandomMap.Generation
                         break;
                     case Mode.GreedyEdges:
                     default:
-                        if (m_Picked.Count < kGreedyEdgeCap && IsEdge(a))
+                        if (IsEdge(a) && (m_Picked.Count < kGreedyEdgeCap || (m_EasyPicked < kGreedyEasyMin && IsEasyEdge(a))))
                         {
                             m_Pending.Add(new Pending { m_Cell = a, m_Cost = c });
                         }
@@ -188,6 +224,21 @@ namespace RandomMap.Generation
 
             private bool IsEdge(int a) => Side(a) >= 0 && m_Gen.EdgeUsable(m_Kind, a) && (m_Preferred == null || m_Preferred(a));
 
+            private bool IsEasyEdge(int a)
+            {
+                if (m_Source < 0 || (m_Kind != PlannedKind.Road && m_Kind != PlannedKind.Rail))
+                {
+                    return true;
+                }
+                int n = kRouteRes;
+                float dx = (a % n - m_Source % n) * kRouteCell;
+                float dz = (a / n - m_Source / n) * kRouteCell;
+                float dist = Math.Max(500f, (float)Math.Sqrt(dx * dx + dz * dz));
+                float dh = Math.Abs(m_Gen.m_RouteH[a] - m_Gen.m_RouteH[m_Source]);
+                float easyGrade = m_Kind == PlannedKind.Rail ? 0.65f * kRailMaxGrade : 0.65f * kRoadMaxGrade;
+                return dh <= easyGrade * dist && dh <= 180f;
+            }
+
             private void FlushBelow(float c)
             {
                 int upto = 0;
@@ -198,9 +249,18 @@ namespace RandomMap.Generation
                 // Same order as the full list's sort: cost, then index.
                 m_Pending.Sort(0, upto, s_PendingComparer);
                 int n = kRouteRes;
-                for (int i = 0; i < upto && m_Picked.Count < kGreedyEdgeCap; i++)
+                for (int i = 0; i < upto; i++)
                 {
+                    if (m_Picked.Count >= kGreedyEdgeCap && m_EasyPicked >= kGreedyEasyMin)
+                    {
+                        break;
+                    }
                     int e = m_Pending[i].m_Cell;
+                    bool easy = IsEasyEdge(e);
+                    if (m_Picked.Count >= kGreedyEdgeCap && !easy)
+                    {
+                        continue;
+                    }
                     bool near = false;
                     foreach (int q in m_Picked)
                     {
@@ -208,7 +268,15 @@ namespace RandomMap.Generation
                     }
                     if (!near)
                     {
+                        if (m_Picked.Count == 0)
+                        {
+                            m_FirstEdgeCost = m_Pending[i].m_Cost;
+                        }
                         m_Picked.Add(e);
+                        if (easy)
+                        {
+                            m_EasyPicked++;
+                        }
                     }
                 }
                 m_Pending.RemoveRange(0, upto);
@@ -240,13 +308,26 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Dijkstra from source over the route grid into sc.m_Cost / sc.m_Parent (reset first). edge: the precomputed step costs
-        /// (ComputeEdgeCosts, same kind and state), or null to call StepCost as it goes. The tie-break is the heap's pop order.
+        /// 16-direction Dijkstra from source over the 512x512 (28 m) route grid into sc.m_Cost / sc.m_Parent (reset first).
+        /// nodeCost: precomputed per-cell direction-independent penalty per metre (ComputeNodeCosts), or null to compute now.
         /// stop: ends the search early (see RouteStop for what that leaves valid); null = settle everything reachable.
         /// </summary>
-        private void Search(PlannedKind kind, int source, RouteScratch sc, float[] edge, RouteStop stop = null)
+        private void Search(PlannedKind kind, int source, RouteScratch sc, float[] nodeCost, RouteStop stop = null)
         {
             int n = kRouteRes;
+            int n2 = n - 2;
+            float[] ncArr = nodeCost ?? ComputeNodeCosts(kind);
+            float[] h = m_RouteH;
+            float[] hs = m_RouteHs;
+            float[] gx = m_RouteGx;
+            float[] gz = m_RouteGz;
+            float[] dists = kRouteDist;
+            float[] invDists = kRouteInvDist;
+            float[] uxs = kRouteUx;
+            float[] uzs = kRouteUz;
+            int[] dOff = kRouteDOff;
+            int[] m1Off = kRouteM1Off;
+            int[] m2Off = kRouteM2Off;
             float[] cost = sc.m_Cost;
             int[] parent = sc.m_Parent;
             MinHeap heap = sc.m_Heap;
@@ -258,6 +339,7 @@ namespace RandomMap.Generation
 #endif
             cost[source] = 0f;
             heap.Push(0f, source);
+            const float invRailGrade = 1f / kRailMaxGrade;
             while (heap.Count > 0)
             {
 #if FLOOD_BENCH
@@ -286,27 +368,73 @@ namespace RandomMap.Generation
                 if (st != null) st.m_Settled++;
 #endif
                 int ax = a % n, az = a / n;
-                for (int k = 0; k < 8; k++)
+                bool interior = ax >= 2 && ax < n2 && az >= 2 && az < n2;
+                float ha = h[a];
+                float hsa = hs[a];
+                for (int k = 0; k < kRouteDirs; k++)
                 {
-                    int bx = ax + kDx[k], bz = az + kDz[k];
-                    if (bx < 0 || bz < 0 || bx >= n || bz >= n)
+                    int b;
+                    if (interior)
                     {
-                        continue;
-                    }
-                    int b = bz * n + bx;
-                    float step;
-                    if (edge != null)
-                    {
-                        step = edge[a * 8 + k];
+                        b = a + dOff[k];
                     }
                     else
                     {
-                        float dist = (k < 4 ? 1f : kDiag4) * kRouteCell;
-                        step = StepCost(kind, a, b, dist);
+                        int bx = ax + kRouteDx[k], bz = az + kRouteDz[k];
+                        if ((uint)bx >= (uint)n || (uint)bz >= (uint)n)
+                        {
+                            continue;
+                        }
+                        b = bz * n + bx;
                     }
-                    if (float.IsPositiveInfinity(step))
+                    float nb = ncArr[b];
+                    if (float.IsPositiveInfinity(nb))
                     {
                         continue;
+                    }
+                    if (k >= 8)
+                    {
+                        // Knight move: verify and integrate the two intermediate cells so narrow creeks, barriers,
+                        // headlands, or occupied corridors cannot be jumped over.
+                        float nm1 = ncArr[a + m1Off[k]];
+                        float nm2 = ncArr[a + m2Off[k]];
+                        if (float.IsPositiveInfinity(nm1) || float.IsPositiveInfinity(nm2))
+                        {
+                            continue;
+                        }
+                        nb = 0.5f * nb + 0.25f * (nm1 + nm2);
+                    }
+                    float dist = dists[k];
+                    float step;
+                    if (kind == PlannedKind.Road)
+                    {
+                        float g = Math.Abs(h[b] - ha) * invDists[k];
+                        float gr = g * 20f;
+                        float across = Math.Abs(-gx[b] * uzs[k] + gz[b] * uxs[k]);
+                        float ac = across > 0.14f ? across - 0.14f : 0f;
+                        float acTerm = 18f * ac * ac;
+                        if (acTerm > 5f) acTerm = 5f;
+                        step = dist * (nb + 3f * gr * gr + acTerm);
+                    }
+                    else if (kind == PlannedKind.Rail)
+                    {
+                        float gs = Math.Abs(hs[b] - hsa) * invDists[k];
+                        float gr = gs * invRailGrade;
+                        float across = Math.Abs(-gx[b] * uzs[k] + gz[b] * uxs[k]);
+                        float ac = across > 0.1f ? across - 0.1f : 0f;
+                        float acTerm = 25f * ac * ac;
+                        if (acTerm > 6f) acTerm = 6f;
+                        step = dist * (nb + 4f * gr * gr + acTerm);
+                    }
+                    else if (kind == PlannedKind.Ship)
+                    {
+                        step = dist * nb;
+                    }
+                    else
+                    {
+                        float g = Math.Abs(h[b] - ha) * invDists[k];
+                        float gr = g * 5f;
+                        step = dist * (nb + gr * gr);
                     }
                     float nc = c + step;
                     if (nc < cost[b])

@@ -37,6 +37,19 @@ namespace RandomMap.Generation
             return a + (b - a) * tz;
         }
 
+        internal static float BilinearN(float[] grid, int n, float fx, float fz)
+        {
+            int x0 = (int)fx;
+            int z0 = (int)fz;
+            int x1 = x0 + 1 < n ? x0 + 1 : x0;
+            int z1 = z0 + 1 < n ? z0 + 1 : z0;
+            float tx = fx - x0;
+            float tz = fz - z0;
+            float a = grid[z0 * n + x0] + (grid[z0 * n + x1] - grid[z0 * n + x0]) * tx;
+            float b = grid[z1 * n + x0] + (grid[z1 * n + x1] - grid[z1 * n + x0]) * tx;
+            return a + (b - a) * tz;
+        }
+
         /// <summary>
         /// Bilinear interpolation of <paramref name="grid"/> weighted only across corners where
         /// <paramref name="weight"/> is positive, so zero-weight sentinel cells never pollute edges.

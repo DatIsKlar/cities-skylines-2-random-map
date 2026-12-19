@@ -32,7 +32,6 @@ namespace RandomMap
         private float m_ResourceAmount = 1f;
         private float m_ForestAmount = 1f;
         private bool m_VerboseLogging;
-        private bool m_OwnConnections = true;
         private MapStyle m_Preset = MapStyle.Surprise;
 
         public RandomMapSetting(IMod mod) : base(mod)
@@ -119,16 +118,6 @@ namespace RandomMap
         {
             get => m_BaseMap;
             set => m_BaseMap = string.IsNullOrEmpty(value) ? kAnyBaseMap : value;
-        }
-
-        /// <summary>
-        /// Build the mod's own avenue, railway, ship lane and power line (off = keep the base map's).
-        /// </summary>
-        [SettingsUISection(kSection, kMapGroup)]
-        public bool OwnConnections
-        {
-            get => m_OwnConnections;
-            set => m_OwnConnections = value;
         }
 
         [SettingsUISection(kSection, kTerrainGroup)]
@@ -229,7 +218,6 @@ namespace RandomMap
 #if DEV_BUILD
             m_ExperimentalFlags = string.Empty;
 #endif
-            m_OwnConnections = true;
             m_Preset = MapStyle.Surprise;
             Sea = SeaChoice.Random;
             Land = LandChoice.Random;

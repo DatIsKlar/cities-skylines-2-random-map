@@ -71,7 +71,7 @@ namespace RandomMap.Generation
         }
 
         private RouteStop MakeStop(RouteInput r) =>
-            new RouteStop(this, r.m_Mode == 1 ? RouteStop.Mode.FirstEdge : r.m_Mode == 2 ? RouteStop.Mode.GreedyEdges : RouteStop.Mode.Coast, r.m_Kind, r.m_Preferred);
+            new RouteStop(this, r.m_Mode == 1 ? RouteStop.Mode.FirstEdge : r.m_Mode == 2 ? RouteStop.Mode.GreedyEdges : RouteStop.Mode.Coast, r.m_Kind, r.m_Preferred, r.m_Source);
 
         public static class RouteRef
         {
@@ -102,16 +102,15 @@ namespace RandomMap.Generation
                         }
                         if (s != null) s.m_Settled++;
                         int ax = a % n, az = a / n;
-                        for (int k = 0; k < 8; k++)
+                        for (int k = 0; k < kRouteDirs; k++)
                         {
-                            int bx = ax + kDx[k], bz = az + kDz[k];
+                            int bx = ax + kRouteDx[k], bz = az + kRouteDz[k];
                             if (bx < 0 || bz < 0 || bx >= n || bz >= n)
                             {
                                 continue;
                             }
                             int b = bz * n + bx;
-                            float dist = (k < 4 ? 1f : kDiag4) * kRouteCell;
-                            float step = g.StepCost(kind, a, b, dist);
+                            float step = g.StepCost16(kind, a, b, k);
                             if (float.IsPositiveInfinity(step))
                             {
                                 continue;
@@ -140,7 +139,7 @@ namespace RandomMap.Generation
             TerrainGenerator g = group[0].m_Gen;
             WithRouteState(group[0], () =>
             {
-                float[] edge = g.ComputeEdgeCosts(PlannedKind.Rail);
+                float[] edge = g.ComputeNodeCosts(PlannedKind.Rail);
                 void One(int i)
                 {
                     RouteInput r = group[i];

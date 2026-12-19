@@ -169,7 +169,7 @@ namespace RandomMap.Generation
             var frng = new Rng(m_Req.m_Seed ^ 0x0FE271);
             fert = Deposits(ref frng, 3, 5, m_Req.m_FertileCells * m_Out.m_FertilityScale, m_NFert,
                 i => fertSuit[i], i => SmoothStep(0.3f, 0.5f, fertSuit[i]) * (1f - SmoothStep(0.3f, 0.6f, wets[i])), out fertCount);
-            if (FertileSum(fert) < 50f && !m_Req.Flag(Flags.NoFertileFallback))
+            if (FertileSum(fert) < 50f)
             {
                 // Every region fell on land under the suitability mask (desert and steep country), so the field is
                 // empty. One region on the flattest low dry land instead (its own Rng: the other deposits keep their draws).

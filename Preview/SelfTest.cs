@@ -715,7 +715,7 @@ internal static class SelfTest
                 // river-leaves-and-returns: the line crosses the map edge more than once (a spring head: more than once in total).
                 Name = "river's line leaves the map and comes back (two points outside)",
                 Expect = new[] { "river-leaves-and-returns" },
-                Tolerate = new[] { "river-bend", "river-dry-stretch", "river-bank-wall", "river-spills", "river-ends-on-land", "stray-water", "river-canyon" },
+                Tolerate = new[] { "river-bend", "river-hairpin-spur", "river-bank-stub", "river-dry-stretch", "river-bank-wall", "river-spills", "river-ends-on-land", "stray-water", "river-canyon" },
                 Apply = g =>
                 {
                     int k = mid;
@@ -748,7 +748,7 @@ internal static class SelfTest
                 // rail-embankment-wedge: Ground-mode railway standing > 12 m above natural ground away from bridge landings.
                 Name = "railway on a 25 m earthen embankment wedge (ground mode)",
                 Expect = new[] { "rail-embankment-wedge" },
-                Tolerate = new[] { "rail-steep" },
+                Tolerate = new[] { "rail-steep", "road-steep" },
                 Apply = g =>
                 {
                     (float x, float z) = FindLand(g, sea, 0);
@@ -963,6 +963,89 @@ internal static class SelfTest
                     return AddNets(g, true, road);
                 },
             },
+            new Fault
+            {
+                // river-hairpin-spur: river centerline folds out 220 m and doubles back onto itself across a 30 m neck.
+                Name = "river centerline folded into a 220 m dead-end hairpin spur",
+                Expect = new[] { "river-hairpin-spur" },
+                Tolerate = new[] { "river-bend", "river-dry-stretch", "river-bank-wall", "river-spills", "river-canyon", "stray-water" },
+                Apply = g =>
+                {
+                    float[] sx = (float[])g.m_RiverLineX.Clone(), sz = (float[])g.m_RiverLineZ.Clone();
+                    int k = mid;
+                    float bx = sx[k], bz = sz[k];
+                    float tx = sx[k + 1] - sx[k - 1], tz = sz[k + 1] - sz[k - 1];
+                    float tl = Math.Max(1f, MathF.Sqrt(tx * tx + tz * tz));
+                    float nx = -tz / tl, nz = tx / tl;
+                    g.m_RiverLineX[k + 1] = bx + nx * 110f; g.m_RiverLineZ[k + 1] = bz + nz * 110f;
+                    g.m_RiverLineX[k + 2] = bx + nx * 220f; g.m_RiverLineZ[k + 2] = bz + nz * 220f;
+                    g.m_RiverLineX[k + 3] = bx + nx * 110f + (tx / tl) * 20f; g.m_RiverLineZ[k + 3] = bz + nz * 110f + (tz / tl) * 20f;
+                    g.m_RiverLineX[k + 4] = bx + (tx / tl) * 25f; g.m_RiverLineZ[k + 4] = bz + (tz / tl) * 25f;
+                    return () => { Array.Copy(sx, g.m_RiverLineX, sx.Length); Array.Copy(sz, g.m_RiverLineZ, sz.Length); };
+                },
+            },
+            new Fault
+            {
+                // creek-lake-orphan: a lake-outflow creek whose source lake drained away, leaving it starting on dry land.
+                Name = "lake outflow creek starting on dry flat ground with no connected lake",
+                Expect = new[] { "creek-lake-orphan" },
+                Tolerate = new[] { "creek-mouth-dam", "creek-shallow" },
+                Apply = g =>
+                {
+                    (float x, float z) = FindLand(g, sea, 1);
+                    float surf = Program.SamplePublic(g, x, z) - sea + 2.5f;
+                    var ck = new CreekInfo
+                    {
+                        m_X = new[] { x - 200f, x - 150f, x - 100f, x - 50f, x },
+                        m_Z = new[] { z, z, z, z, z },
+                        m_Surf = new[] { surf, surf, surf, surf, surf },
+                        m_W = new[] { 14f, 14f, 14f, 14f, 14f },
+                        m_Wet = int.MaxValue,
+                        m_FromLake = true,
+                        m_ParentX = x,
+                        m_ParentZ = z,
+                        m_ParentTx = 1f,
+                        m_ParentTz = 0f,
+                        m_ParentSurf = surf,
+                    };
+                    g.m_CreekInfos.Add(ck);
+                    int at = g.m_CreekInfos.Count - 1;
+                    return () => g.m_CreekInfos.RemoveAt(at);
+                },
+            },
+            new Fault
+            {
+                // river-bank-stub: a 55 m x 260 m (~1.4 ha) dead-end water trench sticking perpendicular out of the river bank on flat land.
+                Name = "dead-end 260 m water stub protruding perpendicular from the river bank",
+                Expect = new[] { "river-bank-stub" },
+                Tolerate = new[] { "river-bank-wall", "river-spills", "stray-water", "terrain-spike", "grid-crease" },
+                Apply = g =>
+                {
+                    float[] savedW = (float[])g.m_WaterSurface.Clone();
+                    float[] savedH = (float[])g.m_Heights.Clone();
+                    int k = mid;
+                    float rx = g.m_RiverLineX[k], rz = g.m_RiverLineZ[k];
+                    float tx = g.m_RiverLineX[k + 1] - g.m_RiverLineX[k - 1], tz = g.m_RiverLineZ[k + 1] - g.m_RiverLineZ[k - 1];
+                    float tl = Math.Max(1f, MathF.Sqrt(tx * tx + tz * tz));
+                    float nx = -tz / tl, nz = tx / tl;
+                    float hw = g.m_RiverLineHalfWidth[k];
+                    float sfc = sea + g.m_RiverLineSurface[k];
+                    for (float d = hw; d <= hw + 260f; d += 10f)
+                    {
+                        for (float s = -25f; s <= 25f; s += 10f)
+                        {
+                            float wx = rx + nx * d + (tx / tl) * s, wz = rz + nz * d + (tz / tl) * s;
+                            int cx = Math.Clamp((int)((wx + kHalf) / hcell), 0, n - 1), cz = Math.Clamp((int)((wz + kHalf) / hcell), 0, n - 1);
+                            g.m_WaterSurface[cz * n + cx] = sfc;
+                            int px0 = Math.Clamp(PX(wx), 1, r - 2), pz0 = Math.Clamp( PX(wz), 1, r - 2);
+                            for (int dz = -1; dz <= 1; dz++)
+                                for (int dx = -1; dx <= 1; dx++)
+                                    g.m_Heights[(pz0 + dz) * r + (px0 + dx)] = Math.Min(g.m_Heights[(pz0 + dz) * r + (px0 + dx)], sfc - 3f);
+                        }
+                    }
+                    return () => { Array.Copy(savedW, g.m_WaterSurface, savedW.Length); Array.Copy(savedH, g.m_Heights, savedH.Length); };
+                },
+            },
         };
 
         int failures = 0;
@@ -1008,6 +1091,7 @@ internal static class SelfTest
         failures += CheckMixStreams();
         failures += RealismMetrics.SelfTest();
         failures += CheckMapCodeAndPreview();
+        failures += CheckStageABInvariants();
         Console.WriteLine(failures == 0 ? "selftest PASSED" : $"selftest FAILED ({failures})");
         return failures == 0 ? 0 : 1;
     }
@@ -1067,39 +1151,30 @@ internal static class SelfTest
     private static int CheckMixStreams()
     {
         const int kSeeds = 40;
-        (RegionChoice region, StyleParams p) Roll(int seed, string sea, bool own)
+        (RegionChoice region, StyleParams p) Roll(int seed, string sea)
         {
             GenRequest q = MapSpec.Parse($"Custom:{seed}:sea={sea},region=Random", false).BuildRequest(MapSpecOptions.Sweep());
-            if (!own) { q.SetFlag(Flags.NoMixOwnStreams); }
             RegionChoice region = Biomes.Resolve(q.m_Region, q.m_Seed);
             var rng = new Rng(q.m_Seed);
             return (region, StyleParams.Create(q, ref rng, Biomes.Get(region)));
         }
-        (int region, int land, int river, int warp, int rivers) Moved(bool own)
+        int region = 0, land = 0, river = 0, warp = 0, rivers = 0;
+        for (int seed = 1; seed <= kSeeds; seed++)
         {
-            int region = 0, land = 0, river = 0, warp = 0, rivers = 0;
-            for (int seed = 1; seed <= kSeeds; seed++)
+            var (ra, a) = Roll(seed, "Island");
+            var (rb, b) = Roll(seed, "Coast");
+            if (ra != rb) { region++; }
+            if ((a.m_PlainsAmp, a.m_HillAmp, a.m_MtnAmp, a.m_MtnBias) != (b.m_PlainsAmp, b.m_HillAmp, b.m_MtnAmp, b.m_MtnBias)) { land++; }
+            if (a.m_River && b.m_River)
             {
-                var (ra, a) = Roll(seed, "Island", own);
-                var (rb, b) = Roll(seed, "Coast", own);
-                if (ra != rb) { region++; }
-                if ((a.m_PlainsAmp, a.m_HillAmp, a.m_MtnAmp, a.m_MtnBias) != (b.m_PlainsAmp, b.m_HillAmp, b.m_MtnAmp, b.m_MtnBias)) { land++; }
-                if (a.m_River && b.m_River)
-                {
-                    rivers++;
-                    if ((a.m_RiverHalfWidth, a.m_ValleyWidth) != (b.m_RiverHalfWidth, b.m_ValleyWidth)) { river++; }
-                }
-                if (a.m_WarpAmp != b.m_WarpAmp) { warp++; }
+                rivers++;
+                if ((a.m_RiverHalfWidth, a.m_ValleyWidth) != (b.m_RiverHalfWidth, b.m_ValleyWidth)) { river++; }
             }
-            return (region, land, river, warp, rivers);
+            if (a.m_WarpAmp != b.m_WarpAmp) { warp++; }
         }
-        var on = Moved(true);
-        var off = Moved(false);
-        bool ok = on.rivers > 0 && (on.region, on.land, on.river, on.warp) == (0, 0, 0, 0) && off.land > 0 && off.river > 0;
-        string Text((int region, int land, int river, int warp, int rivers) m) =>
-            $"region {m.region}, land {m.land}, warp {m.warp} of {kSeeds}, river {m.river} of {m.rivers}";
-        Console.WriteLine(ok ? $"  ok   mix streams: Island -> Coast moves nothing else by default (with {Flags.NoMixOwnStreams} moved: {Text(off)})"
-            : $"  FAIL mix streams: Island -> Coast moved by default: {Text(on)}; with {Flags.NoMixOwnStreams}: {Text(off)}");
+        bool ok = rivers > 0 && (region, land, river, warp) == (0, 0, 0, 0);
+        Console.WriteLine(ok ? $"  ok   mix streams: Island -> Coast moves nothing else ({rivers} river pairs checked)"
+            : $"  FAIL mix streams: Island -> Coast moved region {region}, land {land}, warp {warp} of {kSeeds}, river {river} of {rivers}");
         return ok ? 0 : 1;
     }
 
@@ -1208,6 +1283,14 @@ internal static class SelfTest
                 for (int k = 0; ok && k < g.m_RiverLineX.Length; k += 2)
                 {
                     ok = Math.Abs(g.m_RiverLineX[k] - x) + Math.Abs(g.m_RiverLineZ[k] - z) > 1500f;
+                }
+                for (int p = 0; ok && g.m_Planned != null && p < g.m_Planned.Count; p++)
+                {
+                    PlannedNet net = g.m_Planned[p];
+                    for (int k = 0; ok && k < net.Count; k++)
+                    {
+                        ok = Math.Abs(net.m_X[k] - x) + Math.Abs(net.m_Z[k] - z) > 600f;
+                    }
                 }
                 if (ok && Dry(x, z))
                 {
@@ -1348,14 +1431,14 @@ internal static class SelfTest
             new MapCode.Data { Preset = MapStyle.Coast, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
             new MapCode.Data { Preset = MapStyle.Coast, River = RiverChoice.FromTheHills, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
             new MapCode.Data { Preset = MapStyle.Lakes, River = RiverChoice.None, Region = RegionChoice.Subarctic, Streams = StreamChoice.None, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 99, BaseMap = "*" },
-            new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, OwnConnections = false, Seed = 812, BaseMap = "Mountain Village" },
+            new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, OwnConnections = true, Seed = 812, BaseMap = "Mountain Village" },
         };
         foreach (MapCode.Data d in cases)
         {
             string code = MapCode.Encode(d);
             if (!MapCode.TryDecode(code, out MapCode.Data back)
                 || back.Preset != d.Preset || back.River != d.River || back.Region != d.Region || back.Streams != d.Streams
-                || back.OwnConnections != d.OwnConnections || back.Seed != d.Seed || back.BaseMap != d.BaseMap
+                || !back.OwnConnections || back.Seed != d.Seed || back.BaseMap != d.BaseMap
                 || Math.Abs(back.Hilliness - d.Hilliness) > 0.01f || Math.Abs(back.WaterAmount - d.WaterAmount) > 0.01f
                 || Math.Abs(back.ResourceAmount - d.ResourceAmount) > 0.01f || Math.Abs(back.ForestAmount - d.ForestAmount) > 0.01f
                 || (d.Preset == MapStyle.Custom && (back.Sea != d.Sea || back.Land != d.Land || back.Lakes != d.Lakes)))
@@ -1365,9 +1448,15 @@ internal static class SelfTest
             }
         }
         if (!MapCode.TryDecode("RM1-CO-FJ-M-14.8.12.7-1-203", out MapCode.Data legacy)
-            || legacy.Preset != MapStyle.Coast || legacy.River != RiverChoice.Random || legacy.Seed != 203)
+            || legacy.Preset != MapStyle.Coast || legacy.River != RiverChoice.Random || legacy.Seed != 203 || !legacy.OwnConnections)
         {
             Console.WriteLine("FAIL MapCode legacy bare-preset decode");
+            fail++;
+        }
+        if (!MapCode.TryDecode("RM1-CU.C.M.E.F-DE-0-20.5.6.0-0-812@Mountain Village", out MapCode.Data legacyOwn0)
+            || !legacyOwn0.OwnConnections || legacyOwn0.River != RiverChoice.IntoALake || legacyOwn0.Seed != 812 || legacyOwn0.BaseMap != "Mountain Village")
+        {
+            Console.WriteLine("FAIL MapCode legacy own=0 backwards-compatible decode");
             fail++;
         }
         foreach (string bad in new[] { "", "RM2-SU-BM-N-10.10.10.10-1-42", "RM1-XX-BM-N-10.10.10.10-1-42", "RM1-SU-BM-N-99.10.10.10-1-42", "RM1-SU-BM-N-10.10.10.10-1-0" })
@@ -1450,6 +1539,155 @@ internal static class SelfTest
             fail++;
         }
         return fail;
+    }
+
+    /// <summary>
+    /// Milestone 4 architectural invariants:
+    ///   1. Zero land-tunnel roof lifting (non-undersea Tunnel constraints have cover == 0 and Stage B never lifts rock over them).
+    ///   2. Zero Stage-B freshwater modification (0.000 m height delta on every Stage-A wet freshwater 1024 cell).
+    ///   3. 1024 UI preview vs 4096 full load agreement on starting area and planned connections.
+    /// </summary>
+    private static int CheckStageABInvariants()
+    {
+        int fail = 0;
+        var cases = new (MapStyle style, RegionChoice region, int seed)[]
+        {
+            (MapStyle.Mountains, RegionChoice.Alpine, 308),
+            (MapStyle.RiverValley, RegionChoice.Continental, 109),
+        };
+        int landTunnelsChecked = 0;
+        foreach (var tc in cases)
+        {
+            GenRequest BuildReq(int res)
+            {
+                var r = Program.SyntheticRequestPublic();
+                r.m_Style = tc.style;
+                r.m_Region = tc.region;
+                r.m_Seed = tc.seed;
+                r.m_Resolution = res;
+                r.m_WorldResolution = 0;
+                r.m_TreeTarget = 0;
+                r.m_OwnConnections = true;
+                r.m_ChooseStart = true;
+                r.m_StartTileCount = 9;
+                r.m_Constraints.Clear();
+                r.m_CaptureDiscover = res == 4096;
+                r.m_DiscoverNaturalRes = 1024;
+                return r;
+            }
+
+            GenRequest req4096 = BuildReq(4096);
+            GenResult res4096 = TerrainGenerator.Generate(req4096);
+
+            // 1. Zero land-tunnel roof lift invariant.
+            float sea = req4096.m_SeaLevel;
+            int n = res4096.m_HydroResolution;
+            float[] nat1024 = res4096.m_NaturalHeights512;
+            if (nat1024 == null || nat1024.Length != n * n)
+            {
+                Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: missing 1024 Stage-A natural snapshot");
+                fail++;
+                continue;
+            }
+            foreach (Constraint c in req4096.m_Constraints)
+            {
+                if (c.m_Kind == ConstraintKind.Tunnel && c.m_Cover > 0f)
+                {
+                    // Only undersea island tunnels may carry seabed cover; inland Mountains/RiverValley have none.
+                    Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: non-undersea Tunnel constraint has cover={c.m_Cover:F1} m");
+                    fail++;
+                    break;
+                }
+            }
+            foreach (PlannedNet net in res4096.m_Planned)
+            {
+                if (net.m_Covered == null) continue;
+                for (int i = 1; i + 1 < net.Count; i++)
+                {
+                    if (net.m_UnderSea[i] || !net.m_Covered[i] || !net.m_Covered[i - 1] || !net.m_Covered[i + 1]) continue;
+                    landTunnelsChecked++;
+                    int cx = Math.Clamp((int)((net.m_X[i] + kHalf) / (2f * kHalf / n)), 0, n - 1);
+                    int cz = Math.Clamp((int)((net.m_Z[i] + kHalf) / (2f * kHalf / n)), 0, n - 1);
+                    float stageAH = nat1024[cz * n + cx];
+                    float finalH = Program.SamplePublic(res4096, net.m_X[i], net.m_Z[i]);
+                    if (finalH - stageAH > 0.75f)
+                    {
+                        Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: land tunnel {net.m_Kind} lifted ground +{finalH - stageAH:F2} m at ({net.m_X[i]:F0},{net.m_Z[i]:F0})");
+                        fail++;
+                        break;
+                    }
+                }
+            }
+
+            // 2. Zero freshwater-cell modification by Stage B invariant (exact 1024 block average vs Stage A).
+            int f = res4096.m_Resolution / n;
+            float maxFreshDelta = 0f;
+            int freshCells = 0, worstCi = -1;
+            for (int cz = 0; cz < n; cz++)
+            {
+                for (int cx = 0; cx < n; cx++)
+                {
+                    int ci = cz * n + cx;
+                    float ws = res4096.m_WaterSurface[ci];
+                    float hA = nat1024[ci];
+                    if (ws <= hA + 0.05f || Math.Abs(ws - sea) <= 0.25f) continue;
+                    freshCells++;
+                    float sum = 0f;
+                    for (int dz = 0; dz < f; dz++)
+                    {
+                        int row = (cz * f + dz) * res4096.m_Resolution + cx * f;
+                        for (int dx = 0; dx < f; dx++) sum += res4096.m_Heights[row + dx];
+                    }
+                    float delta = Math.Abs(sum / (f * f) - hA);
+                    if (delta > maxFreshDelta) { maxFreshDelta = delta; worstCi = ci; }
+                }
+            }
+            if (freshCells < 50 || maxFreshDelta > 0.001f)
+            {
+                Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: freshwater modified by Stage B (cells={freshCells}, maxDelta={maxFreshDelta:F4} m at ci={worstCi})");
+                fail++;
+            }
+
+            // 3. 1024 preview == 4096 map load start & route match invariant.
+            GenRequest req1024 = BuildReq(1024);
+            GenResult res1024 = TerrainGenerator.Generate(req1024);
+            (float sx4, float sz4) = StartCenter(req4096);
+            (float sx1, float sz1) = StartCenter(req1024);
+            float startDiff = MathF.Sqrt((sx4 - sx1) * (sx4 - sx1) + (sz4 - sz1) * (sz4 - sz1));
+            PlannedNet road4 = res4096.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
+            PlannedNet road1 = res1024.m_Planned.Find(p => p.m_Kind == PlannedKind.Road);
+            float roadEndDiff = road4 != null && road1 != null
+                ? MathF.Sqrt(MathF.Pow(road4.m_X[road4.Count - 1] - road1.m_X[road1.Count - 1], 2f)
+                           + MathF.Pow(road4.m_Z[road4.Count - 1] - road1.m_Z[road1.Count - 1], 2f))
+                : float.PositiveInfinity;
+            Console.WriteLine($"selftest StageA/B {tc.style}:{tc.seed}: freshCells={freshCells} maxFreshDelta={maxFreshDelta:F5} m, 1024vs4096 startDiff={startDiff:F0} m roadEndDiff={roadEndDiff:F0} m");
+            if (startDiff > 250f || road4 == null || road1 == null || roadEndDiff > 800f)
+            {
+                Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: 1024 preview diverged from 4096 load (startDiff={startDiff:F0} m, roadEndDiff={roadEndDiff:F0} m)");
+                fail++;
+            }
+        }
+        if (landTunnelsChecked == 0)
+        {
+            Console.WriteLine("FAIL StageA/B invariant: no interior land tunnel points exercised on Mountains:308 / RiverValley:109");
+            fail++;
+        }
+        else
+        {
+            Console.WriteLine($"selftest StageA/B land tunnels verified zero-lift: {landTunnelsChecked} interior points");
+        }
+        return fail;
+    }
+
+    private static (float x, float z) StartCenter(GenRequest req)
+    {
+        float sx = 0f, sz = 0f;
+        int n = 0;
+        foreach (float[] poly in req.m_StartAreas)
+        {
+            for (int i = 0; i + 1 < poly.Length; i += 2) { sx += poly[i]; sz += poly[i + 1]; n++; }
+        }
+        return n > 0 ? (sx / n, sz / n) : (0f, 0f);
     }
 
     private static Action Pond(GenResult g, (float x, float z) at, float radius, float level)

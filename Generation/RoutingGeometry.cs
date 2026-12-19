@@ -7,9 +7,9 @@ namespace RandomMap.Generation
     {
         // ------------------------------------------------------------------ geometry and profile
 
-        private const float kBridgeSeaClear = 12f, kBridgeRiverClear = 10f;
-        private const float kRoadCrossNear = 45f, kRoadCrossUnder = 12f, kRoadCrossOver = 9f;
-        private const float kModeBridgeElev = 4f, kModeCutElev = -7.5f, kModeSeaCutElev = -1.5f;
+        private const float kBridgeSeaClear = Cs2Contract.kBridgeSeaClear, kBridgeRiverClear = Cs2Contract.kBridgeRiverClear;
+        private const float kRoadCrossNear = 45f, kRoadCrossUnder = Cs2Contract.kRoadCrossUnder, kRoadCrossOver = Cs2Contract.kRoadCrossOver;
+        private const float kModeBridgeElev = Cs2Contract.kModeBridgeElev, kModeCutElev = Cs2Contract.kModeCutElev, kModeSeaCutElev = Cs2Contract.kModeSeaCutElev;
 
         /// <summary>Cells -> smooth polyline with a height profile.</summary>
         private PlannedNet BuildNet(PlannedKind kind, List<int> cells, bool toEdge, int tunnelFromCell = -1, bool fromEdge = false, int anchor = -1,
@@ -123,7 +123,7 @@ namespace RandomMap.Generation
             Resample(xs, zs, spacing);
             if (kind == PlannedKind.Rail || kind == PlannedKind.Road)
             {
-                int eased = RelaxTightCurves(xs, zs, kind == PlannedKind.Rail ? 280f : 55f);
+                int eased = RelaxTightCurves(xs, zs, kind == PlannedKind.Rail ? 280f : 55f, guardWater: kind == PlannedKind.Road);
                 if (eased > 0)
                 {
                     Log($"{kind}: eased {eased} point(s) of too tight curves");
@@ -246,8 +246,7 @@ namespace RandomMap.Generation
                         {
                             y[i] = Math.Max(ground[i], 0f);
                         }
-                        TunnelProfile(y, along, along[lastLand]);
-                        coastAlong = along[lastLand];
+                        coastAlong = TunnelProfile(y, ground, along, along[lastLand]);
                         ClampGrade(y, along, grade);
                         break;
                     }
@@ -265,8 +264,7 @@ namespace RandomMap.Generation
                             y[i] = Math.Max(y[i], riverUnder[i] + kBridgeRiverClear);
                         }
                     }
-                    TunnelProfile(y, along, along[lastLand]);
-                    coastAlong = along[lastLand];
+                    coastAlong = TunnelProfile(y, ground, along, along[lastLand]);
                     ClampGrade(y, along, grade);
                     break;
                 }
@@ -357,15 +355,15 @@ namespace RandomMap.Generation
                     sea[j] = true;
                     minY[j] = 12f;
                 }
-                float rs = RiverSurfaceAt(x, z, 30f);
+                float rs = ChannelSurfaceAt(x, z, 30f);
                 if (!float.IsNaN(rs))
                 {
-                    minY[j] = Math.Max(minY[j], rs + 10f);
+                    minY[j] = Math.Max(minY[j], rs + kBridgeRiverClear);
                 }
                 if (m_FRouteWaterAvoid)
                 {
                     float ll = RouteLakeLevelAt(x, z);
-                    if (ll > g[j] + 0.3f && ll - g[j] <= 28f)
+                    if (ll > g[j] + 0.2f)
                     {
                         minY[j] = Math.Max(minY[j], ll + 6f);
                     }
@@ -388,6 +386,12 @@ namespace RandomMap.Generation
                 }
                 // An outside connection leaves the map at ground level, not deep in a tunnel.
                 if ((j == 0 && startAtGrade || j == m - 1 && endAtGrade || j == atGradeJ) && Math.Abs(y - Math.Max(g[j], minY[j])) > 1.5f)
+                {
+                    return float.PositiveInfinity;
+                }
+                // Non-undersea routes never excavate submarine cuttings below sea + 1.5 m on dry land
+                // (eliminates shore-flooding cuts without needing artificial cover lifts).
+                if (!sea[j] && y < 1.5f && y < g[j] - 1.5f)
                 {
                     return float.PositiveInfinity;
                 }
@@ -419,13 +423,14 @@ namespace RandomMap.Generation
                 }
                 if (railProfile && m_FRailBridgeLimit)
                 {
-                    // Match shallow cut cost to shallow fill (0.22 * e^2) so gentle rolling terrain stays at grade,
-                    // while deeper mountain ridges transition cleanly into covered tunnels (<= -11.5 m).
-                    if (e <= -11.5f) return 6.8f - 0.004f * e;
-                    return Math.Min(0.22f * e * e, 8.5f);
+                    // Land tunnels require >= kMinRockCover (13.5 m) of existing Stage-A rock (zero roof lifting).
+                    // Price the awkward -7.5..-13.5 m open-trench zone above tunnel cost so DP stays at grade on low hills
+                    // and dives cleanly past -13.5 m through mountain ridges.
+                    if (e <= -Cs2Contract.kMinRockCover) return 6.8f - 0.004f * e;
+                    return Math.Min(0.22f * e * e, 11.5f);
                 }
-                if (e <= -11.5f) return 8f - 0.005f * e;
-                return Math.Min(0.22f * e * e, 9.5f);
+                if (e <= -Cs2Contract.kMinRockCover) return 8f - 0.005f * e;
+                return Math.Min(0.22f * e * e, 12.5f);
             }
 
             var cost = new float[levels];
@@ -531,31 +536,48 @@ namespace RandomMap.Generation
         /// </summary>
         private const float kSeaTunnelDepth = -35f;
 
-        private static void TunnelProfile(float[] y, float[] along, float coastLen)
+        private static float TunnelProfile(float[] y, float[] ground, float[] along, float coastLen)
         {
             int count = y.Length;
-            int kCoast = 0;
-            while (kCoast < count - 1 && along[kCoast] < coastLen)
+            // Guarantee the island road is already cleanly underground (<= -14 m) BEFORE reaching the shoreline
+            // (coastLen), descending backward inland at 6% without ever lifting land above its planned ground profile.
+            // If that backward descent would pull an earlier ocean strait below bridge clearance (+12 m), move coastLen
+            // back to the dry shore before that strait so the tunnel dives cleanly under the strait instead of submerging a bridge.
+            const float kCoastTunnelY = -14f;
+            for (int iter = 0; iter < 6; iter++)
             {
-                kCoast++;
+                bool moved = false;
+                for (int i = count - 1; i >= 0; i--)
+                {
+                    if (along[i] >= coastLen) continue;
+                    if (ground[i] < kRouteWaterH && kCoastTunnelY + 0.06f * (coastLen - along[i]) < kBridgeSeaClear)
+                    {
+                        int j = i - 1;
+                        while (j > 0 && ground[j] < kRouteWaterH) j--;
+                        if (along[j] < coastLen)
+                        {
+                            coastLen = along[j];
+                            moved = true;
+                        }
+                        break;
+                    }
+                }
+                if (!moved) break;
             }
-            // Start descending early enough inland (at 6% grade, up to 1500 m back) so high coastal cliffs
-            // reach underground (<= -12 m) before entering the sea instead of building a raised peninsula over water.
-            float needDist = Clamp((y[kCoast] + 12f) / 0.06f, 450f, 1500f);
-            float descentStart = Math.Max(0f, coastLen - needDist);
-            int k0 = 0;
-            while (k0 < count - 1 && along[k0] < descentStart)
+            for (int i = 0; i < count; i++)
             {
-                k0++;
+                if (along[i] <= coastLen)
+                {
+                    float inlandCeiling = kCoastTunnelY + 0.06f * (coastLen - along[i]);
+                    y[i] = Math.Min(y[i], inlandCeiling);
+                }
+                else
+                {
+                    float seaRamp = kCoastTunnelY - 0.06f * (along[i] - coastLen);
+                    y[i] = Math.Max(seaRamp, kSeaTunnelDepth);
+                }
             }
-            float y0 = y[k0];
-            for (int i = k0; i < count; i++)
-            {
-                float ramp = y0 - 0.06f * (along[i] - along[k0]);
-                float target = Math.Max(ramp, kSeaTunnelDepth);
-                // On land (<= coastLen), never lift the road above its planned ground profile (prevents +7 m coastal berms).
-                y[i] = along[i] <= coastLen ? Math.Min(y[i], target) : target;
-            }
+            return coastLen;
         }
 
         /// <summary>The highest river surface within 30 m of a straight piece (sampled every 10 m), or NaN.</summary>
@@ -566,7 +588,7 @@ namespace RandomMap.Generation
             for (int k = 0; k <= steps; k++)
             {
                 float f = k / (float)steps;
-                float rs = RiverSurfaceAt(x0 + (x1 - x0) * f, z0 + (z1 - z0) * f, 30f);
+                float rs = ChannelSurfaceAt(x0 + (x1 - x0) * f, z0 + (z1 - z0) * f, 30f);
                 if (!float.IsNaN(rs) && !(rs <= best))
                 {
                     best = rs;
@@ -575,39 +597,60 @@ namespace RandomMap.Generation
             return best;
         }
 
+        private static float RemoveLoops(List<int> cells, ref int anchor) => RemoveLoops(cells, ref anchor, out _);
+
         /// <summary>
-        /// Where a grid path comes back within 2 cells (110 m) of where it was 12+ cells earlier, the part between is a
-        /// loop or spur: cut out, the path goes straight across. Returns the cells removed; anchor (an index into the
-        /// path) moves with the cut, or to the joint if cut out.
+        /// Where a grid path comes back within 112 m of where it was 650+ m earlier along the path, the part between is a
+        /// loop or spur: cut out, the path goes straight across. Returns the arc length (m) removed; anchor moves with the cut.
         /// </summary>
-        private static int RemoveLoops(List<int> cells, ref int anchor)
+        private static float RemoveLoops(List<int> cells, ref int anchor, out int removedCells)
         {
             int n = kRouteRes;
-            int removed = 0;
+            int closeCells = Math.Max(1, (int)Math.Round(112f / kRouteCell));
+            removedCells = 0;
+            float removedLen = 0f;
             for (int i = 0; i < cells.Count; i++)
             {
                 int ix = cells[i] % n, iz = cells[i] / n;
-                for (int j = cells.Count - 1; j > i + 12; j--)
+                float runLen = 0f;
+                int px = ix, pz = iz;
+                for (int k = i + 1; k < cells.Count; k++)
                 {
-                    if (Math.Max(Math.Abs(cells[j] % n - ix), Math.Abs(cells[j] / n - iz)) > 2)
+                    int kx = cells[k] % n, kz = cells[k] / n;
+                    int dx = kx - px, dz = kz - pz;
+                    runLen += (float)Math.Sqrt(dx * dx + dz * dz) * kRouteCell;
+                    px = kx; pz = kz;
+                }
+                float backLen = runLen;
+                for (int j = cells.Count - 1; j > i + 1; j--)
+                {
+                    if (backLen < 650f)
                     {
-                        continue;
+                        break;
                     }
-                    int count = j - i - 1;
-                    cells.RemoveRange(i + 1, count);
-                    removed += count;
-                    if (anchor > i && anchor < j)
+                    int jx = cells[j] % n, jz = cells[j] / n;
+                    if (Math.Max(Math.Abs(jx - ix), Math.Abs(jz - iz)) <= closeCells)
                     {
-                        anchor = i;
+                        int count = j - i - 1;
+                        cells.RemoveRange(i + 1, count);
+                        removedCells += count;
+                        removedLen += backLen;
+                        if (anchor > i && anchor < j)
+                        {
+                            anchor = i;
+                        }
+                        else if (anchor >= j)
+                        {
+                            anchor -= count;
+                        }
+                        break;
                     }
-                    else if (anchor >= j)
-                    {
-                        anchor -= count;
-                    }
-                    break;
+                    int pj = cells[j - 1];
+                    int dx = jx - pj % n, dz = jz - pj / n;
+                    backLen -= (float)Math.Sqrt(dx * dx + dz * dz) * kRouteCell;
                 }
             }
-            return removed;
+            return removedLen;
         }
 
         /// <summary>
@@ -667,7 +710,7 @@ namespace RandomMap.Generation
         /// moves halfway to its neighbours' midpoint, repeated until none do (max 300 rounds), so a kink spreads into a
         /// curve. Ends stay put. Returns the points moved.
         /// </summary>
-        private static int RelaxTightCurves(List<float> xs, List<float> zs, float minRadius)
+        private int RelaxTightCurves(List<float> xs, List<float> zs, float minRadius, bool guardWater)
         {
             var touched = new HashSet<int>();
             for (int round = 0; round < 300; round++)
@@ -682,8 +725,14 @@ namespace RandomMap.Generation
                     {
                         continue;
                     }
-                    xs[i] = 0.5f * bx + 0.25f * (ax + cx);
-                    zs[i] = 0.5f * bz + 0.25f * (az + cz);
+                    float nx = 0.5f * bx + 0.25f * (ax + cx);
+                    float nz = 0.5f * bz + 0.25f * (az + cz);
+                    if (guardWater && !Unbuildable(bx, bz) && Unbuildable(nx, nz))
+                    {
+                        continue;
+                    }
+                    xs[i] = nx;
+                    zs[i] = nz;
                     touched.Add(i);
                     any = true;
                 }
@@ -712,8 +761,8 @@ namespace RandomMap.Generation
 
         /// <summary>
         /// Greedy line of sight over the grid path: from each kept point, jump to the farthest later point whose
-        /// straight line is no worse than the path between them (RouteStats). Never past the anchor. Returns the
-        /// straight count.
+        /// straight line is no worse than the path between them (RouteStats). Never past the anchor. Uses prefix sums
+        /// for O(1) path water/town/bank/taken bounds so 512x512 paths stay fast. Returns the straight count.
         /// </summary>
         private int StringPull(List<float> xs, List<float> zs, int anchor, bool rail)
         {
@@ -722,6 +771,26 @@ namespace RandomMap.Generation
             {
                 return last;
             }
+            // Precompute prefix sums along the original path so we only evaluate MeasureRoute(path) when needed.
+            var prefWater = new float[xs.Count];
+            var prefTown = new float[xs.Count];
+            var prefBank = new float[xs.Count];
+            var prefTaken = new float[xs.Count];
+            var segX = new List<float>(2);
+            var segZ = new List<float>(2);
+            for (int k = 0; k < last; k++)
+            {
+                segX.Clear(); segZ.Clear();
+                segX.Add(xs[k]); segX.Add(xs[k + 1]);
+                segZ.Add(zs[k]); segZ.Add(zs[k + 1]);
+                RouteStats seg = MeasureRoute(segX, segZ, rail, computeCutFill: false);
+                prefWater[k + 1] = prefWater[k] + seg.m_Water;
+                prefTown[k + 1] = prefTown[k] + seg.m_Town;
+                prefBank[k + 1] = prefBank[k] + seg.m_Bank;
+                prefTaken[k + 1] = prefTaken[k] + seg.m_Taken;
+            }
+
+            float baseCutFill = rail ? kRailCutFill : kRoadCutFill;
             var keep = new List<int> { 0 };
             var sx = new List<float>();
             var sz = new List<float>();
@@ -734,22 +803,34 @@ namespace RandomMap.Generation
                 {
                     sx.Clear();
                     sz.Clear();
+                    sx.Add(xs[i]);
+                    sz.Add(zs[i]);
+                    sx.Add(xs[j]);
+                    sz.Add(zs[j]);
+                    RouteStats line = MeasureRoute(sx, sz, rail);
+                    float pathWater = prefWater[j] - prefWater[i];
+                    float waterSlack = pathWater <= 0.1f ? 0.1f : 15f;
+                    if (line.m_Water > pathWater + waterSlack
+                        || (rail && line.m_Town > prefTown[j] - prefTown[i] + 1f)
+                        || line.m_Bank > prefBank[j] - prefBank[i] + 60f
+                        || line.m_Taken > prefTaken[j] - prefTaken[i] + 60f)
+                    {
+                        continue;
+                    }
+                    if (line.m_CutFill <= baseCutFill)
+                    {
+                        next = j;
+                        break;
+                    }
+                    sx.Clear();
+                    sz.Clear();
                     for (int k = i; k <= j; k++)
                     {
                         sx.Add(xs[k]);
                         sz.Add(zs[k]);
                     }
                     RouteStats path = MeasureRoute(sx, sz, rail);
-                    sx.Clear();
-                    sz.Clear();
-                    sx.Add(xs[i]);
-                    sz.Add(zs[i]);
-                    sx.Add(xs[j]);
-                    sz.Add(zs[j]);
-                    RouteStats line = MeasureRoute(sx, sz, rail);
-                    // The avenue starts in the town, so the town does not count for it.
-                    if (line.m_Water <= path.m_Water + 15f && (!rail || line.m_Town <= path.m_Town + 1f) && line.m_Bank <= path.m_Bank + 60f
-                        && line.m_Taken <= path.m_Taken + 60f && line.m_CutFill <= Math.Max(rail ? kRailCutFill : kRoadCutFill, path.m_CutFill + 1f))
+                    if (line.m_CutFill <= Math.Max(baseCutFill, path.m_CutFill + 1f))
                     {
                         next = j;
                         break;
@@ -787,13 +868,13 @@ namespace RandomMap.Generation
         }
 
         /// <summary>Samples a polyline every 28 m against the route grid.</summary>
-        private RouteStats MeasureRoute(List<float> xs, List<float> zs, bool rail)
+        private RouteStats MeasureRoute(List<float> xs, List<float> zs, bool rail, bool computeCutFill = true)
         {
-            const float step = kRouteCell * 0.5f;
+            const float step = 28f;
             var stats = new RouteStats();
-            var ground = new List<float>();
-            var along = new List<float>();
-            var land = new List<bool>();
+            List<float> ground = computeCutFill ? new List<float>() : null;
+            List<float> along = computeCutFill ? new List<float>() : null;
+            List<bool> land = computeCutFill ? new List<bool>() : null;
             float s0 = 0f;
             for (int k = 0; k + 1 < xs.Count; k++)
             {
@@ -808,14 +889,21 @@ namespace RandomMap.Generation
                     bool water = g < 0.5f || m_RouteRiver[c] || m_RouteLake[c];
                     float w = len / pieces;
                     if (water) stats.m_Water += w;
-                    if (m_StartMask[CtrlIndexOfRouteCell(c)] > 0.5f) stats.m_Town += w;
+                    if (m_RouteStart[c]) stats.m_Town += w;
                     if (m_RouteRiverNear[c]) stats.m_Bank += w;
                     if (m_Occupied != null && m_Occupied[c]) stats.m_Taken += w;
-                    ground.Add(g);
-                    along.Add(s0 + len * f);
-                    land.Add(!water);
+                    if (computeCutFill)
+                    {
+                        ground.Add(g);
+                        along.Add(s0 + len * f);
+                        land.Add(!water);
+                    }
                 }
                 s0 += len;
+            }
+            if (!computeCutFill)
+            {
+                return stats;
             }
             var y = new float[ground.Count];
             for (int k = 0; k < y.Length; k++)

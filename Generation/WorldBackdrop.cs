@@ -98,12 +98,12 @@ namespace RandomMap.Generation
                 // so the downscaled 56 m riverbed stays continuously below water surface instead of pinching shut.
                 float outside = Math.Max(Math.Abs(x) - kHalf, Math.Abs(z) - kHalf);
                 float widen = SmoothStep(120f, 450f, outside);
-                if (widen > 0f && river.m_W < 52f)
+                if (widen > 0f && river.m_W < Cs2Contract.kMinBackdropHalfWidth)
                 {
-                    river.m_W += (52f - river.m_W) * widen;
+                    river.m_W += (Cs2Contract.kMinBackdropHalfWidth - river.m_W) * widen;
                 }
             }
-            float h = RiverCarve(TrendBesideRiver(x, z, ShapeWith(x, z, lod: false, bowls: true, L), river), river);
+            float h = RiverCarve(ShapeWith(x, z, lod: false, bowls: true, L), river);
             if (m_Creeks != null)
             {
                 h = CreekBackdropCarve(x, z, h);
@@ -229,9 +229,7 @@ namespace RandomMap.Generation
                 return null;
             }
             bool hardEro = !m_Req.Flag(Flags.NoHardnessErosion);
-            bool useBucket = !m_Req.Flag(Flags.NoBucketFlood);
             float cell = 2f * halfSpan / n;
-            float cellArea = cell * cell;
             float playRatio = (float)playableRes / (2f * kHalf);
             int total = n * n;
 
@@ -262,7 +260,7 @@ namespace RandomMap.Generation
                     {
                         LayerPixel(b.Row, -GenRequest.kWorldHalf, wcell, wx, b.L);
                         RiverSample rv = SampleRiver(wx, wz);
-                        float h = RiverCarve(TrendBesideRiver(wx, wz, ShapeWith(wx, wz, lod: false, bowls: true, b.L), rv), rv);
+                        float h = RiverCarve(ShapeWith(wx, wz, lod: false, bowls: true, b.L), rv);
                         g[i] = h;
                         hardGrid[i] = m_FNeedHardLayer ? Clamp(b.L[kLHard], 0f, 1f) : (hardEro ? HardnessAt(wx, wz) : 0.5f);
 
@@ -280,92 +278,8 @@ namespace RandomMap.Generation
                 }
             });
 
-            var cut = new float[total];
-            DrainGrid(g, n, useBucket, out int[] p0, out int[] acc0, out int[] ord0, out int cnt0);
-
-            if (hardEro)
-            {
-                // Saddle-breach V-notches on closed hollows outside the playable border.
-                var targetH = (float[])g.Clone();
-                for (int k = cnt0 - 1; k >= 0; k--)
-                {
-                    int u = ord0[k];
-                    int p = p0[u];
-                    if (p < 0 || acc0[u] < 3 || keep[p] <= 0.15f || targetH[u] <= 0.4f)
-                    {
-                        continue;
-                    }
-                    float step = (p % n == u % n || p / n == u / n) ? cell : cell * kDiag;
-                    float wantP = targetH[u] - 0.0025f * step;
-                    if (wantP < targetH[p])
-                    {
-                        float maxRimCut = (14f + 22f * (1f - hardGrid[p])) * strength * keep[p];
-                        float newP = Math.Max(g[p] - maxRimCut, Math.Max(0.4f, wantP));
-                        if (newP < targetH[p])
-                        {
-                            targetH[p] = newP;
-                        }
-                    }
-                }
-                var breach = new float[total];
-                for (int i = 0; i < total; i++)
-                {
-                    breach[i] = Math.Max(0f, g[i] - targetH[i]);
-                }
-                FlareVNotchScaled(breach, n, cell, _ => 0.34f);
-                for (int i = 0; i < total; i++)
-                {
-                    breach[i] = g[i] > 0.4f ? Math.Min(breach[i] * keep[i], g[i] - 0.4f) : 0f;
-                }
-                float[] breachSm = BoxBlur(breach, n, 1);
-                var eroBase = new float[total];
-                for (int i = 0; i < total; i++)
-                {
-                    float c = Math.Max(breachSm[i], 0.85f * breach[i]) * keep[i];
-                    cut[i] = c;
-                    eroBase[i] = c;
-                }
-                RunWorldHardnessGullyRound(g, cut, hardGrid, keep, eroBase, p0, acc0, ord0, cnt0, n, strength, cell, cellArea);
-
-                // Second drainage + gully round on the high-detail inner backdrop so ridges & spurs match playable sharpness.
-                if (doClimate)
-                {
-                    var h1 = new float[total];
-                    for (int i = 0; i < total; i++)
-                    {
-                        h1[i] = g[i] - cut[i];
-                    }
-                    DrainGrid(h1, n, useBucket, out int[] p1, out int[] acc1, out int[] ord1, out int cnt1);
-                    RunWorldHardnessGullyRound(h1, cut, hardGrid, keep, eroBase, p1, acc1, ord1, cnt1, n, strength, cell, cellArea);
-                    p0 = p1;
-                    acc0 = acc1;
-                }
-            }
-            else
-            {
-                var e = new float[total];
-                Parallel.For(0, n, z =>
-                {
-                    for (int x = 0; x < n; x++)
-                    {
-                        int i = z * n + x;
-                        int p = p0[i];
-                        if (p < 0 || keep[i] <= 0f)
-                        {
-                            continue;
-                        }
-                        float d = (p % n == x || p / n == z) ? cell : cell * kDiag;
-                        float slope = Math.Max(0f, (g[i] - g[p]) / d);
-                        float a = (float)Math.Sqrt(acc0[i] * cellArea / 10000f);
-                        e[i] = Math.Min(20f, 7f * strength * a * Math.Min(slope, 1.2f)) * keep[i];
-                    }
-                });
-                e = BoxBlur(e, n, 1);
-                for (int i = 0; i < total; i++)
-                {
-                    cut[i] = Math.Min(e[i], 30f * strength);
-                }
-            }
+            RunErosionCore(g, hardGrid, keep, n, cell, strength, hardEro, rounds: doClimate ? 2 : 1, minBreachAcc: 3,
+                out float[] cut, out _, out int[] p0, out int[] acc0);
 
             // Build signed delta (negative = eroded valleys/troughs, positive = scree aprons).
             var hCur = new float[total];
@@ -394,93 +308,32 @@ namespace RandomMap.Generation
             return delta;
         }
 
-        /// <summary>Two-pass max-flare: each cell rises to its neighbours' value minus slopeAt(cell) * cell (x 1.414 on diagonals).</summary>
-        private static void FlareVNotchScaled(float[] v0, int n, float cell, Func<int, float> slopeAt)
+        /// <summary>Copies final Stage-B playable heights into the inner ±7168 m square of m_WorldHeights.</summary>
+        private void SyncPlayableIntoWorld(float[] heights, int res)
         {
-            for (int z = 0; z < n; z++)
+            float[] world = m_Out.m_WorldHeights;
+            int wres = m_Out.m_WorldResolution;
+            if (world == null || wres <= 0)
             {
-                int row = z * n;
-                for (int x = 0; x < n; x++)
-                {
-                    int i = row + x;
-                    float sCard = slopeAt(i) * cell, sDiag = sCard * kDiag;
-                    float v = v0[i];
-                    if (x > 0) v = Math.Max(v, v0[i - 1] - sCard);
-                    if (z > 0)
-                    {
-                        v = Math.Max(v, v0[i - n] - sCard);
-                        if (x > 0) v = Math.Max(v, v0[i - n - 1] - sDiag);
-                        if (x + 1 < n) v = Math.Max(v, v0[i - n + 1] - sDiag);
-                    }
-                    v0[i] = v;
-                }
+                return;
             }
-            for (int z = n - 1; z >= 0; z--)
+            float wstep = 2f * GenRequest.kWorldHalf / wres;
+            float ratio = (float)res / (2f * kHalf);
+            int z0 = Math.Max(0, (int)((-kHalf + GenRequest.kWorldHalf) / wstep));
+            int z1 = Math.Min(wres - 1, (int)((kHalf + GenRequest.kWorldHalf) / wstep));
+            int x0 = z0, x1 = z1;
+            Parallel.For(z0, z1 + 1, zi =>
             {
-                int row = z * n;
-                for (int x = n - 1; x >= 0; x--)
+                float z = -GenRequest.kWorldHalf + (zi + 0.5f) * wstep;
+                if (Math.Abs(z) >= kHalf) return;
+                int row = zi * wres;
+                for (int xi = x0; xi <= x1; xi++)
                 {
-                    int i = row + x;
-                    float sCard = slopeAt(i) * cell, sDiag = sCard * kDiag;
-                    float v = v0[i];
-                    if (x + 1 < n) v = Math.Max(v, v0[i + 1] - sCard);
-                    if (z + 1 < n)
-                    {
-                        v = Math.Max(v, v0[i + n] - sCard);
-                        if (x + 1 < n) v = Math.Max(v, v0[i + n + 1] - sDiag);
-                        if (x > 0) v = Math.Max(v, v0[i + n - 1] - sDiag);
-                    }
-                    v0[i] = v;
-                }
-            }
-        }
-
-        private static void RunWorldHardnessGullyRound(float[] h, float[] cut, float[] hardGrid, float[] keep, float[] eroBase,
-            int[] parent, int[] acc, int[] order, int count, int n, float strength, float cell, float cellArea)
-        {
-            var e = new float[n * n];
-            Parallel.For(0, n, z =>
-            {
-                for (int x = 0; x < n; x++)
-                {
-                    int i = z * n + x;
-                    int p = parent[i];
-                    if (p < 0 || keep[i] <= 0f || h[i] <= 0.4f)
-                    {
-                        continue;
-                    }
-                    float d = (p % n == x || p / n == z) ? cell : cell * kDiag;
-                    float slope = Math.Max(0f, (h[i] - h[p]) / d);
-                    if (slope <= 0.004f)
-                    {
-                        continue;
-                    }
-                    float a = (float)Math.Sqrt(acc[i] * cellArea / 10000f);
-                    float soft = 1f - hardGrid[i];
-                    float flatTaper = SmoothStep(0.012f, 0.045f, slope);
-                    float sClamped = Math.Min(slope, 1.2f);
-                    float sPow = MathF.Sqrt(sClamped * MathF.Sqrt(sClamped)) * flatTaper;
-                    float erod = 0.28f + 1.65f * soft * (0.35f + 0.65f * soft);
-                    e[i] = Math.Min(18f + 26f * soft, 6.8f * strength * erod * a * sPow) * keep[i];
+                    float x = -GenRequest.kWorldHalf + (xi + 0.5f) * wstep;
+                    if (Math.Abs(x) >= kHalf) continue;
+                    world[row + xi] = AverageBlock(heights, res, (x - wstep * 0.5f + kHalf) * ratio, (z - wstep * 0.5f + kHalf) * ratio, wstep * ratio);
                 }
             });
-            FlareVNotchScaled(e, n, cell, i => 0.18f + 0.28f * hardGrid[i]);
-            for (int i = 0; i < e.Length; i++)
-            {
-                e[i] = h[i] > 0.4f ? Math.Min(e[i] * keep[i], h[i] - 0.4f) : 0f;
-            }
-            float[] eSm = BoxBlur(e, n, 1);
-            for (int i = 0; i < e.Length; i++)
-            {
-                float cap = Math.Max(eroBase[i], (24f + 40f * (1f - hardGrid[i])) * strength);
-                float maxAdd = Math.Max(0f, cap - cut[i]);
-                e[i] = Math.Min((0.55f * e[i] + 0.45f * eSm[i]) * keep[i], maxAdd);
-            }
-            ClampGullyMonotonic(h, parent, order, count, e);
-            for (int i = 0; i < cut.Length; i++)
-            {
-                cut[i] += e[i];
-            }
         }
 
         /// <summary>Scale-aware glacial U-trough widening for the 28 m inner world backdrop (mirrors ClimateWater.cs).</summary>

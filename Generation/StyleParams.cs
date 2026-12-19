@@ -26,9 +26,6 @@ namespace RandomMap.Generation
         public string m_Recipe = string.Empty;
 
         public float m_WarpAmp = 0.3f;
-
-        /// <summary>How far land above a nearby road is lowered towards it (0..1, see RoadTrend).</summary>
-        public float m_TrendStrength = 0.7f;
         public float m_ContAmp = 0.45f;
         public float m_PlainsAmp = 30f;
         public float m_HillAmp = 70f;
@@ -208,7 +205,7 @@ namespace RandomMap.Generation
                     RiverChoice river = req.m_River;
                     LakeChoice lakes = custom ? req.m_Lakes : LakeChoice.Random;
                     Biomes.BiasMix(biome, req.m_Seed, ref sea, ref land, ref river, ref lakes);
-                    p.SetupMix(ref rng, ctx, sea, land, river, lakes, !req.Flag(Flags.NoMixOwnStreams), req.m_Seed);
+                    p.SetupMix(ref rng, ctx, sea, land, river, lakes, true, req.m_Seed);
                     break;
                 }
             }
@@ -465,8 +462,6 @@ namespace RandomMap.Generation
             m_MtnCover = -0.18f;
             m_PlateauLevel = 0.5f;
             m_PlateauRarity = 0.25f;
-            // Keep the peaks: roads still get valleys, mountains stay tall further out.
-            m_TrendStrength = 0.55f;
             m_MinLakeArea = 250000f;
             m_MinLakeDepth = 6f;
             m_MaxLakes = (int)(12 * ctx.m_LakeWater);

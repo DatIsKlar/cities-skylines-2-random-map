@@ -478,12 +478,7 @@ function GeneratorPanel() {
         s.lastSeed > 0 && s.seed !== s.lastSeed
             ? h("div", { style: { ...styles.info, textAlign: "right" } },
                 h("span", { style: styles.button, onClick: () => set("seed", "last") }, "Repeat last map (#" + s.lastSeed + ")"))
-            : null,
-        Row("Roads and rail", h(Cycler, {
-            options: [{ id: "true", name: "Build new" }, { id: "false", name: "Keep base map's" }],
-            current: s.own ? "true" : "false",
-            onPick: (v) => set("own", v),
-        })));
+            : null);
 }
 
 /** Keeps a failure in the panel from taking the new-game screen down with it. */

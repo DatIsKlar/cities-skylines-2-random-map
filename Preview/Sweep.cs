@@ -496,24 +496,9 @@ internal static partial class Sweep
     {
         bool springHere = res.m_RiverLineX != null && res.m_RiverLineX.Length > 1 && Math.Abs(res.m_RiverLineX[0]) < kHalf - 500f && Math.Abs(res.m_RiverLineZ[0]) < kHalf - 500f;
         if (!springHere) { return; }
-        if (req.Flag(Flags.NoBluffFadeLong)) { metrics["head_cut_m"] = 0; metrics["head_cut_m3"] = 0; return; }
-        GenRequest plain = mapSpec.BuildRequest(MapSpecOptions.Sweep(constraints));
-        plain.SetFlag(Flags.NoBluffFadeLong);
-        GenResult ref0 = TerrainGenerator.Generate(plain);
-        req.MergeFlagsRead(plain); // this second generation belongs to the map's output: its flag reads count for the cache's flag skip
-        float sx = res.m_RiverLineX[0], sz = res.m_RiverLineZ[0], deepest = 0f, vol = 0f;
-        for (float gx = -300f; gx <= 300f; gx += 50f)
-        {
-            for (float gz = -300f; gz <= 300f; gz += 50f)
-            {
-                if (gx * gx + gz * gz > 300f * 300f) { continue; }
-                float extra = Program.SamplePublic(ref0, sx + gx, sz + gz) - Program.SamplePublic(res, sx + gx, sz + gz);
-                if (extra > 0f) { vol += extra * 2500f; }
-                deepest = Math.Max(deepest, extra);
-            }
-        }
-        metrics["head_cut_m"] = deepest;
-        metrics["head_cut_m3"] = vol;
+        // Legacy no-bluff-fade-long comparison retired in M1 (long fade is permanent); keep TSV columns populated.
+        metrics["head_cut_m"] = 0;
+        metrics["head_cut_m3"] = 0;
     }
 
     // ------------------------------------------------------------------ detectors
@@ -958,7 +943,7 @@ internal static partial class Sweep
                             if (k < b)
                             {
                                 float dNext = Program.SamplePublic(res, net.m_X[k + 1], net.m_Z[k + 1]) - net.m_Y[k + 1];
-                                if (Math.Min(d, dNext) < 10.5f)
+                                if (Math.Min(d, dNext) < Cs2Contract.kOpenTrenchDetectorDepth)
                                 {
                                     curOpen += along[k + 1] - along[k];
                                     if (curOpen > maxContigOpen)
@@ -973,7 +958,7 @@ internal static partial class Sweep
                                 }
                             }
                         }
-                        if (maxD < 10.5f && runLen > worstShallowRun)
+                        if (maxD < Cs2Contract.kOpenTrenchDetectorDepth && runLen > worstShallowRun)
                         {
                             worstShallowRun = runLen;
                             worstShallowDepth = maxD;
@@ -1265,6 +1250,60 @@ internal static partial class Sweep
                         list.Add(("river-bend", $"{bends} points of the river turn more than 60 degrees, the sharpest {worstTurn:F0} at ({bx:F0},{bz:F0})"));
                     }
                 }
+                // Self-crossing loop or pinched hairpin fold (two reaches separated by >= 200 m along the river whose
+                // centerlines pass closer than their combined channel width with arc >= 2.6 * chord, rendering in game
+                // as a full-width dead-end river spur spawning abruptly out of flat ground).
+                {
+                    var rAlong = new float[m];
+                    for (int i = 1; i < m; i++)
+                    {
+                        rAlong[i] = rAlong[i - 1] + D(res.m_RiverLineX[i - 1], res.m_RiverLineZ[i - 1], res.m_RiverLineX[i], res.m_RiverLineZ[i]);
+                    }
+                    bool folded = false;
+                    float fx = 0f, fz = 0f, foldArc = 0f, foldChord = 0f;
+                    for (int i = 0; i + 1 < m && !folded; i++)
+                    {
+                        if (Math.Abs(res.m_RiverLineX[i]) > kHalf - 80f || Math.Abs(res.m_RiverLineZ[i]) > kHalf - 80f)
+                        {
+                            continue;
+                        }
+                        for (int j = i + 2; j < m; j++)
+                        {
+                            if (Math.Abs(res.m_RiverLineX[j]) > kHalf - 80f || Math.Abs(res.m_RiverLineZ[j]) > kHalf - 80f)
+                            {
+                                continue;
+                            }
+                            if (j + 1 < m && Cross(res.m_RiverLineX[i], res.m_RiverLineZ[i], res.m_RiverLineX[i + 1], res.m_RiverLineZ[i + 1],
+                                res.m_RiverLineX[j], res.m_RiverLineZ[j], res.m_RiverLineX[j + 1], res.m_RiverLineZ[j + 1]))
+                            {
+                                folded = true;
+                                fx = res.m_RiverLineX[i]; fz = res.m_RiverLineZ[i];
+                                foldArc = rAlong[j] - rAlong[i]; foldChord = 0f;
+                                break;
+                            }
+                            float arc = rAlong[j] - rAlong[i];
+                            if (arc < 200f)
+                            {
+                                continue;
+                            }
+                            float hw = res.m_RiverLineHalfWidth != null
+                                ? Math.Min(res.m_RiverLineHalfWidth[i], res.m_RiverLineHalfWidth[j])
+                                : 35f;
+                            float chord = D(res.m_RiverLineX[i], res.m_RiverLineZ[i], res.m_RiverLineX[j], res.m_RiverLineZ[j]);
+                            if (chord < Math.Max(110f, 1.8f * hw) && arc >= 2.6f * Math.Max(chord, 25f))
+                            {
+                                folded = true;
+                                fx = res.m_RiverLineX[(i + j) / 2]; fz = res.m_RiverLineZ[(i + j) / 2];
+                                foldArc = arc; foldChord = chord;
+                                break;
+                            }
+                        }
+                    }
+                    if (folded)
+                    {
+                        list.Add(("river-hairpin-spur", $"river centerline folds back on itself ({foldArc:F0} m loop across {foldChord:F0} m neck near ({fx:F0},{fz:F0}))"));
+                    }
+                }
                 // Bank walls: one-pixel ground steps within half-width + 60 m of the line, over 1.5 m and more than
                 // three times the steps either side. They draw as a sawtooth along diagonal banks in game.
                 {
@@ -1520,10 +1559,9 @@ internal static partial class Sweep
             {
                 list.Add(("river-runs-uphill", $"water rises {rise:F2} m downstream at ({res.m_RiverLineX[riseAt]:F0},{res.m_RiverLineZ[riseAt]:F0})"));
             }
-
-            // Tributary confluence checks: dry dirt plug/dam at the mouth, and perpendicular 90-degree T-junctions.
-            DetectCreeks(res, sea, list);
         }
+        // Water-network creek checks (tributaries, coastal creeks, lake creeks) run on all maps including riverless ones.
+        DetectCreeks(res, sea, list);
     }
 
     private static void DetectCreeks(GenResult res, float sea, List<(string, string)> list)
@@ -1532,11 +1570,12 @@ internal static partial class Sweep
         {
             return;
         }
-        int damCount = 0, tCount = 0, lowSpringCount = 0, shallowCount = 0;
+        int damCount = 0, tCount = 0, lowSpringCount = 0, shallowCount = 0, orphanLakeCount = 0;
         float worstDamH = -999f, damX = 0f, damZ = 0f, worstDamLen = 0f;
         float worstAngle = 0f, tx0 = 0f, tz0 = 0f;
         float worstRelief = float.MaxValue, lsx = 0f, lsz = 0f;
         float worstDepth = float.MaxValue, worstW = float.MaxValue, shx = 0f, shz = 0f;
+        float worstLakeHa = float.MaxValue, olx = 0f, olz = 0f;
         foreach (CreekInfo ck in res.m_CreekInfos)
         {
             if (ck.m_X == null || ck.m_X.Length < 4)
@@ -1606,9 +1645,9 @@ internal static partial class Sweep
                 }
             }
 
-            // 2. Confluence angle: creek approach vector (last ~125 m) vs parent downstream tangent.
+            // 2. Confluence angle: only applies to channel-to-channel confluences (not open sea or round lakes).
             float ptl = MathF.Sqrt(ck.m_ParentTx * ck.m_ParentTx + ck.m_ParentTz * ck.m_ParentTz);
-            if (ptl > 0.5f)
+            if (ck.m_Terminus == WaterTerminus.Channel && ptl > 0.5f)
             {
                 int kRef = last;
                 float acc = 0f;
@@ -1636,18 +1675,21 @@ internal static partial class Sweep
                 }
             }
 
-            // 3. Highland spring relief check (mirrors main river's spring-low): on-map creek springs must sit
-            // under hills/mountains (>= 28 m higher within 1.5 km), never abruptly out of flat meadow.
-            if (!ck.m_FlowsIn && Math.Abs(ck.m_X[0]) < kHalf - 50f && Math.Abs(ck.m_Z[0]) < kHalf - 50f)
+            // 3. Highland valley-head spring check (matched to Real-Earth River Yardstick): on-map springs (not border
+            // inflows or lake outflows) must sit inside real valley walls (>= 20 m local p90 relief within 500 m AND
+            // >= 28 m within 1.5 km), never abruptly out of flat meadow.
+            if (!ck.m_FlowsIn && !ck.m_FromLake && Math.Abs(ck.m_X[0]) < kHalf - 50f && Math.Abs(ck.m_Z[0]) < kHalf - 50f)
             {
                 float sx = ck.m_X[0], sz = ck.m_Z[0];
                 float springH = Math.Max(Program.SamplePublic(res, sx, sz), sea + ck.m_Surf[0]);
                 float maxH = springH;
+                var localRing = new List<float>(49);
                 for (float dz = -1500f; dz <= 1500f; dz += 150f)
                 {
                     for (float dx = -1500f; dx <= 1500f; dx += 150f)
                     {
-                        if (dx * dx + dz * dz > 1500f * 1500f) continue;
+                        float r2 = dx * dx + dz * dz;
+                        if (r2 > 1500f * 1500f) continue;
                         float qx = sx + dx, qz = sz + dz;
                         float gh;
                         if (Math.Abs(qx) < kHalf - 5f && Math.Abs(qz) < kHalf - 5f)
@@ -1663,15 +1705,19 @@ internal static partial class Sweep
                             continue;
                         }
                         if (gh > maxH) maxH = gh;
+                        if (r2 <= 500f * 500f) localRing.Add(gh);
                     }
                 }
                 float relief = maxH - springH;
-                if (relief < 28f)
+                localRing.Sort();
+                float localRelief = localRing.Count >= 4 ? localRing[(int)(0.90f * (localRing.Count - 1))] - springH : relief;
+                if (relief < 28f || localRelief < 20f)
                 {
                     lowSpringCount++;
-                    if (relief < worstRelief)
+                    float worst = Math.Min(relief, localRelief);
+                    if (worst < worstRelief)
                     {
-                        worstRelief = relief;
+                        worstRelief = worst;
                         lsx = sx;
                         lsz = sz;
                     }
@@ -1714,6 +1760,75 @@ internal static partial class Sweep
                     }
                 }
             }
+
+            // 5. Lake-outflow source integrity: a stream flagged FromLake must remain water-connected at its head to a
+            // real lake (>= 5 ha of off-channel water within 600 m), never stranded on flat ground after draining/splitting its lake.
+            if (ck.m_FromLake && res.m_WaterSurface != null && res.m_HydroResolution > 0)
+            {
+                float sx = ck.m_X[0], sz = ck.m_Z[0];
+                int hn = res.m_HydroResolution;
+                float hcell = 2f * kHalf / hn;
+                int sx0 = Math.Clamp((int)((sx + kHalf) / hcell), 0, hn - 1);
+                int sz0 = Math.Clamp((int)((sz + kHalf) / hcell), 0, hn - 1);
+                int startC = sz0 * hn + sx0;
+                float sfc0 = res.m_WaterSurface[startC];
+                int offChanCells = 0;
+                if (sfc0 > Program.SamplePublic(res, sx, sz) + 0.25f)
+                {
+                    int radC = (int)Math.Ceiling(600f / hcell);
+                    int xMin = Math.Max(0, sx0 - radC), xMax = Math.Min(hn - 1, sx0 + radC);
+                    int zMin = Math.Max(0, sz0 - radC), zMax = Math.Min(hn - 1, sz0 + radC);
+                    int wBox = xMax - xMin + 1, hBox = zMax - zMin + 1;
+                    var vis = new bool[wBox * hBox];
+                    var q = new Queue<int>();
+                    vis[(sz0 - zMin) * wBox + (sx0 - xMin)] = true;
+                    q.Enqueue(startC);
+                    while (q.Count > 0)
+                    {
+                        int c = q.Dequeue();
+                        int cx = c % hn, cz = c / hn;
+                        float wx = -kHalf + (cx + 0.5f) * hcell, wz = -kHalf + (cz + 0.5f) * hcell;
+                        if (!OnRiverBank(res, wx, wz) && res.m_WaterSurface[c] > Program.SamplePublic(res, wx, wz) + 0.6f)
+                        {
+                            offChanCells++;
+                        }
+                        for (int dz = -1; dz <= 1; dz++)
+                        {
+                            int nz = cz + dz;
+                            if (nz < zMin || nz > zMax) continue;
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = cx + dx;
+                                if (nx < xMin || nx > xMax) continue;
+                                int vi = (nz - zMin) * wBox + (nx - xMin);
+                                if (vis[vi]) continue;
+                                int nb = nz * hn + nx;
+                                float ns = res.m_WaterSurface[nb];
+                                if (ns > -1e5f && Math.Abs(ns - sfc0) <= 2.5f)
+                                {
+                                    float nwx = -kHalf + (nx + 0.5f) * hcell, nwz = -kHalf + (nz + 0.5f) * hcell;
+                                    if (ns > Program.SamplePublic(res, nwx, nwz) + 0.25f)
+                                    {
+                                        vis[vi] = true;
+                                        q.Enqueue(nb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                float lakeHa = offChanCells * hcell * hcell / 1e4f;
+                if (lakeHa < 5.0f)
+                {
+                    orphanLakeCount++;
+                    if (lakeHa < worstLakeHa)
+                    {
+                        worstLakeHa = lakeHa;
+                        olx = sx;
+                        olz = sz;
+                    }
+                }
+            }
         }
         if (damCount > 0)
         {
@@ -1730,6 +1845,10 @@ internal static partial class Sweep
         if (shallowCount > 0)
         {
             list.Add(("creek-shallow", $"{shallowCount} creek(s) too shallow/narrow for blue water (p25 depth {worstDepth:F2} m, min half-width {worstW:F1} m near ({shx:F0},{shz:F0}))"));
+        }
+        if (orphanLakeCount > 0)
+        {
+            list.Add(("creek-lake-orphan", $"{orphanLakeCount} lake outflow(s) detached/drained their source lake (only {worstLakeHa:F1} ha connected lake at ({olx:F0},{olz:F0}))"));
         }
     }
 
@@ -1758,6 +1877,31 @@ internal static partial class Sweep
                                 && SegDist(-kHalf + (xx + 0.5f) * cell, -kHalf + (zz + 0.5f) * cell, lx[k], lz[k], lx[k + 1], lz[k + 1]) < 200f)
                             {
                                 nearRiver[zz * n + xx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (res.m_CreekInfos != null)
+            {
+                foreach (CreekInfo ck in res.m_CreekInfos)
+                {
+                    if (ck.m_X == null || ck.m_X.Length < 2) continue;
+                    for (int k = 0; k + 1 < ck.m_X.Length; k++)
+                    {
+                        int x0 = Math.Max(0, (int)((Math.Min(ck.m_X[k], ck.m_X[k + 1]) - 90f + kHalf) / cell));
+                        int x1 = Math.Min(n - 1, (int)((Math.Max(ck.m_X[k], ck.m_X[k + 1]) + 90f + kHalf) / cell));
+                        int z0 = Math.Max(0, (int)((Math.Min(ck.m_Z[k], ck.m_Z[k + 1]) - 90f + kHalf) / cell));
+                        int z1 = Math.Min(n - 1, (int)((Math.Max(ck.m_Z[k], ck.m_Z[k + 1]) + 90f + kHalf) / cell));
+                        for (int zz = z0; zz <= z1; zz++)
+                        {
+                            for (int xx = x0; xx <= x1; xx++)
+                            {
+                                if (!nearRiver[zz * n + xx]
+                                    && SegDist(-kHalf + (xx + 0.5f) * cell, -kHalf + (zz + 0.5f) * cell, ck.m_X[k], ck.m_Z[k], ck.m_X[k + 1], ck.m_Z[k + 1]) < 90f)
+                                {
+                                    nearRiver[zz * n + xx] = true;
+                                }
                             }
                         }
                     }
@@ -1820,6 +1964,142 @@ internal static partial class Sweep
             if (ponds > 0)
             {
                 list.Add(("pond", $"{ponds} water bodies under 0.04 km2, first at ({px0:F0},{pz0:F0}): {pondInfo}"));
+            }
+
+            // Dead-end river-bank water stubs: small (< 8.5 ha) off-channel river-connected water pockets protruding
+            // >= 165 m perpendicular from the main river bank on flat ground (like an orphan RiverBowl trench).
+            if (res.m_RiverLineX != null && res.m_RiverLineHalfWidth != null && res.m_RiverLineX.Length >= 2)
+            {
+                var onMainRiver = new bool[n * n];
+                var onCreek = new bool[n * n];
+                float[] rlx = res.m_RiverLineX, rlz = res.m_RiverLineZ, rlw = res.m_RiverLineHalfWidth;
+                for (int k = 0; k + 1 < rlx.Length; k++)
+                {
+                    float pad = Math.Max(rlw[k], rlw[k + 1]) + 28f;
+                    int x0 = Math.Max(0, (int)((Math.Min(rlx[k], rlx[k + 1]) - pad + kHalf) / cell));
+                    int x1 = Math.Min(n - 1, (int)((Math.Max(rlx[k], rlx[k + 1]) + pad + kHalf) / cell));
+                    int z0 = Math.Max(0, (int)((Math.Min(rlz[k], rlz[k + 1]) - pad + kHalf) / cell));
+                    int z1 = Math.Min(n - 1, (int)((Math.Max(rlz[k], rlz[k + 1]) + pad + kHalf) / cell));
+                    for (int zz = z0; zz <= z1; zz++)
+                    {
+                        for (int xx = x0; xx <= x1; xx++)
+                        {
+                            if (!onMainRiver[zz * n + xx]
+                                && SegDist(-kHalf + (xx + 0.5f) * cell, -kHalf + (zz + 0.5f) * cell, rlx[k], rlz[k], rlx[k + 1], rlz[k + 1]) <= pad)
+                            {
+                                onMainRiver[zz * n + xx] = true;
+                            }
+                        }
+                    }
+                }
+                if (res.m_CreekInfos != null)
+                {
+                    foreach (CreekInfo ck in res.m_CreekInfos)
+                    {
+                        if (ck.m_X == null || ck.m_W == null || ck.m_X.Length < 2) continue;
+                        for (int k = 0; k + 1 < ck.m_X.Length; k++)
+                        {
+                            float pad = Math.Max(ck.m_W[k], ck.m_W[k + 1]) + 24f;
+                            int x0 = Math.Max(0, (int)((Math.Min(ck.m_X[k], ck.m_X[k + 1]) - pad + kHalf) / cell));
+                            int x1 = Math.Min(n - 1, (int)((Math.Max(ck.m_X[k], ck.m_X[k + 1]) + pad + kHalf) / cell));
+                            int z0 = Math.Max(0, (int)((Math.Min(ck.m_Z[k], ck.m_Z[k + 1]) - pad + kHalf) / cell));
+                            int z1 = Math.Min(n - 1, (int)((Math.Max(ck.m_Z[k], ck.m_Z[k + 1]) + pad + kHalf) / cell));
+                            for (int zz = z0; zz <= z1; zz++)
+                            {
+                                for (int xx = x0; xx <= x1; xx++)
+                                {
+                                    if (!onCreek[zz * n + xx]
+                                        && SegDist(-kHalf + (xx + 0.5f) * cell, -kHalf + (zz + 0.5f) * cell, ck.m_X[k], ck.m_Z[k], ck.m_X[k + 1], ck.m_Z[k + 1]) <= pad)
+                                    {
+                                        onCreek[zz * n + xx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                var stubSeen = new bool[n * n];
+                int stubs = 0;
+                float stubX = 0f, stubZ = 0f, worstStubReach = 0f, worstStubHa = 0f;
+                var compCells = new List<int>(256);
+                for (int i = 0; i < n * n; i++)
+                {
+                    if (stubSeen[i] || onMainRiver[i]) continue;
+                    float sfc = res.m_WaterSurface[i];
+                    if (!(sfc > -1e6f) || Math.Abs(sfc - sea) < 0.05f) continue;
+                    compCells.Clear();
+                    bool touchesMainRiver = false;
+                    bool touchesCreek = onCreek[i];
+                    stubSeen[i] = true;
+                    queue.Enqueue(i);
+                    while (queue.Count > 0)
+                    {
+                        int c = queue.Dequeue();
+                        compCells.Add(c);
+                        if (onCreek[c]) touchesCreek = true;
+                        int qx = c % n, qz = c / n;
+                        for (int dz = -1; dz <= 1; dz++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int ax = qx + dx, az = qz + dz;
+                                if (ax < 0 || az < 0 || ax >= n || az >= n) continue;
+                                int nb = az * n + ax;
+                                if (onMainRiver[nb] && res.m_WaterSurface[nb] > -1e6f && Math.Abs(res.m_WaterSurface[nb] - sfc) <= 2.0f)
+                                {
+                                    touchesMainRiver = true;
+                                    continue;
+                                }
+                                if (!stubSeen[nb] && !onMainRiver[nb] && res.m_WaterSurface[nb] > -1e6f && Math.Abs(res.m_WaterSurface[nb] - sea) >= 0.05f)
+                                {
+                                    stubSeen[nb] = true;
+                                    queue.Enqueue(nb);
+                                }
+                            }
+                        }
+                    }
+                    float areaM2 = compCells.Count * cell * cell;
+                    if (!touchesMainRiver || touchesCreek || areaM2 < 6000f || areaM2 >= 85_000f) continue;
+                    float maxDist = 0f, tipX = 0f, tipZ = 0f;
+                    bool nearPlannedEnd = false;
+                    foreach (int c in compCells)
+                    {
+                        float wx = -kHalf + (c % n + 0.5f) * cell, wz = -kHalf + (c / n + 0.5f) * cell;
+                        if (res.m_RiverLakeHead && D(wx, wz, rlx[0], rlz[0]) < 700f
+                            || res.m_RiverIntoLake && D(wx, wz, rlx[rlx.Length - 1], rlz[rlz.Length - 1]) < 800f)
+                        {
+                            nearPlannedEnd = true;
+                            break;
+                        }
+                        float minD = float.MaxValue;
+                        for (int k = 0; k + 1 < rlx.Length; k++)
+                        {
+                            float d = SegDist(wx, wz, rlx[k], rlz[k], rlx[k + 1], rlz[k + 1]) - Math.Max(rlw[k], rlw[k + 1]);
+                            if (d < minD) minD = d;
+                        }
+                        if (minD > maxDist)
+                        {
+                            maxDist = minD;
+                            tipX = wx;
+                            tipZ = wz;
+                        }
+                    }
+                    if (!nearPlannedEnd && maxDist >= 165f)
+                    {
+                        stubs++;
+                        if (maxDist > worstStubReach)
+                        {
+                            worstStubReach = maxDist;
+                            worstStubHa = areaM2 / 1e4f;
+                            stubX = tipX;
+                            stubZ = tipZ;
+                        }
+                    }
+                }
+                if (stubs > 0)
+                {
+                    list.Add(("river-bank-stub", $"{stubs} dead-end river-bank water stub(s) (< 8.5 ha; worst {worstStubReach:F0} m out, {worstStubHa:F1} ha at ({stubX:F0},{stubZ:F0}))"));
+                }
             }
 
             // (Not the river's own shore: its water's edge lies up the bank slope.)
@@ -2100,19 +2380,36 @@ internal static partial class Sweep
 
     private static bool OnRiverBank(GenResult res, float x, float z)
     {
-        if (res.m_RiverLineX == null)
+        if (res.m_RiverLineX != null)
         {
-            return false;
-        }
-        for (int k = 0; k + 1 < res.m_RiverLineX.Length; k++)
-        {
-            float ax = res.m_RiverLineX[k], az = res.m_RiverLineZ[k];
-            float bx = res.m_RiverLineX[k + 1] - ax, bz = res.m_RiverLineZ[k + 1] - az;
-            float t = Math.Clamp(((x - ax) * bx + (z - az) * bz) / Math.Max(1e-3f, bx * bx + bz * bz), 0f, 1f);
-            float w = res.m_RiverLineHalfWidth[k] + (res.m_RiverLineHalfWidth[k + 1] - res.m_RiverLineHalfWidth[k]) * t;
-            if (D(x, z, ax + bx * t, az + bz * t) < w + 15f)
+            for (int k = 0; k + 1 < res.m_RiverLineX.Length; k++)
             {
-                return true;
+                float ax = res.m_RiverLineX[k], az = res.m_RiverLineZ[k];
+                float bx = res.m_RiverLineX[k + 1] - ax, bz = res.m_RiverLineZ[k + 1] - az;
+                float t = Math.Clamp(((x - ax) * bx + (z - az) * bz) / Math.Max(1e-3f, bx * bx + bz * bz), 0f, 1f);
+                float w = res.m_RiverLineHalfWidth[k] + (res.m_RiverLineHalfWidth[k + 1] - res.m_RiverLineHalfWidth[k]) * t;
+                if (D(x, z, ax + bx * t, az + bz * t) < w + 15f)
+                {
+                    return true;
+                }
+            }
+        }
+        if (res.m_CreekInfos != null)
+        {
+            foreach (CreekInfo ck in res.m_CreekInfos)
+            {
+                if (ck.m_X == null || ck.m_W == null || ck.m_X.Length < 2) continue;
+                for (int k = 0; k + 1 < ck.m_X.Length; k++)
+                {
+                    float ax = ck.m_X[k], az = ck.m_Z[k];
+                    float bx = ck.m_X[k + 1] - ax, bz = ck.m_Z[k + 1] - az;
+                    float t = Math.Clamp(((x - ax) * bx + (z - az) * bz) / Math.Max(1e-3f, bx * bx + bz * bz), 0f, 1f);
+                    float w = ck.m_W[k] + (ck.m_W[k + 1] - ck.m_W[k]) * t;
+                    if (D(x, z, ax + bx * t, az + bz * t) < w + 15f)
+                    {
+                        return true;
+                    }
+                }
             }
         }
         return false;

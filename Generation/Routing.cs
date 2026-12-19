@@ -38,18 +38,20 @@ namespace RandomMap.Generation
     }
 
     /// <summary>
-    /// Plans the mod's own outside connections on the natural terrain, then hands them to the fitting as constraints.
-    /// Dijkstra on a 256 grid (56 m cells) with per-kind slope and water costs, then corner-cutting, resampling and
-    /// a grade-limited height profile.
+    /// Plans the mod's own outside connections on the finished Stage-A natural terrain, then hands them to Stage-B civil
+    /// earthworks as constraints. 16-direction Dijkstra on a 512x512 grid (28 m cells) with per-kind slope, contour, and
+    /// water costs, then corner-cutting, resampling and a grade-limited height profile.
     /// </summary>
     public sealed partial class TerrainGenerator
     {
-        private const int kRouteRes = 256;
+        private const int kRouteRes = 512;
         private const float kRouteCell = 2f * kHalf / kRouteRes;
         /// <summary>Ships need at least this much water below sea level (both for the lane search and the cost).</summary>
-        private const float kShipDeepWater = -14f;
+        private const float kShipDeepWater = Cs2Contract.kShipDeepWater;
 
         private float[] m_RouteH;
+        private float[] m_RouteGx, m_RouteGz;
+        private bool[] m_RouteStart;
 
         /// <summary>Route cells in a river channel (water to cross on a bridge even above sea level).</summary>
         private bool[] m_RouteRiver;
@@ -84,46 +86,66 @@ namespace RandomMap.Generation
         /// </summary>
         private float[] m_RouteHs;
 
-        // Routing flags read once per generation in PlanConnections.
-        private bool m_FRailValley, m_FRailTunnelCross, m_FRoadTunnelCross, m_FPillarFallback, m_FRouteLakes, m_FRouteFilled;
-        private bool m_FRouteWaterAvoid, m_FRoadBridgeCost, m_FRailBridgeLimit, m_FRoutePolish;
+        // Routing policies (permanent defaults since 2026-12-18 M1; legacy no-* switches retired to Flags.s_LegacyNoOps).
+        private const bool m_FRailValley = true, m_FRailTunnelCross = true, m_FRoadTunnelCross = true, m_FPillarFallback = true;
+        private const bool m_FRouteLakes = true, m_FRouteFilled = true;
+        private const bool m_FRouteWaterAvoid = true, m_FRoadBridgeCost = true, m_FRailBridgeLimit = true, m_FRoutePolish = true;
+
+        /// <summary>Stage-A water surface level (above sea) of actual admitted lakes on the route grid (float.MinValue: none).</summary>
+        private float[] m_RouteLakeLvl;
 
         private void PlanConnections()
         {
             int n = kRouteRes;
-            m_FRailValley = !m_Req.Flag(Flags.NoRailValleyCost);
-            m_FRailTunnelCross = !m_Req.Flag(Flags.NoRailTunnelCross);
-            m_FRoadTunnelCross = !m_Req.Flag(Flags.NoRoadTunnelCross);
-            m_FPillarFallback = !m_Req.Flag(Flags.NoPillarFallback);
-            m_FRouteLakes = !m_Req.Flag(Flags.NoRouteLakes);
-            m_FRouteFilled = !m_Req.Flag(Flags.NoRouteFilled);
-            m_FRouteWaterAvoid = !m_Req.Flag(Flags.NoRouteWaterAvoid);
-            m_FRoadBridgeCost = !m_Req.Flag(Flags.NoRoadBridgeCost);
-            m_FRailBridgeLimit = !m_Req.Flag(Flags.NoRailBridgeLimit);
-            m_FRoutePolish = !m_Req.Flag(Flags.NoRoutePolish);
-            m_RouteFillLvl = null;
-            m_RouteLakeLvl = null;
+            int f = kCtrlRes / n;
+            float sea = m_Req.m_SeaLevel;
             m_RouteH = new float[n * n];
             m_RouteRiver = new bool[n * n];
             m_RouteRiverNear = new bool[n * n];
+            m_RouteLake = new bool[n * n];
+            m_RouteWet = new bool[n * n];
+            m_RouteLakeLvl = new float[n * n];
+            m_RouteStart = new bool[n * n];
             System.Threading.Tasks.Parallel.For(0, n, z =>
             {
                 for (int x = 0; x < n; x++)
                 {
+                    int i = z * n + x;
                     float wx = -kHalf + (x + 0.5f) * kRouteCell, wz = -kHalf + (z + 0.5f) * kRouteCell;
-                    m_RouteH[z * n + x] = NaturalCtrlHeight(wx, wz);
-                    m_RouteRiver[z * n + x] = !float.IsNaN(RiverSurfaceAt(wx, wz, 30f));
-                    m_RouteRiverNear[z * n + x] = !m_RouteRiver[z * n + x] && !float.IsNaN(RiverSurfaceAt(wx, wz, 300f));
+                    float sumH = 0f;
+                    float maxLakeLvl = float.MinValue;
+                    bool isLake = false, isSea = false, isChannel = false;
+                    for (int dz = 0; dz < f; dz++)
+                    {
+                        int row = (z * f + dz) * kCtrlRes + x * f;
+                        for (int dx = 0; dx < f; dx++)
+                        {
+                            int ci = row + dx;
+                            float hAbs = m_Hydro[ci];
+                            sumH += hAbs - sea;
+                            if (m_IsSea[ci]) isSea = true;
+                            if (m_RiverBand[ci]) isChannel = true;
+                            else if (!m_IsSea[ci] && m_Surface[ci] > hAbs + 0.05f)
+                            {
+                                isLake = true;
+                                float lvl = m_Surface[ci] - sea;
+                                if (lvl > maxLakeLvl) maxLakeLvl = lvl;
+                            }
+                        }
+                    }
+                    m_RouteH[i] = sumH / (f * f);
+                    bool inCh = isChannel || !float.IsNaN(ChannelSurfaceAt(wx, wz, 14f));
+                    m_RouteRiver[i] = inCh;
+                    m_RouteRiverNear[i] = !inCh && !float.IsNaN(RiverSurfaceAt(wx, wz, 300f));
+                    m_RouteLake[i] = isLake;
+                    m_RouteWet[i] = isLake || isSea;
+                    m_RouteLakeLvl[i] = isLake ? maxLakeLvl : float.MinValue;
+                    m_RouteStart[i] = m_StartMask[CtrlIndexOfRouteCell(i)] > 0.5f;
                 }
             });
 
-            // Opt-in lake prediction / filled planning ground (Generation/RouteLakes.cs); before the smoothing so it sees the filled ground.
-            bool[] predictedLake = m_FRouteLakes || m_FRouteFilled || m_FRouteWaterAvoid ? PredictRouteLakes(m_FRouteFilled) : null;
             m_RouteHs = SmoothedRouteHeights();
-            float[] routeFilled = FloodRouteHeights();
-            m_RouteLake = RouteHollowsFrom(routeFilled, 2f);
-            m_RouteWet = RouteHollowsFrom(routeFilled, 0.3f);
-            ApplyLakeMasks(predictedLake);
+            BuildRouteGradient();
             m_RouteShore = FindShore(m_RouteWet);
 
             StyleParams p = m_P;
@@ -217,100 +239,124 @@ namespace RandomMap.Generation
         // A second rail half costing more than this per metre (about half tunnel) is dropped.
         private const float kMaxSecondStructure = 3f;
 
-        private float StepCost(PlannedKind kind, int a, int b, float dist)
+        /// <summary>Per-metre direction-independent cost at route cell b, or +inf if the kind cannot enter b.</summary>
+        private float NodePenaltyPerMetre(PlannedKind kind, int b)
         {
-            float ha = m_RouteH[a], hb = m_RouteH[b];
+            float hb = m_RouteH[b];
             bool water = hb < kRouteWaterH || m_RouteRiver[b];
-            float g = Math.Abs(hb - ha) / dist;
-            float extra = 0f;
-            if (m_Occupied != null && m_Occupied[b])
+            if (kind == PlannedKind.Ship)
             {
-                extra += dist * kStepOccupied;
+                if (hb > kShipDeepWater) return float.PositiveInfinity;
+                float sExtra = 0f;
+                if (m_Occupied != null && m_Occupied[b]) sExtra += kStepOccupied;
+                if (m_Avoid != null && m_Avoid[b]) sExtra += kStepAvoid;
+                if (m_RouteStart[b]) sExtra += kStepStart;
+                // Prefer deep water away from the shore.
+                return 1f + 20f / Math.Max(1f, -hb) + sExtra;
             }
-            if (m_Avoid != null && m_Avoid[b])
+            if (water && (kind == PlannedKind.Power || (kind == PlannedKind.Road && m_LandOnly)))
             {
-                extra += dist * kStepAvoid;
+                return float.PositiveInfinity;
             }
-            if (kind != PlannedKind.Road && m_StartMask[CtrlIndexOfRouteCell(b)] > 0.5f)
+            float nc = 1f;
+            if (m_Occupied != null && m_Occupied[b]) nc += kStepOccupied;
+            if (m_Avoid != null && m_Avoid[b]) nc += kStepAvoid;
+            if (kind != PlannedKind.Road && m_RouteStart[b]) nc += kStepStart;
+            if (m_RouteRiverNear[b])
             {
-                extra += dist * kStepStart;
+                nc += kind == PlannedKind.Power ? 2f : (m_FRouteWaterAvoid && kind == PlannedKind.Rail ? kWaRailBank : 4f);
             }
-            if (m_RouteRiverNear[b] && kind != PlannedKind.Ship)
+            if (m_RouteLake[b])
             {
-                float rnCost = kind == PlannedKind.Power ? 2f : (m_FRouteWaterAvoid && kind == PlannedKind.Rail ? kWaRailBank : 4f);
-                extra += dist * rnCost;
-            }
-            if (m_RouteLake[b] && kind != PlannedKind.Ship)
-            {
-                // Like water: a line through a future lake ends up on a long bridge or under it.
-                float lakeCost = m_FRouteWaterAvoid ? (kind == PlannedKind.Rail ? kWaRailLake : kWaOtherLake) : kStepLake;
-                extra += dist * lakeCost;
+                nc += m_FRouteWaterAvoid ? (kind == PlannedKind.Rail ? kWaRailLake : kWaOtherLake) : kStepLake;
             }
             if (m_RouteShore[b] && kind == PlannedKind.Rail)
             {
-                extra += dist * (m_FRouteWaterAvoid ? kWaRailShore : kStepShore);
+                nc += m_FRouteWaterAvoid ? kWaRailShore : kStepShore;
             }
+            if (kind == PlannedKind.Rail)
+            {
+                float bump = Math.Abs(hb - m_RouteHs[b]);
+                float bumpTerm = Math.Min(6f, 0.02f * bump * bump);
+                if (m_FRailValley && bump > 4f)
+                {
+                    bumpTerm = Math.Max(bumpTerm, Math.Min(kRvRailCap, kRvRailScale * BridgeCostPerMetre(bump)));
+                }
+                nc += bumpTerm;
+                if (water) nc += m_FRouteWaterAvoid ? kWaRailWater : kStepRailWater;
+            }
+            else if (kind == PlannedKind.Road)
+            {
+                if (m_LandShape != null)
+                {
+                    float bump = Math.Abs(hb - m_RouteHs[b]);
+                    nc += Math.Min(kLsRoadBumpCap, kLsRoadBumpK * bump * bump);
+                }
+                else if (m_FRoadBridgeCost)
+                {
+                    // Deep chasm penalty (> 12 m below smoothed land) steers avenues around 60-100 m gorges,
+                    // while a milder bump penalty (> 6 m) encourages following valley benches instead of slicing sharp spurs.
+                    float chasm = m_RouteHs[b] - hb;
+                    if (chasm > 12f)
+                    {
+                        float ex = chasm - 12f;
+                        nc += Math.Min(22f, 0.05f * ex * ex);
+                    }
+                    float bump = Math.Abs(hb - m_RouteHs[b]);
+                    if (bump > 6f)
+                    {
+                        float ex = bump - 6f;
+                        nc += Math.Min(12f, 0.03f * ex * ex);
+                    }
+                }
+                if (water) nc += m_FRouteWaterAvoid ? kWaRoadWater : kStepRoadWater;
+            }
+            return nc;
+        }
+
+        /// <summary>Reference single-edge 16-dir step cost (used by Preview routebench to verify Search bit-for-bit).</summary>
+        private float StepCost16(PlannedKind kind, int a, int b, int k)
+        {
+            float nb = NodePenaltyPerMetre(kind, b);
+            if (float.IsPositiveInfinity(nb)) return float.PositiveInfinity;
+            if (k >= 8)
+            {
+                float nm1 = NodePenaltyPerMetre(kind, a + kRouteM1Off[k]);
+                float nm2 = NodePenaltyPerMetre(kind, a + kRouteM2Off[k]);
+                if (float.IsPositiveInfinity(nm1) || float.IsPositiveInfinity(nm2)) return float.PositiveInfinity;
+                nb = 0.5f * nb + 0.25f * (nm1 + nm2);
+            }
+            float dist = kRouteDist[k], invDist = kRouteInvDist[k];
             switch (kind)
             {
                 case PlannedKind.Ship:
-                    if (hb > kShipDeepWater)
-                    {
-                        return float.PositiveInfinity;
-                    }
-                    // Prefer deep water away from the shore.
-                    return dist * (1f + 20f / Math.Max(1f, -hb)) + extra;
+                    return dist * nb;
                 case PlannedKind.Power:
-                    if (water)
-                    {
-                        return float.PositiveInfinity;
-                    }
-                    return dist * (1f + (g / 0.2f) * (g / 0.2f)) + extra;
+                {
+                    float g = Math.Abs(m_RouteH[b] - m_RouteH[a]) * invDist;
+                    float gr = g * 5f;
+                    return dist * (nb + gr * gr);
+                }
                 case PlannedKind.Rail:
                 {
-                    // Grade on the lie of the land, not cell to cell: otherwise every gully counts as a climb, and
-                    // the line winds along whatever is locally flat, mostly on bridges and in tunnels.
-                    float gs = Math.Abs(m_RouteHs[b] - m_RouteHs[a]) / dist;
-                    float bump = Math.Abs(m_RouteH[b] - m_RouteHs[b]);
-                    float across = CrossSlope(a, b);
-                    float bumpTerm = Math.Min(6f, 0.02f * bump * bump);
-                    if (m_FRailValley && bump > 4f)
-                    {
-                        // A bump over 4 m is a bridge or tunnel in the profile, so match OptimalProfile's bridge cost.
-                        bumpTerm = Math.Max(bumpTerm, Math.Min(kRvRailCap, kRvRailScale * BridgeCostPerMetre(bump)));
-                    }
-                    float cs = dist * (1f + 4f * (gs / kRailMaxGrade) * (gs / kRailMaxGrade) + bumpTerm
-                                       + Math.Min(6f, 25f * Math.Max(0f, across - 0.1f) * Math.Max(0f, across - 0.1f))) + extra;
-                    float rwCost = m_FRouteWaterAvoid ? kWaRailWater : kStepRailWater;
-                    return water ? cs + dist * rwCost : cs;
+                    float gs = Math.Abs(m_RouteHs[b] - m_RouteHs[a]) * invDist;
+                    float gr = gs * (1f / kRailMaxGrade);
+                    float across = Math.Abs(-m_RouteGx[b] * kRouteUz[k] + m_RouteGz[b] * kRouteUx[k]);
+                    float ac = across > 0.1f ? across - 0.1f : 0f;
+                    float acTerm = 25f * ac * ac;
+                    if (acTerm > 6f) acTerm = 6f;
+                    return dist * (nb + 4f * gr * gr + acTerm);
                 }
                 case PlannedKind.Road:
                 default:
                 {
-                    if (water && m_LandOnly)
-                    {
-                        return float.PositiveInfinity;
-                    }
-                    float c = dist * (1f + 3f * (g / 0.05f) * (g / 0.05f)) + extra;
-                    if (m_LandShape != null)
-                    {
-                        // Under stream-power land shaping, narrow cut gorges are bumps under the smoothed land; a road
-                        // pays for them like a railway so it crosses at shallow, narrow points.
-                        float bump = Math.Abs(m_RouteH[b] - m_RouteHs[b]);
-                        c += dist * Math.Min(kLsRoadBumpCap, kLsRoadBumpK * bump * bump);
-                    }
-                    else if (m_FRoadBridgeCost)
-                    {
-                        // Deep chasm penalty (> 12 m below smoothed land) steers avenues around 60-100 m gorges without
-                        // pushing them off gentle valleys.
-                        float chasm = m_RouteHs[b] - m_RouteH[b];
-                        if (chasm > 12f)
-                        {
-                            float ex = chasm - 12f;
-                            c += dist * Math.Min(22f, 0.05f * ex * ex);
-                        }
-                    }
-                    float rdWaterCost = m_FRouteWaterAvoid ? kWaRoadWater : kStepRoadWater;
-                    return water ? c + dist * rdWaterCost : c;
+                    float g = Math.Abs(m_RouteH[b] - m_RouteH[a]) * invDist;
+                    float gr = g * 20f;
+                    float across = Math.Abs(-m_RouteGx[b] * kRouteUz[k] + m_RouteGz[b] * kRouteUx[k]);
+                    float ac = across > 0.14f ? across - 0.14f : 0f;
+                    float acTerm = 18f * ac * ac;
+                    if (acTerm > 5f) acTerm = 5f;
+                    return dist * (nb + 3f * gr * gr + acTerm);
                 }
             }
         }
@@ -349,6 +395,7 @@ namespace RandomMap.Generation
         private float[] SmoothedRouteHeights()
         {
             int n = kRouteRes;
+            int blurR = Math.Max(1, (int)Math.Round(112f / kRouteCell));
             var h = new float[n * n];
             var tmp = new float[n * n];
             for (int i = 0; i < n * n; i++)
@@ -357,115 +404,95 @@ namespace RandomMap.Generation
             }
             for (int pass = 0; pass < 3; pass++)
             {
-                BoxBlur(h, tmp, n, 2, true);
-                BoxBlur(tmp, h, n, 2, false);
+                BoxBlur(h, tmp, n, blurR, true);
+                BoxBlur(tmp, h, n, blurR, false);
             }
             return h;
         }
 
-        /// <summary>Slope of the smoothed land across the step from a to b, at b.</summary>
-        private float CrossSlope(int a, int b)
+        /// <summary>Precomputes the smoothed terrain gradient (m/m) once per map for O(1) cross-slope in 16-dir Search.</summary>
+        private void BuildRouteGradient()
         {
             int n = kRouteRes;
-            int bx = b % n, bz = b / n;
-            int x0 = Math.Max(0, bx - 1), x1 = Math.Min(n - 1, bx + 1), z0 = Math.Max(0, bz - 1), z1 = Math.Min(n - 1, bz + 1);
-            float gx = (m_RouteHs[bz * n + x1] - m_RouteHs[bz * n + x0]) / ((x1 - x0) * kRouteCell);
-            float gz = (m_RouteHs[z1 * n + bx] - m_RouteHs[z0 * n + bx]) / ((z1 - z0) * kRouteCell);
-            float dx = bx - a % n, dz = bz - a / n;
-            float l = (float)Math.Sqrt(dx * dx + dz * dz);
-            return Math.Abs(-gx * dz + gz * dx) / l;
+            m_RouteGx = new float[n * n];
+            m_RouteGz = new float[n * n];
+            System.Threading.Tasks.Parallel.For(0, n, z =>
+            {
+                int z0 = Math.Max(0, z - 1), z1 = Math.Min(n - 1, z + 1);
+                float invDz = 1f / ((z1 - z0) * kRouteCell);
+                int row = z * n;
+                for (int x = 0; x < n; x++)
+                {
+                    int x0 = Math.Max(0, x - 1), x1 = Math.Min(n - 1, x + 1);
+                    m_RouteGx[row + x] = (m_RouteHs[row + x1] - m_RouteHs[row + x0]) / ((x1 - x0) * kRouteCell);
+                    m_RouteGz[row + x] = (m_RouteHs[z1 * n + x] - m_RouteHs[z0 * n + x]) * invDz;
+                }
+            });
         }
 
-        /// <summary>Dry, non-river cells within two cells of the sea or a hollow (see m_RouteShore).</summary>
+        /// <summary>Dry, non-river cells within ~112 m of the sea or a lake (separable dilation, O(N)).</summary>
         private bool[] FindShore(bool[] hollow)
         {
             int n = kRouteRes;
-            var shore = new bool[n * n];
-            for (int i = 0; i < n * n; i++)
+            int r = Math.Max(1, (int)Math.Round(112f / kRouteCell));
+            var hDil = new bool[n * n];
+            for (int z = 0; z < n; z++)
             {
-                if (m_RouteH[i] >= 0.5f && !hollow[i])
+                int row = z * n;
+                int lastWet = -r - 1;
+                for (int x = 0; x < n; x++)
                 {
-                    continue;
+                    int i = row + x;
+                    if (m_RouteH[i] < 0.5f || hollow[i]) lastWet = x;
+                    if (x - lastWet <= r) hDil[i] = true;
                 }
-                int cx = i % n, cz = i / n;
-                for (int dz = -2; dz <= 2; dz++)
+                lastWet = n + r;
+                for (int x = n - 1; x >= 0; x--)
                 {
-                    for (int dx = -2; dx <= 2; dx++)
-                    {
-                        int x = cx + dx, z = cz + dz;
-                        if (x < 0 || z < 0 || x >= n || z >= n)
-                        {
-                            continue;
-                        }
-                        int c = z * n + x;
-                        if (m_RouteH[c] >= 0.5f && !m_RouteRiver[c] && !m_RouteLake[c])
-                        {
-                            shore[c] = true;
-                        }
-                    }
+                    int i = row + x;
+                    if (m_RouteH[i] < 0.5f || hollow[i]) lastWet = x;
+                    if (lastWet - x <= r) hDil[i] = true;
+                }
+            }
+            var shore = new bool[n * n];
+            for (int x = 0; x < n; x++)
+            {
+                int lastWet = -r - 1;
+                for (int z = 0; z < n; z++)
+                {
+                    int i = z * n + x;
+                    if (hDil[i]) lastWet = z;
+                    if (z - lastWet <= r && m_RouteH[i] >= 0.5f && !m_RouteRiver[i] && !m_RouteLake[i]) shore[i] = true;
+                }
+                lastWet = n + r;
+                for (int z = n - 1; z >= 0; z--)
+                {
+                    int i = z * n + x;
+                    if (hDil[i]) lastWet = z;
+                    if (lastWet - z <= r && m_RouteH[i] >= 0.5f && !m_RouteRiver[i] && !m_RouteLake[i]) shore[i] = true;
                 }
             }
             return shore;
         }
 
-        /// <summary>
-        /// Priority flood of the route grid from the edge, the sea and the river: spill-filled height per cell (RTE-U2).
-        /// </summary>
-        private float[] FloodRouteHeights()
-        {
-            int n = kRouteRes;
-            var filled = new float[n * n];
-            var done = new bool[n * n];
-            var heap = new MinHeap(n * 8);
-            for (int i = 0; i < n * n; i++)
-            {
-                int x = i % n, z = i / n;
-                if (x == 0 || z == 0 || x == n - 1 || z == n - 1 || m_RouteH[i] < 0f || m_RouteRiver[i])
-                {
-                    filled[i] = m_RouteH[i];
-                    done[i] = true;
-                    heap.Push(m_RouteH[i], i);
-                }
-            }
-            ExpandRouteFlood(heap, filled, done);
-            return filled;
-        }
+        /// <summary>Stage-B planning ground (metres above sea): exact finished Stage-A control height (incl. erosion, creeks, pit-fill).</summary>
+        private float PlanGround(float x, float z) => NaturalCtrlHeight(x, z);
 
-        /// <summary>Priority-flood expansion loop over m_RouteH shared by FloodRouteHeights and PredictRouteLakes (RTE-U2).</summary>
-        private void ExpandRouteFlood(MinHeap heap, float[] filled, bool[] done)
+        /// <summary>Actual Stage-A lake surface (metres above sea) at (x, z), or float.MinValue when dry/sea/river.</summary>
+        private float RouteLakeLevelAt(float x, float z)
         {
-            int n = kRouteRes;
-            while (heap.Count > 0)
+            if (m_Surface == null || m_Hydro == null || m_IsSea == null)
             {
-                heap.Pop(out float level, out int c);
-                int cx = c % n, cz = c / n;
-                for (int k = 0; k < 8; k++)
-                {
-                    int nx = cx + kDx[k], nz = cz + kDz[k];
-                    if (nx < 0 || nz < 0 || nx >= n || nz >= n)
-                    {
-                        continue;
-                    }
-                    int nb = nz * n + nx;
-                    if (done[nb])
-                    {
-                        continue;
-                    }
-                    done[nb] = true;
-                    filled[nb] = Math.Max(m_RouteH[nb], level);
-                    heap.Push(filled[nb], nb);
-                }
+                return float.MinValue;
             }
-        }
-
-        private bool[] RouteHollowsFrom(float[] filled, float minDepth)
-        {
-            var hollow = new bool[filled.Length];
-            for (int i = 0; i < filled.Length; i++)
+            int cx = Clamp((int)((x + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
+            int cz = Clamp((int)((z + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
+            int ci = cz * kCtrlRes + cx;
+            if (!m_IsSea[ci] && !m_RiverBand[ci] && m_Surface[ci] > m_Hydro[ci] + 0.05f)
             {
-                hollow[i] = filled[i] - m_RouteH[i] >= minDepth;
+                return m_Surface[ci] - m_Req.m_SeaLevel;
             }
-            return hollow;
+            return float.MinValue;
         }
 
         private static int CtrlIndexOfRouteCell(int c)
@@ -474,10 +501,11 @@ namespace RandomMap.Generation
             return (c / kRouteRes * f + f / 2) * kCtrlRes + c % kRouteRes * f + f / 2;
         }
 
-        /// <summary>Marks the route cells within ~110 m of a planned net as taken.</summary>
+        /// <summary>Marks the route cells within ~112 m of a planned net as taken.</summary>
         private void Occupy(PlannedNet net)
         {
             int n = kRouteRes;
+            int r = Math.Max(1, (int)Math.Round(112f / kRouteCell));
             if (m_Occupied == null)
             {
                 m_Occupied = new bool[n * n];
@@ -486,9 +514,9 @@ namespace RandomMap.Generation
             {
                 int c = Cell(net.m_X[i], net.m_Z[i]);
                 int cx = c % n, cz = c / n;
-                for (int dz = -2; dz <= 2; dz++)
+                for (int dz = -r; dz <= r; dz++)
                 {
-                    for (int dx = -2; dx <= 2; dx++)
+                    for (int dx = -r; dx <= r; dx++)
                     {
                         int x = cx + dx, z = cz + dz;
                         if (x >= 0 && z >= 0 && x < n && z < n)
@@ -530,50 +558,6 @@ namespace RandomMap.Generation
             int noAnchor = -1;
             RemoveLoops(cells, ref noAnchor);
             return BuildNet(PlannedKind.Road, cells, toEdge: true, startAtGrade: true);
-        }
-
-        /// <summary>Adds the predicted lakes and the head / terminal lakes to the hollows, then clears the starting tiles (the hydrology fills them).</summary>
-        private void ApplyLakeMasks(bool[] predictedLake)
-        {
-            int n = kRouteRes;
-            if (predictedLake != null)
-            {
-                for (int i = 0; i < n * n; i++)
-                {
-                    if (predictedLake[i])
-                    {
-                        m_RouteLake[i] = true;
-                        m_RouteWet[i] = true;
-                    }
-                }
-            }
-            if (m_HlMask != null || m_TlMask != null)
-            {
-                // The head lake: everything under its set water level, not only the deep hollow (a road across its
-                // shallow end held it down).
-                for (int i = 0; i < n * n; i++)
-                {
-                    float wx = -kHalf + (i % n + 0.5f) * kRouteCell, wz = -kHalf + (i / n + 0.5f) * kRouteCell;
-                    if (InHeadLake(wx, wz, m_RouteH[i]) || InTerminalLake(wx, wz, m_RouteH[i]))
-                    {
-                        m_RouteLake[i] = true;
-                        m_RouteWet[i] = true;
-                    }
-                }
-            }
-            // No lake forms on the starting tiles (the hydrology fills them), so they do not count as hollows.
-            for (int i = 0; i < n * n; i++)
-            {
-                if (m_StartMask[CtrlIndexOfRouteCell(i)] > 0.5f)
-                {
-                    m_RouteLake[i] = false;
-                    m_RouteWet[i] = false;
-                    if (m_RouteLakeLvl != null)
-                    {
-                        m_RouteLakeLvl[i] = float.MinValue;
-                    }
-                }
-            }
         }
 
         /// <summary>Cheapest route from source to any usable edge cell (optionally not on avoidSide).</summary>
@@ -667,14 +651,15 @@ namespace RandomMap.Generation
         /// <summary>Whether an edge cell may take this kind's outside connection.</summary>
         private bool EdgeUsable(PlannedKind kind, int i)
         {
-            if (kind != PlannedKind.Ship && (m_RouteH[i] < 1f || NearWet(i, 2)))
+            int rWet = Math.Max(1, (int)Math.Round(112f / kRouteCell));
+            int rOcc = Math.Max(1, (int)Math.Round(224f / kRouteCell));
+            if (kind != PlannedKind.Ship && (m_RouteH[i] < 1f || NearWet(i, rWet)))
             {
-                // Not out over water: an edge beside a future lake or the river put the connection in it (the edge cell
-                // itself drains, so it never counts as a hollow).
+                // Not out over water: an edge beside a lake or the river puts the connection in it.
                 return false;
             }
             // A railway not out through the avenue's gap (both left at the same point, the rail piers on the road).
-            return kind != PlannedKind.Rail || !NearOccupied(i, 4);
+            return kind != PlannedKind.Rail || !NearOccupied(i, rOcc);
         }
 
         /// <summary>
@@ -709,7 +694,7 @@ namespace RandomMap.Generation
 #endif
             // Settles cells until the six picks (the cheapest usable preferred edges, 1 km apart) are final; cost[] and parent[] are
             // valid for settled cells only, which is all the picks and their paths use.
-            var stop = new RouteStop(this, RouteStop.Mode.GreedyEdges, kind, preferred);
+            var stop = new RouteStop(this, RouteStop.Mode.GreedyEdges, kind, preferred, source);
             Search(kind, source, sc, edgeCosts ?? EdgeCostsFor(kind), stop);
             float[] cost = sc.m_Cost;
             int[] parent = sc.m_Parent;
@@ -726,6 +711,8 @@ namespace RandomMap.Generation
             foreach (int e in picked)
             {
                 List<int> cells = Backtrack(parent, e);
+                int noAnchor = -1;
+                RemoveLoops(cells, ref noAnchor);
                 float waterRun = LongestWaterRun(cells);
                 if (waterRun > kMaxWaterRun)
                 {
@@ -745,6 +732,12 @@ namespace RandomMap.Generation
                     continue;
                 }
                 SnapToEdge(xs, zs, xs.Count - 1, Side(e));
+                // Collapse grid staircases and tight switchbacks (matching BuildNet) in <0.1 ms before OptimalProfile
+                // so PlanToEdge sees the true post-smoothing climb length and bridge height instead of a 16 km zig-zag.
+                bool isRail = kind == PlannedKind.Rail;
+                Simplify(xs, zs, 45f);
+                MergeTightCorners(xs, zs, isRail ? 300f : 60f, isRail);
+                CutPolylineLoops(xs, zs);
                 var along = new float[xs.Count];
                 for (int i = 1; i < xs.Count; i++)
                 {
@@ -756,7 +749,7 @@ namespace RandomMap.Generation
                 {
                     total += (waterRun - kEdgeWaterFree) * kEdgeWaterPenalty;
                 }
-                if (m_FRailBridgeLimit && kind == PlannedKind.Rail && !float.IsPositiveInfinity(pc))
+                if (m_FRailBridgeLimit && (kind == PlannedKind.Rail || kind == PlannedKind.Road) && !float.IsPositiveInfinity(pc))
                 {
                     float brLen = 0f, maxBr = 0f;
                     for (int i = 0; i < xs.Count; i++)
@@ -886,8 +879,8 @@ namespace RandomMap.Generation
             float firstStructure = float.PositiveInfinity, firstScore = float.PositiveInfinity;
             List<int> first = null;
             // All candidates see the same read-only route state (m_Avoid unset, m_Occupied unchanged), so they share one
-            // edge-cost array and run in parallel; per-candidate logs are flushed in candidate order for deterministic output.
-            float[] railEdgeCosts = ComputeEdgeCosts(PlannedKind.Rail);
+            // node-cost array and run in parallel; per-candidate logs are flushed in candidate order for deterministic output.
+            float[] railEdgeCosts = ComputeNodeCosts(PlannedKind.Rail);
             List<int> candidates = ViaCandidates(ax, az);
             int nc = candidates.Count;
             var halves = new List<int>[nc];
@@ -971,17 +964,17 @@ namespace RandomMap.Generation
             {
                 cells.Add(second[i]);
             }
-            int removed = RemoveLoops(cells, ref viaIndex);
-            if (removed > 20)
+            float removedLen = RemoveLoops(cells, ref viaIndex, out int removed);
+            if (removedLen > 1100f)
             {
                 // The second half retraced the first for over a kilometre before turning off, leaving a tight U-turn:
                 // there is no way out on the other side.
-                Log($"railway: no second outside connection, the way out the other side retraces the first for {removed} cells");
+                Log($"railway: no second outside connection, the way out the other side retraces the first for {removedLen:F0} m");
                 return BuildNet(PlannedKind.Rail, first, toEdge: true, startAtGrade: true, crossing: road);
             }
             if (removed > 0)
             {
-                Log($"railway: cut out {removed} cells where the line came back to itself");
+                Log($"railway: cut out {removed} cells ({removedLen:F0} m) where the line came back to itself");
             }
             PlannedNet both = BuildNet(PlannedKind.Rail, cells, toEdge: true, fromEdge: true, anchor: viaIndex, crossing: road);
             if (m_FRoutePolish && both != null)
@@ -1045,18 +1038,20 @@ namespace RandomMap.Generation
             float lx = lead % n - vxi, lz = lead / n - vzi;
             float ll = Math.Max(1f, (float)Math.Sqrt(lx * lx + lz * lz));
             int reach = (int)(700f / kRouteCell);
+            float minDl = 112f / kRouteCell;
             for (int z = Math.Max(0, vzi - reach); z <= Math.Min(n - 1, vzi + reach); z++)
             {
                 for (int x = Math.Max(0, vxi - reach); x <= Math.Min(n - 1, vxi + reach); x++)
                 {
                     float dx = x - vxi, dz = z - vzi;
                     float dl = (float)Math.Sqrt(dx * dx + dz * dz);
-                    if (dl >= 2f && dl <= reach && (dx * lx + dz * lz) / (dl * ll) > 0.3f)
+                    if (dl >= minDl && dl <= reach && (dx * lx + dz * lz) / (dl * ll) > 0.3f)
                     {
                         avoid[z * n + x] = true;
                     }
                 }
             }
+            int pad = Math.Max(1, (int)Math.Round(168f / kRouteCell));
             foreach (int c in first)
             {
                 int cx = c % n, cz = c / n;
@@ -1064,9 +1059,9 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                for (int dz = -3; dz <= 3; dz++)
+                for (int dz = -pad; dz <= pad; dz++)
                 {
-                    for (int dx = -3; dx <= 3; dx++)
+                    for (int dx = -pad; dx <= pad; dx++)
                     {
                         int x = cx + dx, z = cz + dz;
                         if (x >= 0 && z >= 0 && x < n && z < n)
@@ -1092,7 +1087,8 @@ namespace RandomMap.Generation
                 if (isWater)
                 {
                     int p = cells[i - 1];
-                    run += (p % n != c % n && p / n != c / n ? kDiag3 : 1f) * kRouteCell;
+                    int dx = c % n - p % n, dz = c / n - p / n;
+                    run += (float)Math.Sqrt(dx * dx + dz * dz) * kRouteCell;
                     worst = Math.Max(worst, run);
                 }
                 else
@@ -1142,12 +1138,12 @@ namespace RandomMap.Generation
                 for (float off = m_SiteR + 300f; off <= m_SiteR + 900f; off += 150f)
                 {
                     float x = m_SiteX + dx * off, z = m_SiteZ + dz * off;
-                    if (Math.Abs(x) > kHalf - 2f * kRouteCell || Math.Abs(z) > kHalf - 2f * kRouteCell)
+                    if (Math.Abs(x) > kHalf - 112f || Math.Abs(z) > kHalf - 112f)
                     {
                         continue;
                     }
                     int c = Cell(x, z);
-                    if (m_RouteH[c] < 1f || NearWet(c, 1))
+                    if (m_RouteH[c] < 1f || NearWet(c, Math.Max(1, (int)Math.Round(56f / kRouteCell))))
                     {
                         continue;
                     }

@@ -104,12 +104,6 @@ namespace RandomMap.Generation
         private float[] m_ValleyF, m_ValleyG;
 
         /// <summary>
-        /// For TrendBesideRiver: how much the land beside the river is held at the floodplain (1 within 150 m, 0 from
-        /// 450 m), and that weight times the floodplain level.
-        /// </summary>
-        private float[] m_BankW, m_BankWL;
-
-        /// <summary>
         /// The river's water level as a smooth field (weight, weight times level; exact near the channel, blurred
         /// beyond) for the outer bank cut. Taking the nearest segment's level stepped inside tight bends.
         /// </summary>
@@ -129,14 +123,16 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Terrain first, then the river. The natural terrain of the whole world is drained (priority flood to the
-        /// world edge and sea), a stream is picked, and the river follows it from where it gathers enough water to the
-        /// sea, or without sea to a sea-level mouth just inside the edge (the game's sea is the only drain). The water
-        /// lies 4 m under the land, never rises downstream and climbs at most 1-3 %. Springs start where the stream
-        /// leaves the hills.
+        /// Computes whole-world natural drainage once on the 1024×1024 (56 m) trace grid: natural heights m_TrH,
+        /// sea mask m_TrIsSea, downhill parent m_TrParent, and flow accumulation m_TrAcc. Shared by TraceRiver
+        /// and BuildWaterNetwork so coastal/lake creeks obey the exact same drainage tree even when River = None.
         /// </summary>
-        private void TraceRiver()
+        private void EnsureWorldDrainage()
         {
+            if (m_TrParent != null)
+            {
+                return;
+            }
             int n = kTraceRes;
             int cells = n * n;
             float half = GenRequest.kWorldHalf;
@@ -180,8 +176,8 @@ namespace RandomMap.Generation
                 }
             }
 
-            // Drain the natural terrain; the starting area is chosen afterwards, off the river. If the base map's start
-            // is kept (its roads lead there), a 40 m mound over it (drainage only) sends streams round it.
+            // Drain the natural terrain; the starting area is chosen afterwards, off the river. If a fixed start is
+            // requested (legacy tests), a 40 m drainage-only mound sends streams round it.
             StyleParams p = m_P;
             float[] hd = h;
             if (!m_Req.m_ChooseStart)
@@ -205,11 +201,31 @@ namespace RandomMap.Generation
 #if FLOOD_BENCH
             CaptureBreach("trace", hd, n, false);
 #endif
-            BreachFlood(hd, n, false, !m_Req.Flag(Flags.NoBucketFlood), out int[] parent, out int[] acc);
-            // Kept for the tributaries (Tributaries.cs).
+            BreachFlood(hd, n, false, true, out int[] parent, out int[] acc);
             m_TrParent = parent;
             m_TrAcc = acc;
             m_TrH = h;
+            m_TrIsSea = isSea;
+        }
+
+        /// <summary>
+        /// Terrain first, then the river. The natural terrain of the whole world is drained (priority flood to the
+        /// world edge and sea), a stream is picked, and the river follows it from where it gathers enough water to the
+        /// sea, or without sea to a sea-level mouth just inside the edge (the game's sea is the only drain). The water
+        /// lies 4 m under the land, never rises downstream and climbs at most 1-3 %. Springs start where the stream
+        /// leaves the hills.
+        /// </summary>
+        private void TraceRiver()
+        {
+            EnsureWorldDrainage();
+            int n = kTraceRes;
+            int cells = n * n;
+            float half = GenRequest.kWorldHalf;
+            StyleParams p = m_P;
+            float[] h = m_TrH;
+            bool[] isSea = m_TrIsSea;
+            int[] parent = m_TrParent;
+            int[] acc = m_TrAcc;
 
             // Pick the river from all streams that leave the map or reach the sea, weighted towards big streams and
             // long runs across the map. 60 % of mountain maps and 35 % of others favour one rising on the map.
@@ -354,7 +370,7 @@ namespace RandomMap.Generation
                             continue;
                         }
                         fallback *= 1e-6;
-                        int hi = !m_Req.Flag(Flags.NoSpringHighPick) ? ChooseSpringHigh(path, h, path.IndexOf(exits[e]), springHigh, isSea) : -1;
+                        int hi = ChooseSpringHigh(path, h, path.IndexOf(exits[e]), springHigh, isSea);
                         if (hi >= 0)
                         {
                             // spring-high-pick: no point passed every spring test, so the one under the highest ground
@@ -385,7 +401,7 @@ namespace RandomMap.Generation
                     {
                         path = shorter;
                     }
-                    else if (!m_Req.Flag(Flags.NoSpringHighPick) && !InMap(-half + (path[0] % n + 0.5f) * kTraceCell, -half + (path[0] / n + 0.5f) * kTraceCell, 1000f))
+                    else if (!InMap(-half + (path[0] % n + 0.5f) * kTraceCell, -half + (path[0] / n + 0.5f) * kTraceCell, 1000f))
                     {
                         // spring-high-pick: the stream's top lies within 1 km of the map edge. A river that begins there
                         // reads as a spring without high ground; it flows in from beyond the edge instead (straight
@@ -690,14 +706,14 @@ namespace RandomMap.Generation
             // lake and its segment field rebuilt. The valley fields stay, so the valley runs on into the lake bed.
             m_TlMask = null;
             m_RvIntoLake = false;
-            if ((!m_RvSpring || (p.m_RiverIntoLake == 1 && !m_Req.Flag(Flags.NoTlShortRivers))) && (p.m_RiverIntoLake == 1 || p.m_RiverIntoLake < 0 && new Rng(m_Req.m_Seed ^ 0x6C1E2B).NextFloat() < 0.35f))
+            if ((!m_RvSpring || p.m_RiverIntoLake == 1) && (p.m_RiverIntoLake == 1 || p.m_RiverIntoLake < 0 && new Rng(m_Req.m_Seed ^ 0x6C1E2B).NextFloat() < 0.35f))
             {
                 m_RvIntoLake = TryTerminalLake();
                 if (m_RvIntoLake)
                 {
                     BuildRiverField();
                 }
-                else if (p.m_RiverIntoLake == 1 && !digLake && !m_RvHollowHead && !m_RvLakeHead && !m_Req.Flag(Flags.NoTlShortRivers))
+                else if (p.m_RiverIntoLake == 1 && !digLake && !m_RvHollowHead && !m_RvLakeHead)
                 {
                     // A lake was asked for and the river picked has none (a short or deeply cut course has no valley
                     // floor wide enough): try the other streams, the heaviest first, up to three, on the same terms. Only
@@ -743,7 +759,6 @@ namespace RandomMap.Generation
                 // evaluate each candidate on uncarved terrain instead of the earlier attempt's valley.
                 m_RvField = null;
                 m_ValleyF = m_ValleyG = null;
-                m_BankW = m_BankWL = null;
                 m_RaiseW = m_RaiseWL = null;
                 m_SurfW = m_SurfWL = m_SurfWW = m_SurfWH = m_SurfWG = null;
                 m_TlMask = m_TlDeep = m_TlDam = null;

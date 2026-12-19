@@ -55,7 +55,7 @@ namespace RandomMap.Generation
             {
                 li--;
             }
-            bool edgeBend = !m_Req.Flag(Flags.NoRiverEdgeBend);
+            const bool edgeBend = true;
             bool[] clamped = edgeBend ? new bool[xs.Count] : null;
             bool anyClamped = false;
             for (int i = fi + 1; i < li; i++)
@@ -139,11 +139,13 @@ namespace RandomMap.Generation
                 Chaikin(xs, zs);
             }
             Resample(xs, zs, 50f);
-            if (m_Req.Flag(Flags.MeanderNew))
+            float neckClear = Clamp(2.1f * m_P.m_RiverHalfWidth, 125f, 185f);
+            int preLoops = PruneChannelLoopsAndSpurs(xs, zs, neckClear, 180f, 50f);
+            if (preLoops > 0)
             {
-                Meander(xs, zs, h, path, acc, isSea);
+                LimitBends(xs, zs, 80f);
             }
-            else if (!m_Req.Flag(Flags.NoFloodplainMeanders))
+            if (!m_Req.Flag(Flags.NoFloodplainMeanders))
             {
                 FloodplainMeander(xs, zs, h, path, acc, isSea);
             }
@@ -153,6 +155,11 @@ namespace RandomMap.Generation
             }
             Resample(xs, zs, 50f);
             SnapToValleyFloor(xs, zs);
+            int postLoops = PruneChannelLoopsAndSpurs(xs, zs, neckClear, 180f, 50f);
+            if (preLoops + postLoops > 0)
+            {
+                Log($"river: cut out {preLoops + postLoops} self-fold loop/spur(s)");
+            }
             LimitBends(xs, zs, kMinBendRadius);
             ClampRiverLineInsideEdge(xs, zs);
             // Drop leading points heading more than 80 degrees off the first kilometre's direction (the top of the
@@ -305,15 +312,14 @@ namespace RandomMap.Generation
             FillLimitedSurface(target, entryAt, fillEnd, surf);
             float[] preGrade = toSea ? (float[])surf.Clone() : null;
             float exitOwn = surf[fillEnd];
-            bool exitLimit = highExit && m_Req.Flag(Flags.ExitOwnLevel);
-            bool exitLimitSea = highExit && !exitLimit && !m_Req.Flag(Flags.NoExitOwnLevelNarrow);
-            float exitDrop = exitLimit || exitLimitSea ? kExitDropMax : float.PositiveInfinity;
+            bool exitLimitSea = highExit;
+            float exitDrop = exitLimitSea ? kExitDropMax : float.PositiveInfinity;
             float exitWanted = GradeSurface(along, surf, entryAt, fillEnd, highExit ? float.NaN : 0f, exitDrop, exitLimitSea);
             if (highExit && (exitWanted < 0f || exitOwn - exitWanted > kExitDropMax))
             {
                 Log($"river: minimum grade asks for an exit at {exitWanted:F1} m (own level {exitOwn:F1} m), set to {surf[fillEnd]:F1} m");
             }
-            if (toSea && !m_Req.Flag(Flags.NoMouthLift))
+            if (toSea)
             {
                 // A river entering the sea falls at least kRiverMinGrade too (the hull ended flat above the mouth: long
                 // dead-water reaches), without rising over the water it had before grading.
@@ -351,7 +357,7 @@ namespace RandomMap.Generation
             // 12 m lower (8 m and no channel line with no-bank-cap-line), then never rising downstream again.
             int capped = 0;
             float cappedMax = 0f;
-            bool capLine = !m_Req.Flag(Flags.NoBankCapLine);
+            const bool capLine = true;
             float capDrop = capLine ? 12f : 8f;
             for (int i = entryAt + 1; i + 1 < Math.Min(m, fillEnd + 1); i++)
             {

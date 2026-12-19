@@ -21,8 +21,8 @@ namespace RandomMap.Systems
 
         // A water source needs at least this much water over the ground to hold its level; a cell counts as wet
         // (in the prefill textures) when its water is deeper than the second value.
-        private const float kMinSourceDepth = 0.5f;
-        private const float kMinWaterDepth = 0.05f;
+        private const float kMinSourceDepth = Cs2Contract.kMinSourceDepth;
+        private const float kMinWaterDepth = Cs2Contract.kMinWaterDepth;
 
         /// <summary>
         /// Empties the base map's water (it is stored as depth, so its lakes would pour over the new

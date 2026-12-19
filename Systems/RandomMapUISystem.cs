@@ -60,7 +60,6 @@ namespace RandomMap.Systems
             public float Hilliness;
             public float WaterAmount;
             public float ResourceAmount;
-            public bool OwnConnections;
             public int Seed;
         }
 
@@ -229,7 +228,7 @@ namespace RandomMap.Systems
             int hills = Pct(s.Hilliness);
             int water = Pct(s.WaterAmount);
             int res = Pct(s.ResourceAmount);
-            return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{res}|{s.OwnConnections}|{seed}";
+            return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{res}|{seed}";
         }
 
         private string BuildState()
@@ -265,7 +264,7 @@ namespace RandomMap.Systems
                 WaterAmount = s.WaterAmount,
                 ResourceAmount = s.ResourceAmount,
                 ForestAmount = s.ForestAmount,
-                OwnConnections = s.OwnConnections,
+                OwnConnections = true,
                 Seed = seed,
                 BaseMap = s.BaseMap,
             });
@@ -330,7 +329,6 @@ namespace RandomMap.Systems
                 sb.Append('}');
             }
             sb.Append("],");
-            sb.Append("\"own\":").Append(s.OwnConnections ? "true" : "false").Append(',');
 #if DEV_BUILD
             sb.Append("\"devBuild\":true");
 #else
@@ -365,7 +363,6 @@ namespace RandomMap.Systems
                 Hilliness = s.Hilliness,
                 WaterAmount = s.WaterAmount,
                 ResourceAmount = s.ResourceAmount,
-                OwnConnections = s.OwnConnections,
                 Seed = seed,
             };
 
@@ -444,8 +441,8 @@ namespace RandomMap.Systems
                     m_Resolution = 1024,
                     m_WorldResolution = 0,
                     m_TreeTarget = 0,
-                    m_OwnConnections = spec.OwnConnections,
-                    m_ChooseStart = spec.OwnConnections,
+                    m_OwnConnections = true,
+                    m_ChooseStart = true,
                     m_StartTileCount = 9,
                 };
                 req.SetFlag(Flags.NoProceduralRocks);
@@ -645,7 +642,6 @@ namespace RandomMap.Systems
                             s.WaterAmount = d.WaterAmount;
                             s.ResourceAmount = d.ResourceAmount;
                             s.ForestAmount = d.ForestAmount;
-                            s.OwnConnections = d.OwnConnections;
                             s.BaseMap = string.IsNullOrEmpty(d.BaseMap) ? RandomMapSetting.kAnyBaseMap : d.BaseMap;
                             s.Seed = d.Seed.ToString(ci);
                             m_CodeFeedback = "Applied";
@@ -678,9 +674,6 @@ namespace RandomMap.Systems
                         break;
                     case "streams":
                         if (Enum.TryParse(value, out StreamChoice streams)) s.Streams = streams;
-                        break;
-                    case "own":
-                        s.OwnConnections = value == "true";
                         break;
                     default:
                         Mod.Log.Warn($"map generator panel: unknown setting '{key}'");

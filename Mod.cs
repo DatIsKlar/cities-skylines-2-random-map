@@ -46,7 +46,6 @@ namespace RandomMap
             Log.Info($"  water     : {Settings.WaterAmount:P0}");
             Log.Info($"  resources : {Settings.ResourceAmount:P0}");
             Log.Info($"  forest    : {Settings.ForestAmount:P0}");
-            Log.Info($"  own conns : {Settings.OwnConnections}");
             Log.Info($"  last map  : {Settings.LastMap}");
 
             // After every vanilla system of the phase, so the base map is fully deserialised.

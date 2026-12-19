@@ -443,23 +443,9 @@ namespace RandomMap.Generation
                 // Both endpoints must be elevated: a 1->0 abutment segment stays Ground so terrain meets the bridge end cleanly
                 // instead of carving an 8 m cap pit under the landing (D20 tested: worsened road/rail bridges and dug below sea).
                 else if (net.m_Mode[i] == 1 && net.m_Mode[i + 1] == 1) kind = ConstraintKind.Elevated;
-                else if (e < -11.5f) kind = ConstraintKind.Tunnel;
-                else if (net.m_Mode[i] == -1 || net.m_Mode[i + 1] == -1)
-                {
-                    float groundHere = 0.5f * (net.m_Y[i] + net.m_Y[i + 1]) - m_Req.m_SeaLevel - e;
-                    if (groundHere < 6f && 0.5f * (net.m_Y[i] + net.m_Y[i + 1]) < m_Req.m_SeaLevel + 1f)
-                    {
-                        // A cutting below sea level by the shore would flood: make it a tunnel with 8 m of ground over
-                        // it. Threshold 6 m, since the planning ground is higher than the final shore.
-                        kind = ConstraintKind.Tunnel;
-                        cover = 8f;
-                    }
-                    else
-                    {
-                        // Shallow cut: the game makes its own trench; only the lake planner needs to know.
-                        kind = ConstraintKind.Cut;
-                    }
-                }
+                // Land tunnels rely solely on existing Stage-A rock cover (<= -12 m, ZERO terrain lifting; cover stays 0).
+                else if (e <= Cs2Contract.kTunnelThreshold) kind = ConstraintKind.Tunnel;
+                else if (net.m_Mode[i] == -1 || net.m_Mode[i + 1] == -1) kind = ConstraintKind.Cut;
                 else kind = ConstraintKind.Ground;
                 if (kind == ConstraintKind.Tunnel)
                 {

@@ -75,18 +75,10 @@ namespace RandomMap
 
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.BaseMap)), "Base map" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.BaseMap)),
-                    "The default map a random map is built on. Its climate, starting tiles and air connections are " +
-                    "kept (and its other connections too, if \"Build own connections\" is off). " +
-                    "\"Any\" picks one at random (from the seed)." },
+                    "The default map a random map is built on. Its climate (when Region is Base map), air connections, " +
+                    "and resource budget are kept; terrain, water, starting tiles, and road/rail/ship/power connections " +
+                    "are generated fresh for the new landscape. \"Any\" picks one at random (from the seed)." },
                 { m_Setting.GetOptionLabelLocaleID("AnyBaseMap"), "Any (random)" },
-
-                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.OwnConnections)), "Build own connections" },
-                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.OwnConnections)),
-                    "On: the base map's highways, railways, ship lanes and power lines are removed and the map gets " +
-                    "its own, laid out for the new terrain: a four-lane highway into the starting area, a railway past it, a " +
-                    "ship lane to the coast (sea maps) and a power line. Islands get a highway tunnel under the sea " +
-                    "instead of the railway and power line. Air connections are always the base map's. " +
-                    "Off: the base map's connections are kept and the terrain is fitted around them." },
 
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Streams)), "Streams" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Streams)),
