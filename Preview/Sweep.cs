@@ -269,7 +269,7 @@ internal static partial class Sweep
                     res = TerrainGenerator.Generate(req);
                     long genMs = (Stopwatch.GetTimestamp() - g0) * 1000 / Stopwatch.Frequency;
                     var metrics = new Dictionary<string, double>();
-                    HeadCut(mapSpec, constraints, req, res, metrics); // generates the map a second time
+                    HeadCut(res, metrics);
                     List<NetStat> netStats = Stats(res);
                     entry = new SweepCache.Entry { GenMs = genMs, Recipe = res.m_Recipe, Nets = netStats, Summary = SummaryLines(res, req.m_SeaLevel) };
                     // Metric only (never a finding): the worst creek head step, % fall over 50 m within 300 m of a spring; empty without creeks.
@@ -486,17 +486,11 @@ internal static partial class Sweep
         return list;
     }
 
-    /// <summary>Head-cut metric (metric only, never a finding): C1b (long bluff fade) is the default since 2026-12-09, so the same map
-    /// is generated once more with flag no-bluff-fade-long (the old behaviour, everything else as in the map) and the extra cut within
-    /// 300 m of the spring is measured on a 50 m grid: head_cut_m = deepest (old-behaviour height minus current height), head_cut_m3 = the
-    /// summed extra cut as volume. Same numbers as the pre-default metric (which compared flag on against flag off). 0 / 0 when the map
-    /// itself already has no-bluff-fade-long set (nothing to compare), empty on a map without a spring inside the map. Costs one more
-    /// generation per map with a spring.</summary>
-    private static void HeadCut(MapSpec mapSpec, string constraints, GenRequest req, GenResult res, Dictionary<string, double> metrics)
+    /// <summary>Legacy head-cut TSV metric columns (kept populated as 0/0 for compare.py column compatibility).</summary>
+    private static void HeadCut(GenResult res, Dictionary<string, double> metrics)
     {
         bool springHere = res.m_RiverLineX != null && res.m_RiverLineX.Length > 1 && Math.Abs(res.m_RiverLineX[0]) < kHalf - 500f && Math.Abs(res.m_RiverLineZ[0]) < kHalf - 500f;
         if (!springHere) { return; }
-        // Legacy no-bluff-fade-long comparison retired in M1 (long fade is permanent); keep TSV columns populated.
         metrics["head_cut_m"] = 0;
         metrics["head_cut_m3"] = 0;
     }
@@ -1772,8 +1766,9 @@ internal static partial class Sweep
                 int sz0 = Math.Clamp((int)((sz + kHalf) / hcell), 0, hn - 1);
                 int startC = sz0 * hn + sx0;
                 float sfc0 = res.m_WaterSurface[startC];
+                float targetSurf = sea + ck.m_Surf[0];
                 int offChanCells = 0;
-                if (sfc0 > Program.SamplePublic(res, sx, sz) + 0.25f)
+                if (sfc0 > Program.SamplePublic(res, sx, sz) + 0.25f && Math.Abs(sfc0 - sea) >= 0.05f && Math.Abs(sfc0 - targetSurf) <= 2.5f)
                 {
                     int radC = (int)Math.Ceiling(600f / hcell);
                     int xMin = Math.Max(0, sx0 - radC), xMax = Math.Min(hn - 1, sx0 + radC);
@@ -1804,7 +1799,7 @@ internal static partial class Sweep
                                 if (vis[vi]) continue;
                                 int nb = nz * hn + nx;
                                 float ns = res.m_WaterSurface[nb];
-                                if (ns > -1e5f && Math.Abs(ns - sfc0) <= 2.5f)
+                                if (ns > -1e5f && Math.Abs(ns - sea) >= 0.05f && Math.Abs(ns - sfc0) <= 1.25f)
                                 {
                                     float nwx = -kHalf + (nx + 0.5f) * hcell, nwz = -kHalf + (nz + 0.5f) * hcell;
                                     if (ns > Program.SamplePublic(res, nwx, nwz) + 0.25f)
@@ -2038,6 +2033,7 @@ internal static partial class Sweep
                         compCells.Add(c);
                         if (onCreek[c]) touchesCreek = true;
                         int qx = c % n, qz = c / n;
+                        float curSfc = res.m_WaterSurface[c];
                         for (int dz = -1; dz <= 1; dz++)
                         {
                             for (int dx = -1; dx <= 1; dx++)
@@ -2045,7 +2041,7 @@ internal static partial class Sweep
                                 int ax = qx + dx, az = qz + dz;
                                 if (ax < 0 || az < 0 || ax >= n || az >= n) continue;
                                 int nb = az * n + ax;
-                                if (onMainRiver[nb] && res.m_WaterSurface[nb] > -1e6f && Math.Abs(res.m_WaterSurface[nb] - sfc) <= 2.0f)
+                                if (onMainRiver[nb] && res.m_WaterSurface[nb] > -1e6f && Math.Abs(res.m_WaterSurface[nb] - curSfc) <= 2.0f)
                                 {
                                     touchesMainRiver = true;
                                     continue;
@@ -2211,9 +2207,9 @@ internal static partial class Sweep
     /// Keep in step with that script: a prefix missing here silently empties a column of its report.</summary>
     private static readonly string[] kSummaryPrefixes =
     {
-        "region ", "landstats:", "coast:", "erosion:", "geology:", "resources:", "hydrology:", "river course:", "river: flows",
-        "river: no stream", "streams:", "tributaries: none fit", "starting tiles:", "style ", "creek head step:", "repairstats:", "hydrobase stats:", "perf hydrobase:",
-        "railway: no second", "no railway:", "dropped ", "railway: cut out",
+        "region ", "landstats:", "coast:", "erosion:", "geology:", "resources:", "hydrology:", "starting area dry fraction:",
+        "river course:", "river: flows", "river: no stream", "water network:", "starting tiles:", "style ",
+        "creek head step:", "repairstats:", "railway: no second", "no railway:", "dropped ", "railway: cut out",
     };
 
     /// <summary>The lines of the full SWEEP_GENLOG output (generator log, land statistics, region) that the analyse script uses, in order.</summary>

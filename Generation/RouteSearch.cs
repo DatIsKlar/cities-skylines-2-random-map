@@ -94,9 +94,6 @@ namespace RandomMap.Generation
             return node;
         }
 
-        /// <summary>Node cost array for one search (all kinds benefit at 512x512 because 16 neighbors share each cell).</summary>
-        private float[] EdgeCostsFor(PlannedKind kind) => ComputeNodeCosts(kind);
-
         /// <summary>
         /// When a search may stop before it has settled the whole grid. Dijkstra settles cells in nondecreasing cost, so once
         /// the popped key c is strictly above a caller's threshold nothing it still wants can change: every cell with a cost

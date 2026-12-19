@@ -6,8 +6,7 @@ namespace RandomMap.Generation
 {
     public sealed partial class TerrainGenerator
     {
-        private static readonly float[] kBankOffsets = { 70f, 90f, 120f, 180f, 240f };
-        private static readonly float[] kBankOffsetsLine = { 0f, 70f, 90f, 120f, 180f, 240f }; // default; flag no-bank-cap-line uses kBankOffsets
+        private static readonly float[] kBankOffsetsLine = { 0f, 70f, 90f, 120f, 180f, 240f };
         private static readonly float[] kSides = { -1f, 1f };
         /// <summary>Vertices (50 m apart, so 2 km of river) kept at the head: the spring moves down to at least this far above the outlet, and a head lake leaves at least this many.</summary>
         private const int kHeadKeepVerts = 40;
@@ -55,8 +54,7 @@ namespace RandomMap.Generation
             {
                 li--;
             }
-            const bool edgeBend = true;
-            bool[] clamped = edgeBend ? new bool[xs.Count] : null;
+            var clamped = new bool[xs.Count];
             bool anyClamped = false;
             for (int i = fi + 1; i < li; i++)
             {
@@ -64,62 +62,56 @@ namespace RandomMap.Generation
                 if (cx != xs[i] || cz != zs[i])
                 {
                     anyClamped = true;
-                    if (edgeBend)
-                    {
-                        clamped[i] = true;
-                    }
+                    clamped[i] = true;
                 }
                 xs[i] = cx;
                 zs[i] = cz;
             }
-            if (edgeBend)
+            // Trim clamped edge runs that end in sharp corners (> 55 degrees; detector threshold is 60).
+            int headRun = fi;
+            while (headRun + 1 < li && clamped[headRun + 1])
             {
-                // Trim clamped edge runs that end in sharp corners (> 55 degrees; detector threshold is 60).
-                int headRun = fi;
-                while (headRun + 1 < li && clamped[headRun + 1])
+                headRun++;
+            }
+            int lastClamped = li - 1;
+            while (lastClamped > headRun && li - lastClamped <= 3 && !clamped[lastClamped])
+            {
+                lastClamped--;
+            }
+            int tail = lastClamped;
+            while (tail - 1 > headRun && clamped[tail - 1])
+            {
+                tail--;
+            }
+            List<float> lxs = xs, lzs = zs;
+            float TurnAt(int k)
+            {
+                if (k < 1 || k + 1 >= lxs.Count)
                 {
-                    headRun++;
+                    return 0f;
                 }
-                int lastClamped = li - 1;
-                while (lastClamped > headRun && li - lastClamped <= 3 && !clamped[lastClamped])
-                {
-                    lastClamped--;
-                }
-                int tail = lastClamped;
-                while (tail - 1 > headRun && clamped[tail - 1])
-                {
-                    tail--;
-                }
-                List<float> lxs = xs, lzs = zs;
-                float TurnAt(int k)
-                {
-                    if (k < 1 || k + 1 >= lxs.Count)
-                    {
-                        return 0f;
-                    }
-                    float ax = lxs[k] - lxs[k - 1], az = lzs[k] - lzs[k - 1], cx2 = lxs[k + 1] - lxs[k], cz2 = lzs[k + 1] - lzs[k];
-                    float la = (float)Math.Sqrt(ax * ax + az * az), lc = (float)Math.Sqrt(cx2 * cx2 + cz2 * cz2);
-                    return la < 1f || lc < 1f ? 0f : (float)(Math.Acos(Clamp((ax * cx2 + az * cz2) / (la * lc), -1f, 1f)) * 180.0 / Math.PI);
-                }
-                bool tailCorner = TurnAt(tail) > 55f, headCorner = TurnAt(headRun) > 55f;
-                if (tailCorner && li == xs.Count - 1 && lastClamped > headRun && clamped[lastClamped] && li - lastClamped <= 3 && lastClamped - tail >= 1)
-                {
-                    Log($"river: line ends {xs.Count - 1 - tail} vertices earlier, at the edge (river-edge-bend)");
-                    xs.RemoveRange(tail + 1, xs.Count - tail - 1);
-                    zs.RemoveRange(tail + 1, zs.Count - tail - 1);
-                }
-                if (headCorner && headRun > fi + 1 && xs.Count - headRun > 40)
-                {
-                    xs.RemoveRange(0, headRun);
-                    zs.RemoveRange(0, headRun);
-                    Log($"river: line starts {headRun} vertices later, at the edge (river-edge-bend)");
-                }
-                // Clamping interior vertices onto the convex playable box can create sharp corners at mid-river
-                // edge grazes or single-vertex clamps; re-limiting bends pulls corners strictly inward.
-                if (anyClamped)
-                {
-                    LimitBends(xs, zs, kMinBendRadius);
-                }
+                float ax = lxs[k] - lxs[k - 1], az = lzs[k] - lzs[k - 1], cx2 = lxs[k + 1] - lxs[k], cz2 = lzs[k + 1] - lzs[k];
+                float la = (float)Math.Sqrt(ax * ax + az * az), lc = (float)Math.Sqrt(cx2 * cx2 + cz2 * cz2);
+                return la < 1f || lc < 1f ? 0f : (float)(Math.Acos(Clamp((ax * cx2 + az * cz2) / (la * lc), -1f, 1f)) * 180.0 / Math.PI);
+            }
+            bool tailCorner = TurnAt(tail) > 55f, headCorner = TurnAt(headRun) > 55f;
+            if (tailCorner && li == xs.Count - 1 && lastClamped > headRun && clamped[lastClamped] && li - lastClamped <= 3 && lastClamped - tail >= 1)
+            {
+                Log($"river: line ends {xs.Count - 1 - tail} vertices earlier, at the edge (river-edge-bend)");
+                xs.RemoveRange(tail + 1, xs.Count - tail - 1);
+                zs.RemoveRange(tail + 1, zs.Count - tail - 1);
+            }
+            if (headCorner && headRun > fi + 1 && xs.Count - headRun > 40)
+            {
+                xs.RemoveRange(0, headRun);
+                zs.RemoveRange(0, headRun);
+                Log($"river: line starts {headRun} vertices later, at the edge (river-edge-bend)");
+            }
+            // Clamping interior vertices onto the convex playable box can create sharp corners at mid-river
+            // edge grazes or single-vertex clamps; re-limiting bends pulls corners strictly inward.
+            if (anyClamped)
+            {
+                LimitBends(xs, zs, kMinBendRadius);
             }
         }
 
@@ -145,14 +137,7 @@ namespace RandomMap.Generation
             {
                 LimitBends(xs, zs, 80f);
             }
-            if (!m_Req.Flag(Flags.NoFloodplainMeanders))
-            {
-                FloodplainMeander(xs, zs, h, path, acc, isSea);
-            }
-            else
-            {
-                MeanderOld(xs, zs, h);
-            }
+            FloodplainMeander(xs, zs, h, path, acc, isSea);
             Resample(xs, zs, 50f);
             SnapToValleyFloor(xs, zs);
             int postLoops = PruneChannelLoopsAndSpurs(xs, zs, neckClear, 180f, 50f);
@@ -239,9 +224,15 @@ namespace RandomMap.Generation
             int m = xs.Count;
             int n = kTraceRes;
             float half = GenRequest.kWorldHalf;
+            int firstIn = 0;
+            while (firstIn < m && !InMap(xs[firstIn], zs[firstIn], 0f))
+            {
+                firstIn++;
+            }
+            if (firstIn >= m) firstIn = 0;
             last = m - 1;
             mouth = -1;
-            for (int i = 0; i < m; i++)
+            for (int i = firstIn; i < m; i++)
             {
                 int c = Clamp((int)((zs[i] + half) / kTraceCell), 0, n - 1) * n + Clamp((int)((xs[i] + half) / kTraceCell), 0, n - 1);
                 if (isSea[c])
@@ -354,11 +345,10 @@ namespace RandomMap.Generation
 
             // A hollow crossed "as a lake" holds water only if the land beside it does: on flat land the water stood
             // over low banks and spilled. Capped at the lowest land 0/70-240 m to either side (not the sea), at most
-            // 12 m lower (8 m and no channel line with no-bank-cap-line), then never rising downstream again.
+            // 12 m lower, then never rising downstream again.
             int capped = 0;
             float cappedMax = 0f;
-            const bool capLine = true;
-            float capDrop = capLine ? 12f : 8f;
+            const float capDrop = 12f;
             for (int i = entryAt + 1; i + 1 < Math.Min(m, fillEnd + 1); i++)
             {
                 if (surf[i] <= 0.3f || !InMap(xs[i], zs[i], 0f))
@@ -368,7 +358,7 @@ namespace RandomMap.Generation
                 float tx = xs[i + 1] - xs[i - 1], tz = zs[i + 1] - zs[i - 1];
                 float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
                 float low = float.MaxValue;
-                foreach (float off in capLine ? kBankOffsetsLine : kBankOffsets)
+                foreach (float off in kBankOffsetsLine)
                 {
                     foreach (float side in kSides)
                     {
@@ -566,8 +556,6 @@ namespace RandomMap.Generation
             var cutRaw = new float[m_RvCount];
             float headAlong = m_RvSpring ? along[first] : 0f;
             float[] halfW = RiverWidths(path, acc, xs, zs, along, first, entryAt, out float[] vertArea);
-            bool hardGorge = !m_Req.Flag(Flags.NoHardnessGorge);
-            bool valleyCatch = !m_Req.Flag(Flags.NoValleyCatchment);
             for (int i = 0; i < m_RvCount; i++)
             {
                 int j = first + i;
@@ -583,7 +571,7 @@ namespace RandomMap.Generation
                 m_RvFill[i] = Math.Max(0f, surf[j] - rawBowl[j]);
                 m_RvAlluv[i] = surf[j] > 0.3f && land[j] > 0f ? Math.Max(0f, surf[j] - target[j]) : 0f;
                 cutRaw[i] = SmoothStep(20f, 50f, land[j] - kRiverIncision - surf[j]);
-                if (hardGorge && surf[j] > 0.5f)
+                if (surf[j] > 0.5f)
                 {
                     int j0 = Math.Max(0, j - 1), j1 = Math.Min(xs.Count - 1, j + 1);
                     float tx = xs[j1] - xs[j0], tz = zs[j1] - zs[j0];
@@ -632,7 +620,7 @@ namespace RandomMap.Generation
                     m_RvHasGorge |= m_RvGorge[i] > 0.01f;
                 }
             }
-            if (valleyCatch && m_RvCount > 1)
+            if (m_RvCount > 1)
             {
                 // Smooth tributary jumps in catchment area over ~400 m so valley widths never step abruptly at junctions.
                 var smA = new float[m_RvCount];
@@ -649,7 +637,7 @@ namespace RandomMap.Generation
                 }
                 m_RvArea = smA;
             }
-            ValleyWidths(hardGorge, valleyCatch);
+            ValleyWidths();
             m_RvDX = new float[m_RvCount];
             m_RvDZ = new float[m_RvCount];
             m_RvLen2 = new float[m_RvCount];
@@ -734,33 +722,19 @@ namespace RandomMap.Generation
         }
 
 
-        /// <summary>The valley's half-width per vertex (m_RvValleyW): the style's, narrower towards a spring.</summary>
-        private void ValleyWidths(bool hardGorge, bool valleyCatch)
+        /// <summary>The valley's half-width per vertex (m_RvValleyW): catchment- and rock-hardness-scaled, narrower towards a spring.</summary>
+        private void ValleyWidths()
         {
             m_RvValleyW = new float[m_RvCount];
             float styleScale = Clamp(m_P.m_ValleyWidth / 0.25f, 0.55f, 1.45f);
             for (int i = 0; i < m_RvCount; i++)
             {
-                if (valleyCatch)
-                {
-                    float defW = m_P.m_ValleyWidth * kHalf * m_RvNarrow[i];
-                    float a35 = MathF.Pow(Math.Max(1f, m_RvArea[i]), 0.35f);
-                    float soft = 1f - HardnessAt(m_RvX[i], m_RvZ[i]);
-                    float catchW = Clamp((95f + 270f * soft * (0.45f + 0.55f * soft)) * a35 * styleScale, 200f, 3400f);
-                    float lakeFade = 1f - SmoothStep(0.3f, 1.5f, m_RvFill[i]);
-                    m_RvValleyW[i] = defW + (catchW - defW) * lakeFade;
-                }
-                else
-                {
-                    float rockScale = 1f;
-                    if (hardGorge)
-                    {
-                        float rock = HardnessAt(m_RvX[i], m_RvZ[i]);
-                        float lakeFade = 1f - SmoothStep(0.3f, 1.5f, m_RvFill[i]);
-                        rockScale = 1f + ((1.08f - 0.78f * rock) - 1f) * lakeFade;
-                    }
-                    m_RvValleyW[i] = m_P.m_ValleyWidth * kHalf * m_RvNarrow[i] * rockScale;
-                }
+                float defW = m_P.m_ValleyWidth * kHalf * m_RvNarrow[i];
+                float a35 = MathF.Pow(Math.Max(1f, m_RvArea[i]), 0.35f);
+                float soft = 1f - HardnessAt(m_RvX[i], m_RvZ[i]);
+                float catchW = Clamp((95f + 270f * soft * (0.45f + 0.55f * soft)) * a35 * styleScale, 200f, 3400f);
+                float lakeFade = 1f - SmoothStep(0.3f, 1.5f, m_RvFill[i]);
+                m_RvValleyW[i] = defW + (catchW - defW) * lakeFade;
             }
         }
     }

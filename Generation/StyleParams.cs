@@ -131,7 +131,7 @@ namespace RandomMap.Generation
                 p.m_StartRadius = 0.13f;
             }
 
-            // Dominant direction of the roads and tracks (doubled angles, so opposite directions add up).
+            // Preserve the legacy RNG draw when no constraints are present so every seed keeps its exact sequence.
             float dirC = 0f, dirS = 0f, wx = 0f, wz = 0f, wn = 0f;
             foreach (Constraint c in req.m_Constraints)
             {
@@ -151,11 +151,13 @@ namespace RandomMap.Generation
                     dirS += (float)Math.Sin(a) * len;
                 }
             }
-            bool hasRoadDir = dirC * dirC + dirS * dirS > 1f;
-            float roadAngle = hasRoadDir ? 0.5f * (float)Math.Atan2(dirS, dirC) : rng.Range(0f, (float)Math.PI);
+            if (dirC * dirC + dirS * dirS <= 1f)
+            {
+                rng.Range(0f, (float)Math.PI);
+            }
             bool hasShipSide = wn > 1f;
 
-            var ctx = new Context { m_Water = water, m_LakeWater = TerrainGenerator.Clamp(req.m_WaterAmount, 0.25f, 3f), m_RoadAngle = roadAngle, m_HasShipSide = hasShipSide, m_ShipX = wn > 0f ? wx / wn : 0f, m_ShipZ = wn > 0f ? wz / wn : 0f, m_ChooseStart = req.m_ChooseStart };
+            var ctx = new Context { m_Water = water, m_LakeWater = TerrainGenerator.Clamp(req.m_WaterAmount, 0.25f, 3f), m_HasShipSide = hasShipSide, m_ShipX = wn > 0f ? wx / wn : 0f, m_ShipZ = wn > 0f ? wz / wn : 0f, m_ChooseStart = req.m_ChooseStart };
             switch (p.m_Style)
             {
                 case MapStyle.Archipelago:
@@ -205,7 +207,7 @@ namespace RandomMap.Generation
                     RiverChoice river = req.m_River;
                     LakeChoice lakes = custom ? req.m_Lakes : LakeChoice.Random;
                     Biomes.BiasMix(biome, req.m_Seed, ref sea, ref land, ref river, ref lakes);
-                    p.SetupMix(ref rng, ctx, sea, land, river, lakes, true, req.m_Seed);
+                    p.SetupMix(ctx, sea, land, river, lakes, req.m_Seed);
                     break;
                 }
             }
@@ -248,7 +250,6 @@ namespace RandomMap.Generation
             /// <summary>The water amount without the region's water scale: the lake settings get the region's LakeScale
             /// afterwards, so scaling them by the water scale as well counted a dry region's dryness twice.</summary>
             public float m_LakeWater;
-            public float m_RoadAngle;
             public bool m_HasShipSide;
             public float m_ShipX, m_ShipZ;
             /// <summary>The starting tiles are chosen after generation (the core is free to move).</summary>
@@ -488,22 +489,16 @@ namespace RandomMap.Generation
 
         /// <summary>
         /// Surprise Me and the generator panel's custom mix: sea, land, river and lakes, each chosen or rolled
-        /// (Random). Each part has its own random stream (ownStreams), so a part left random rolls the same numbers for
+        /// (Random). Each part has its own random stream, so a part left random rolls the same numbers for
         /// a seed whatever the others are (what a roll means can still depend on another part: a river is rarer on an
-        /// island). With flag no-mix-own-streams all parts share the map's stream and use different counts of numbers,
-        /// so changing one part re-rolls those after it.
+        /// island).
         /// </summary>
-        private void SetupMix(ref Rng rng, Context ctx, SeaChoice seaChoice, LandChoice landChoice, RiverChoice riverChoice, LakeChoice lakeChoice,
-            bool ownStreams, int seed)
+        private void SetupMix(Context ctx, SeaChoice seaChoice, LandChoice landChoice, RiverChoice riverChoice, LakeChoice lakeChoice, int seed)
         {
-            var seaOwn = new Rng(seed ^ 0x5EA5A17);
-            var landOwn = new Rng(seed ^ 0x1A4D5A1);
-            var riverOwn = new Rng(seed ^ 0x21BE55A);
-            var lakeOwn = new Rng(seed ^ 0x3A8E5A7);
-            ref Rng seaRng = ref (ownStreams ? ref seaOwn : ref rng);
-            ref Rng landRng = ref (ownStreams ? ref landOwn : ref rng);
-            ref Rng riverRng = ref (ownStreams ? ref riverOwn : ref rng);
-            ref Rng lakeRng = ref (ownStreams ? ref lakeOwn : ref rng);
+            var seaRng = new Rng(seed ^ 0x5EA5A17);
+            var landRng = new Rng(seed ^ 0x1A4D5A1);
+            var riverRng = new Rng(seed ^ 0x21BE55A);
+            var lakeRng = new Rng(seed ^ 0x3A8E5A7);
             var parts = new List<string>();
             float seaRoll = seaRng.NextFloat();
             SeaChoice sea = seaChoice != SeaChoice.Random ? seaChoice

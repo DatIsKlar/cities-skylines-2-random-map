@@ -28,18 +28,28 @@ namespace RandomMap.Generation
                     float tx = xs[b] - xs[a], tz = zs[b] - zs[a];
                     float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
                     float nx = -tz / tl, nz = tx / tl;
+                    float centerG = Shape(xs[i], zs[i], lod: false);
                     float low = float.MaxValue, high = float.MinValue, at = 0f;
                     for (int k = -8; k <= 8; k++)
                     {
                         float o = 15f * k;
                         float px = xs[i] + nx * o, pz = zs[i] + nz * o;
-                        float g = Shape(px, pz, lod: false) + 0.002f * Math.Abs(o);
+                        float gRaw = Shape(px, pz, lod: false);
+                        high = Math.Max(high, gRaw);
+                        if (centerG >= 0.5f && gRaw < 0.5f)
+                        {
+                            continue;
+                        }
+                        float g = gRaw + 0.002f * Math.Abs(o);
                         if (g < low)
                         {
                             low = g;
                             at = o;
                         }
-                        high = Math.Max(high, g);
+                    }
+                    if (low == float.MaxValue)
+                    {
+                        low = centerG;
                     }
                     float valley = SmoothStep(4f, 12f, high - low);
                     mx[i] = nx * at * valley;
@@ -107,184 +117,7 @@ namespace RandomMap.Generation
             Resample(xs, zs, 50f);
         }
 
-        // P3.1 A/B switch: the new curvature-migration Meander is OPT-IN (Flags.MeanderNew) until it has been swept and
-        // looked at; without it the old behaviour (MeanderOld) runs.
-        private static readonly bool s_MeanderLog = Environment.GetEnvironmentVariable("MEANDER_LOG") == "1";
-
-        /// <summary>
-        /// Meanders by curvature migration. Over a wide, flat valley floor (floor wider than 6 W, slope under 2 %) the
-        /// line's curvature is driven toward its own plus a sine pattern: bend radius 1.5-3.5 W (slowly varying),
-        /// wavelength 11 W +-25 % (the phase is the integral of 2 pi / wavelength along the line, the wavelength
-        /// following a noise field in world space, so it is no single sine). Each vertex moves along its normal by
-        /// c * (target - curvature) until the line settles. W is the full width (2 x the half-width the line will get,
-        /// estimated from the catchment). The pattern fades to zero over max(500 m, 4 W) at both ends, before the sea,
-        /// and within 600 m of the map edge; the move is capped; a result that comes within a bend of itself or leaves the
-        /// map is retried at smaller amplitude (down to none).
-        /// </summary>
-        private void Meander(List<float> xs, List<float> zs, float[] h, List<int> path, int[] acc, bool[] isSea)
-        {
-            int m = xs.Count;
-            if (m < 12)
-            {
-                return;
-            }
-            var f = BuildMeanderFrame(xs, zs, path, acc, isSea);
-            float[] along = f.m_Along, wid = f.m_Wid, nx = f.m_Nx, nz = f.m_Nz;
-            int sea = f.m_Sea;
-            float total = f.m_Total;
-            int dbgS = 0, dbgR = 0;
-            var gate = new float[m];
-            var pat = new float[m];
-            for (int i = 0; i < m; i++)
-            {
-                float w = wid[i];
-                int a5 = Math.Max(0, i - 5), b5 = Math.Min(m - 1, i + 5);
-                float slope = Math.Abs(TraceHeight(h, xs[b5], zs[b5]) - TraceHeight(h, xs[a5], zs[a5])) / Math.Max(1f, along[b5] - along[a5]);
-                float g = 1f - SmoothStep(0.012f, 0.02f, slope);
-                if (s_MeanderLog)
-                {
-                    dbgS += g > 0.5f ? 1 : 0;
-                }
-                // Valley floor wider than 6 W (flat to 4 W, at least 250 m, either side, up or down). Relief 8 m from the line: none.
-                float reach = Math.Max(250f, 4f * w);
-                float rel = 0f;
-                float h0 = TraceHeight(h, xs[i], zs[i]);
-                for (int q = 1; q <= 3; q++)
-                {
-                    float o = reach * q / 3f;
-                    rel = Math.Max(rel, Math.Abs(TraceHeight(h, xs[i] + nx[i] * o, zs[i] + nz[i] * o) - h0));
-                    rel = Math.Max(rel, Math.Abs(TraceHeight(h, xs[i] - nx[i] * o, zs[i] - nz[i] * o) - h0));
-                }
-                g *= 1f - SmoothStep(3f, 8f, rel);
-                if (s_MeanderLog)
-                {
-                    dbgR += rel < 5.5f ? 1 : 0;
-                }
-                float ramp = Math.Max(500f, 4f * w);
-                g *= SmoothStep(0f, ramp, along[i]) * SmoothStep(0f, ramp, total - along[i]);
-                if (sea >= 0)
-                {
-                    g *= SmoothStep(0f, ramp, along[sea] - along[i]);
-                }
-                g *= SmoothStep(0f, 600f, kHalf - Math.Max(Math.Abs(xs[i]), Math.Abs(zs[i])));
-                gate[i] = g;
-            }
-            // Pattern: curvature (1 / m, positive = left turn) of the wanted bends.
-            {
-                float phase = 6.2832f * m_NRiver.Sample(0.31f, 0.77f);
-                for (int i = 0; i < m; i++)
-                {
-                    if (i > 0)
-                    {
-                        float ds = along[i] - along[i - 1];
-                        float lam = wid[i] * 11f * (1f + 0.25f * Clamp(2f * m_NRiver.Fbm(xs[i] / 2500f, zs[i] / 2500f + 0.37f, 2), -1f, 1f));
-                        phase += 6.2832f * ds / Math.Max(300f, lam);
-                    }
-                    float r = wid[i] * (2.5f + 1f * Clamp(2f * m_NRiver.Fbm(xs[i] / 6000f + 5.1f, zs[i] / 6000f, 2), -1f, 1f));
-                    r = Math.Max(r, 1.3f * kMinBendRadius);
-                    pat[i] = (float)Math.Sin(phase) / r * gate[i];
-                }
-            }
-            float ds0 = total / (m - 1);
-            var ox = xs.ToArray();
-            var oz = zs.ToArray();
-            float[] k0 = null;
-            if (s_MeanderLog)
-            {
-                k0 = new float[m];
-                for (int i = 1; i < m - 1; i++)
-                {
-                    float ax = ox[i] - ox[i - 1], az = oz[i] - oz[i - 1], bx = ox[i + 1] - ox[i], bz = oz[i + 1] - oz[i];
-                    float la = (float)Math.Sqrt(ax * ax + az * az), lb = (float)Math.Sqrt(bx * bx + bz * bz);
-                    k0[i] = la < 1e-3f || lb < 1e-3f ? 0f : (float)Math.Atan2(ax * bz - az * bx, ax * bx + az * bz) / (0.5f * (la + lb));
-                }
-            }
-            float[] cx = new float[m], cz = new float[m];
-            for (int attempt = 0; attempt < 4; attempt++)
-            {
-                float amp = attempt == 0 ? 1f : (attempt == 1 ? 0.6f : (attempt == 2 ? 0.3f : 0f));
-                Array.Copy(ox, cx, m);
-                Array.Copy(oz, cz, m);
-                if (amp > 0f)
-                {
-                    // Linear form of the migration: bends of curvature amp * pat added along the line's normals, d'' = amp * pat,
-                    // d = 0 where the gate is shut (a tridiagonal solve per open stretch).
-                    int i0 = 1;
-                    while (i0 < m - 1)
-                    {
-                        if (gate[i0] <= 0f)
-                        {
-                            i0++;
-                            continue;
-                        }
-                        int i1 = i0;
-                        while (i1 + 1 < m - 1 && gate[i1 + 1] > 0f)
-                        {
-                            i1++;
-                        }
-                        int cnt = i1 - i0 + 1;
-                        var cp = new float[cnt];
-                        var dp = new float[cnt];
-                        // -d[i-1] + 2 d[i] - d[i+1] = -ds^2 amp pat[i]
-                        for (int q = 0; q < cnt; q++)
-                        {
-                            float rhs = -ds0 * ds0 * amp * pat[i0 + q];
-                            float den = q == 0 ? 2f : 2f + cp[q - 1];
-                            cp[q] = -1f / den;
-                            dp[q] = (rhs + (q == 0 ? 0f : dp[q - 1])) / den;
-                        }
-                        float dnext = 0f;
-                        for (int q = cnt - 1; q >= 0; q--)
-                        {
-                            float d = dp[q] - cp[q] * dnext;
-                            dnext = d;
-                            int i = i0 + q;
-                            float cap = 3f * wid[i] * gate[i];
-                            d = Clamp(d, -cap, cap);
-                            cx[i] = ox[i] + nx[i] * d;
-                            cz[i] = oz[i] + nz[i] * d;
-                        }
-                        i0 = i1 + 1;
-                    }
-                }
-                bool fitsDbg = amp <= 0f || MeanderFits(cx, cz, ox, oz, wid, gate);
-                if (s_MeanderLog)
-                {
-                    float mo = 0f;
-                    int mi = 0;
-                    for (int i = 0; i < m; i++)
-                    {
-                        if (Dist(cx[i], cz[i], ox[i], oz[i]) > mo)
-                        {
-                            mo = Dist(cx[i], cz[i], ox[i], oz[i]);
-                            mi = i;
-                        }
-                    }
-                    Console.Error.WriteLine($"meander attempt {attempt} amp {amp} fits {fitsDbg} maxoff {mo:0} at {mi} gate {gate[mi]:0.00} pat {pat[mi]:0.0000} k0 {k0[mi]:0.0000} cap {3f * wid[mi]:0} xz {ox[mi]:0},{oz[mi]:0}");
-                }
-                if (fitsDbg)
-                {
-                    break;
-                }
-            }
-            if (s_MeanderLog)
-            {
-                int gc = 0, gt = 0;
-                for (int i = 0; i < m; i++)
-                {
-                    gc += gate[i] > 0.3f ? 1 : 0;
-                    gt += gate[i] > 0f ? 1 : 0;
-                }
-                Console.Error.WriteLine($"meander: {gc}/{gt}/{m} vertices gate>0.3/>0/total, slopeOK {dbgS} reliefOK {dbgR}, W {wid[m / 2]:0}");
-            }
-            for (int i = 0; i < m; i++)
-            {
-                xs[i] = cx[i];
-                zs[i] = cz[i];
-            }
-        }
-
-        /// <summary>What Meander and FloodplainMeander both need of the line: length along it, full width, first sea vertex, total length, normals.</summary>
+        /// <summary>What FloodplainMeander needs of the line: length along it, full width, first sea vertex, total length, normals.</summary>
         private sealed class MeanderFrame
         {
             public float[] m_Along, m_Wid, m_Nx, m_Nz;
@@ -337,7 +170,8 @@ namespace RandomMap.Generation
             for (int i = 0; i < m; i++)
             {
                 float best = float.MaxValue;
-                for (int j = k; j < Math.Min(path.Count, k + 40); j++)
+                int lim = Math.Min(path.Count, k + 40);
+                for (int j = k; j < lim; j++)
                 {
                     float px = -half + (path[j] % n + 0.5f) * kTraceCell - xs[i], pz = -half + (path[j] / n + 0.5f) * kTraceCell - zs[i];
                     float d2 = px * px + pz * pz;
@@ -345,6 +179,19 @@ namespace RandomMap.Generation
                     {
                         best = d2;
                         k = j;
+                    }
+                }
+                if (best > (4f * kTraceCell) * (4f * kTraceCell))
+                {
+                    for (int j = lim; j < path.Count; j++)
+                    {
+                        float px = -half + (path[j] % n + 0.5f) * kTraceCell - xs[i], pz = -half + (path[j] / n + 0.5f) * kTraceCell - zs[i];
+                        float d2 = px * px + pz * pz;
+                        if (d2 < best)
+                        {
+                            best = d2;
+                            k = j;
+                        }
                     }
                 }
                 wid[i] = 2f * Clamp(W1() * (float)Math.Pow(Math.Max(0.5f, acc[path[k]] * cellKm2), 0.4f), kMinHalfWidth, 1.25f * style);
@@ -418,9 +265,13 @@ namespace RandomMap.Generation
                     break;
                 }
             }
-            if (cuts > 0 && spacing > 0f && xs.Count >= 3)
+            if (cuts > 0)
             {
-                Resample(xs, zs, spacing);
+                CutPolylineLoops(xs, zs);
+                if (spacing > 0f && xs.Count >= 3)
+                {
+                    Resample(xs, zs, spacing);
+                }
             }
             return cuts;
         }
@@ -435,7 +286,12 @@ namespace RandomMap.Generation
                 pAlong[i] = pAlong[i - 1] + Dist(px[i - 1], pz[i - 1], px[i], pz[i]);
             }
             var cells = new Dictionary<long, List<int>>();
-            const float cell = 300f;
+            float cell = 300f;
+            for (int i = 0; i < m; i++)
+            {
+                float limI = 1.2f * wid[i];
+                if (limI > cell) cell = limI;
+            }
             for (int i = 0; i < m; i++)
             {
                 if (gate[i] > 0f && !InMap(px[i], pz[i], 20f) && InMap(ox[i], oz[i], 20f))
@@ -486,54 +342,6 @@ namespace RandomMap.Generation
                 }
             }
             return true;
-        }
-
-        /// <summary>
-        /// Gentle meanders where the river runs over flat land (a drained grid path is straight there):
-        /// up to 120 m sideways, fading out where the land falls 4 % or more and within 500 m of the ends.
-        /// </summary>
-        private void MeanderOld(List<float> xs, List<float> zs, float[] h)
-        {
-            int m = xs.Count;
-            if (m < 5)
-            {
-                return;
-            }
-            var along = new float[m];
-            for (int i = 1; i < m; i++)
-            {
-                along[i] = along[i - 1] + Dist(xs[i - 1], zs[i - 1], xs[i], zs[i]);
-            }
-            var px = new float[m];
-            var pz = new float[m];
-            for (int i = 0; i < m; i++)
-            {
-                int a = Math.Max(0, i - 1), b = Math.Min(m - 1, i + 1);
-                float tx = xs[b] - xs[a], tz = zs[b] - zs[a];
-                float tl = Math.Max(1e-3f, (float)Math.Sqrt(tx * tx + tz * tz));
-                int a5 = Math.Max(0, i - 5), b5 = Math.Min(m - 1, i + 5);
-                float slope = Math.Abs(TraceHeight(h, xs[b5], zs[b5]) - TraceHeight(h, xs[a5], zs[a5])) / Math.Max(1f, along[b5] - along[a5]);
-                float flat = 1f - SmoothStep(0.01f, 0.04f, slope);
-                // ...and flat across it: in a narrow valley a meander ran up the wall and the water sat in a deep
-                // trench. Relief over 300 m across: none from 20 m.
-                float lowA = float.MaxValue, highA = float.MinValue;
-                for (int k = -2; k <= 2; k++)
-                {
-                    float g = TraceHeight(h, xs[i] - tz / tl * 150f * k, zs[i] + tx / tl * 150f * k);
-                    lowA = Math.Min(lowA, g);
-                    highA = Math.Max(highA, g);
-                }
-                flat *= 1f - SmoothStep(6f, 20f, highA - lowA);
-                float ends = SmoothStep(0f, 500f, along[i]) * SmoothStep(0f, 500f, along[m - 1] - along[i]);
-                float off = 240f * flat * ends * m_NRiver.Fbm(along[i] / 1800f, 0.37f, 3);
-                px[i] = xs[i] - tz / tl * off;
-                pz[i] = zs[i] + tx / tl * off;
-            }
-            for (int i = 0; i < m; i++)
-            {
-                xs[i] = px[i];
-                zs[i] = pz[i];
-            }
         }
     }
 }

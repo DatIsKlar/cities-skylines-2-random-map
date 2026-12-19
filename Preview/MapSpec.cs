@@ -33,7 +33,7 @@ internal sealed class MapSpecOptions
 /// </summary>
 internal sealed class MapSpec
 {
-    private static readonly string[] KeyOrder = { "base", "sea", "land", "river", "lakes", "region", "streams", "landshape", "erosion" };
+    private static readonly string[] KeyOrder = { "base", "sea", "land", "river", "lakes", "region", "streams", "erosion" };
 
     public MapStyle Style { get; }
     public int Seed { get; }
@@ -198,7 +198,6 @@ internal sealed class MapSpec
             case "lakes": var lakes = Choice<LakeChoice>(key, value, where); if (req != null) req.m_Lakes = lakes; break;
             case "region": var region = Choice<RegionChoice>(key, value, where); if (req != null) req.m_Region = region; break;
             case "streams": float s = Number(key, value, where); if (req != null) req.m_Streams = s; break;
-            case "landshape": float l = Number(key, value, where); if (req != null) req.m_LandShape = l; break;
             case "erosion": float e = Number(key, value, where); if (req != null) req.m_Erosion = e; break;
         }
     }
@@ -268,7 +267,6 @@ internal sealed class MapSpec
         }
         if (o.Own)
         {
-            req.m_OwnConnections = true;
             req.m_ChooseStart = true;
             req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
             req.m_Constraints.Clear();

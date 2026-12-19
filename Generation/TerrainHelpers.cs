@@ -167,5 +167,41 @@ namespace RandomMap.Generation
             ChamferCore(d, n, cell, cell * kDiag4);
             return d;
         }
+
+        /// <summary>
+        /// Uniform cubic B-spline sample of a delta grid (C2, avoiding bilinear creases at coarse cell nodes);
+        /// fx/fz in cell units like BilinearN.
+        /// </summary>
+        private static float BSplineN(float[] g, int n, float fx, float fz)
+        {
+            int x0 = (int)fx, z0 = (int)fz;
+            float tx = fx - x0, tz = fz - z0;
+            Span<float> wx = stackalloc float[4];
+            Span<float> wz = stackalloc float[4];
+            BSplineW(tx, wx);
+            BSplineW(tz, wz);
+            float s = 0f;
+            for (int j = 0; j < 4; j++)
+            {
+                int zz = Math.Min(Math.Max(z0 + j - 1, 0), n - 1);
+                float row = 0f;
+                for (int i = 0; i < 4; i++)
+                {
+                    int xx = Math.Min(Math.Max(x0 + i - 1, 0), n - 1);
+                    row += wx[i] * g[zz * n + xx];
+                }
+                s += wz[j] * row;
+            }
+            return s;
+        }
+
+        private static void BSplineW(float t, Span<float> w)
+        {
+            float t2 = t * t, t3 = t2 * t;
+            w[0] = (1f - t) * (1f - t) * (1f - t) / 6f;
+            w[1] = (3f * t3 - 6f * t2 + 4f) / 6f;
+            w[2] = (-3f * t3 + 3f * t2 + 3f * t + 1f) / 6f;
+            w[3] = t3 / 6f;
+        }
     }
 }

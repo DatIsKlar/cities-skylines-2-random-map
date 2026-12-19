@@ -28,9 +28,14 @@ namespace RandomMap.Systems
         private static readonly string[] kSeaNames = Enum.GetNames(typeof(SeaChoice));
         private static readonly string[] kLandNames = Enum.GetNames(typeof(LandChoice));
         private static readonly string[] kRiverNames = Enum.GetNames(typeof(RiverChoice));
-        private static readonly string[] kLakeNames = Enum.GetNames(typeof(LakeChoice));
-        private static readonly string[] kStreamNames = Enum.GetNames(typeof(StreamChoice));
-        private static readonly RegionChoice[] kRegions = (RegionChoice[])Enum.GetValues(typeof(RegionChoice));
+        private static readonly string[] kLakeNames = { nameof(LakeChoice.None), nameof(LakeChoice.Random), nameof(LakeChoice.Few), nameof(LakeChoice.Many) };
+        private static readonly string[] kStreamNames = { nameof(StreamChoice.None), nameof(StreamChoice.Few), nameof(StreamChoice.Normal), nameof(StreamChoice.Many) };
+        private static readonly RegionChoice[] kRegions =
+        {
+            RegionChoice.Random, RegionChoice.BaseMap, RegionChoice.Alpine, RegionChoice.Fjords, RegionChoice.Subarctic,
+            RegionChoice.Boreal, RegionChoice.Highlands, RegionChoice.Continental, RegionChoice.Prairie, RegionChoice.Mediterranean,
+            RegionChoice.Subtropical, RegionChoice.Tropical, RegionChoice.DryHills, RegionChoice.Desert, RegionChoice.Australian,
+        };
 
         private List<string> m_BaseMaps;
         private string m_CachedKey;
@@ -42,10 +47,12 @@ namespace RandomMap.Systems
         private ValueBinding<string> m_PreviewBinding;
         private readonly object m_PreviewLock = new object();
         private bool m_PreviewRunning;
+        private bool m_Disposed;
         private string m_LastPreviewKey;
         private string m_PendingPreviewKey;
         private PreviewSpec m_PendingPreviewSpec;
         private string m_CompletedPreviewJson;
+        private static RandomMapUISystem s_Instance;
 
         private struct PreviewSpec
         {
@@ -59,13 +66,13 @@ namespace RandomMap.Systems
             public StreamChoice Streams;
             public float Hilliness;
             public float WaterAmount;
-            public float ResourceAmount;
             public int Seed;
         }
 
         protected override void OnCreate()
         {
             base.OnCreate();
+            s_Instance = this;
             AddUpdateBinding(new GetterValueBinding<string>("randomMap", "panel", BuildState));
             AddBinding(m_PreviewBinding = new ValueBinding<string>("randomMap", "preview", "{}"));
             AddBinding(new ValueBinding<string>("randomMap", "thumbnail", BuildThumbnailSafe()));
@@ -75,6 +82,35 @@ namespace RandomMap.Systems
             AddBinding(m_Probe = new ValueBinding<string>("randomMap", "probe", string.Empty));
             AddBinding(new TriggerBinding<string>("randomMap", "probeReport", OnProbeReport));
 #endif
+        }
+
+        protected override void OnDestroy()
+        {
+            lock (m_PreviewLock)
+            {
+                m_Disposed = true;
+                m_PendingPreviewKey = null;
+                m_CompletedPreviewJson = null;
+            }
+            if (s_Instance == this)
+            {
+                s_Instance = null;
+            }
+            base.OnDestroy();
+        }
+
+        /// <summary>Drops any queued preview work when starting a new game so the preview worker does not compete with load.</summary>
+        internal static void CancelPendingPreview()
+        {
+            RandomMapUISystem ui = s_Instance;
+            if (ui == null)
+            {
+                return;
+            }
+            lock (ui.m_PreviewLock)
+            {
+                ui.m_PendingPreviewKey = null;
+            }
         }
 
         private static string BuildThumbnailSafe()
@@ -139,20 +175,19 @@ namespace RandomMap.Systems
 #endif
 
         /// <summary>What each preset is made of, shown in the panel and copied into the parts when one is picked.</summary>
-        private static void PresetParts(MapStyle preset, out SeaChoice sea, out LandChoice land, out RiverChoice river, out LakeChoice lakes)
+        private static void PresetParts(MapStyle preset, out SeaChoice sea, out LandChoice land, out LakeChoice lakes)
         {
             sea = SeaChoice.Random;
             land = LandChoice.Random;
-            river = RiverChoice.Random;
             lakes = LakeChoice.Random;
             switch (preset)
             {
-                case MapStyle.Island: sea = SeaChoice.Island; land = LandChoice.Hilly; river = RiverChoice.None; break;
-                case MapStyle.Archipelago: sea = SeaChoice.Archipelago; land = LandChoice.Hilly; river = RiverChoice.None; break;
-                case MapStyle.Coast: sea = SeaChoice.Coast; land = LandChoice.Hilly; river = RiverChoice.None; break;
-                case MapStyle.RiverValley: sea = SeaChoice.None; land = LandChoice.Hilly; river = RiverChoice.FlowingThrough; break;
+                case MapStyle.Island: sea = SeaChoice.Island; land = LandChoice.Hilly; break;
+                case MapStyle.Archipelago: sea = SeaChoice.Archipelago; land = LandChoice.Hilly; break;
+                case MapStyle.Coast: sea = SeaChoice.Coast; land = LandChoice.Hilly; break;
+                case MapStyle.RiverValley: sea = SeaChoice.None; land = LandChoice.Hilly; break;
                 case MapStyle.Mountains: sea = SeaChoice.None; land = LandChoice.Mountainous; break;
-                case MapStyle.Lakes: sea = SeaChoice.None; land = LandChoice.Gentle; river = RiverChoice.None; lakes = LakeChoice.Many; break;
+                case MapStyle.Lakes: sea = SeaChoice.None; land = LandChoice.Gentle; lakes = LakeChoice.Many; break;
             }
         }
 
@@ -194,20 +229,44 @@ namespace RandomMap.Systems
             }
         }
 
+        private static string SeaLabel(string id) => id == nameof(SeaChoice.None) ? "Inland" : id;
+
+        private static string LandLabel(string id) => id == nameof(LandChoice.Mountainous) ? "Mountains" : id;
+
+        private static string RiverLabel(string id)
+        {
+            switch (id)
+            {
+                case nameof(RiverChoice.None): return "No River";
+                case nameof(RiverChoice.FlowingThrough): return "Crosses Map";
+                case nameof(RiverChoice.FromTheHills): return "Starts in Hills";
+                case nameof(RiverChoice.FromALake): return "Out of Lake";
+                case nameof(RiverChoice.IntoALake): return "Into Lake";
+                default: return id;
+            }
+        }
+
+        private static string RiverInfo(string id)
+        {
+            switch (id)
+            {
+                case nameof(RiverChoice.Random): return "Picks a river type from the seed (rarer on islands).";
+                case nameof(RiverChoice.None): return "No main river; only optional streams and lakes.";
+                case nameof(RiverChoice.FlowingThrough): return "A main river enters one map edge and flows out another.";
+                case nameof(RiverChoice.FromTheHills): return "A river rises from a highland spring and flows to the sea or edge.";
+                case nameof(RiverChoice.FromALake): return "A river drains out of an inland lake.";
+                case nameof(RiverChoice.IntoALake): return "A river flows down into a terminal lake on the map.";
+                default: return string.Empty;
+            }
+        }
+
         private static string Label(string id)
         {
             if (Enum.TryParse(id, out MapStyle style))
             {
                 return RandomMapMenu.StyleName(style);
             }
-            switch (id)
-            {
-                case "FlowingThrough": return "Flowing through";
-                case "FromTheHills": return "From the hills";
-                case "FromALake": return "From a lake";
-                case "IntoALake": return "Into a lake";
-                default: return id;
-            }
+            return id;
         }
 
         private List<string> BaseMaps()
@@ -227,8 +286,7 @@ namespace RandomMap.Systems
         {
             int hills = Pct(s.Hilliness);
             int water = Pct(s.WaterAmount);
-            int res = Pct(s.ResourceAmount);
-            return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{res}|{seed}";
+            return $"{(int)s.Preset}|{(int)s.Sea}|{(int)s.Land}|{(int)s.River}|{(int)s.Lakes}|{(int)s.Region}|{(int)s.Streams}|{hills}|{water}|{seed}";
         }
 
         private string BuildState()
@@ -246,7 +304,7 @@ namespace RandomMap.Systems
             int resources = Pct(s.ResourceAmount);
             int forest = Pct(s.ForestAmount);
             string previewKey = MakePreviewKey(s, seed);
-            string key = $"{previewKey}|{forest}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{baseMaps.Count}|{m_CodeFeedbackSeq}";
+            string key = $"{previewKey}|{resources}|{forest}|{fixedSeed}|{s.LastSeed}|{s.BaseMap}|{baseMaps.Count}|{m_CodeFeedbackSeq}";
             if (key == m_CachedKey && m_CachedState != null)
             {
                 return m_CachedState;
@@ -264,7 +322,6 @@ namespace RandomMap.Systems
                 WaterAmount = s.WaterAmount,
                 ResourceAmount = s.ResourceAmount,
                 ForestAmount = s.ForestAmount,
-                OwnConnections = true,
                 Seed = seed,
                 BaseMap = s.BaseMap,
             });
@@ -278,16 +335,16 @@ namespace RandomMap.Systems
             LakeChoice lakes = s.Lakes;
             if (s.Preset != MapStyle.Custom)
             {
-                PresetParts(s.Preset, out sea, out land, out _, out lakes);
+                PresetParts(s.Preset, out sea, out land, out lakes);
             }
             Prop(sb, "sea", sea.ToString());
             Prop(sb, "land", land.ToString());
             Prop(sb, "river", s.River.ToString());
             Prop(sb, "lakes", lakes.ToString());
             Options(sb, "presets", kPresetNames);
-            Options(sb, "seas", kSeaNames);
-            Options(sb, "lands", kLandNames);
-            Options(sb, "rivers", kRiverNames);
+            Options(sb, "seas", kSeaNames, SeaLabel);
+            Options(sb, "lands", kLandNames, LandLabel);
+            OptionsWithInfo(sb, "rivers", kRiverNames, RiverLabel, RiverInfo);
             Options(sb, "lakeOptions", kLakeNames);
             Prop(sb, "region", s.Region.ToString());
             Prop(sb, "regionInfo", RegionInfo(s.Region));
@@ -301,6 +358,8 @@ namespace RandomMap.Systems
                 Str(sb, kRegions[i].ToString());
                 sb.Append(",\"name\":");
                 Str(sb, Biomes.DisplayName(kRegions[i]));
+                sb.Append(",\"info\":");
+                Str(sb, RegionInfo(kRegions[i]));
                 sb.Append('}');
             }
             sb.Append("],");
@@ -316,8 +375,12 @@ namespace RandomMap.Systems
             Num(sb, "codeFeedbackSeq", m_CodeFeedbackSeq);
             Prop(sb, "previewKey", previewKey);
             Prop(sb, "baseMap", s.BaseMap);
-            var maps = new List<string>(baseMaps.Count + 1) { RandomMapSetting.kAnyBaseMap };
+            var maps = new List<string>(baseMaps.Count + 2) { RandomMapSetting.kAnyBaseMap };
             maps.AddRange(baseMaps);
+            if (s.BaseMap != RandomMapSetting.kAnyBaseMap && !maps.Contains(s.BaseMap))
+            {
+                maps.Add(s.BaseMap);
+            }
             sb.Append("\"baseMaps\":[");
             for (int i = 0; i < maps.Count; i++)
             {
@@ -362,13 +425,16 @@ namespace RandomMap.Systems
                 Streams = s.Streams,
                 Hilliness = s.Hilliness,
                 WaterAmount = s.WaterAmount,
-                ResourceAmount = s.ResourceAmount,
                 Seed = seed,
             };
 
             bool startNow = false;
             lock (m_PreviewLock)
             {
+                if (m_Disposed)
+                {
+                    return;
+                }
                 if (!force && !m_PreviewRunning && key == m_LastPreviewKey)
                 {
                     return;
@@ -394,7 +460,7 @@ namespace RandomMap.Systems
                 PreviewSpec spec;
                 lock (m_PreviewLock)
                 {
-                    if (m_PendingPreviewKey == null)
+                    if (m_Disposed || m_PendingPreviewKey == null)
                     {
                         m_PreviewRunning = false;
                         return;
@@ -402,13 +468,21 @@ namespace RandomMap.Systems
                     spec = m_PendingPreviewSpec;
                     m_PendingPreviewKey = null;
                 }
-                string json = BuildPreviewJson(spec);
+                string json = BuildPreviewJson(spec, out bool ok);
                 lock (m_PreviewLock)
                 {
-                    // Only publish if no newer request has superseded this one.
+                    if (m_Disposed)
+                    {
+                        m_PreviewRunning = false;
+                        return;
+                    }
+                    // Only publish if no newer request has superseded this one; never cache failed keys so retry works.
                     if (m_PendingPreviewKey == null)
                     {
-                        m_LastPreviewKey = spec.Key;
+                        if (ok)
+                        {
+                            m_LastPreviewKey = spec.Key;
+                        }
                         m_CompletedPreviewJson = json;
                         m_PreviewRunning = false;
                         return;
@@ -417,7 +491,7 @@ namespace RandomMap.Systems
             }
         }
 
-        private static string BuildPreviewJson(PreviewSpec spec)
+        private static string BuildPreviewJson(PreviewSpec spec, out bool ok)
         {
             try
             {
@@ -441,7 +515,6 @@ namespace RandomMap.Systems
                     m_Resolution = 1024,
                     m_WorldResolution = 0,
                     m_TreeTarget = 0,
-                    m_OwnConnections = true,
                     m_ChooseStart = true,
                     m_StartTileCount = 9,
                 };
@@ -470,15 +543,25 @@ namespace RandomMap.Systems
                 string summary = string.Join(" · ", parts);
                 string recipe = string.IsNullOrEmpty(res.m_Recipe) ? RandomMapMenu.StyleName(res.m_Style) : res.m_Recipe;
 
-                var sb = new StringBuilder(dataUrl.Length + 256);
+                int landPct = (int)Math.Round(res.m_LandFraction * 100f);
+                int lakeCount = res.m_Lakes != null ? res.m_Lakes.Count : 0;
+                bool hasRiver = res.m_RiverLineX != null && res.m_RiverLineX.Length > 1;
+                string biomeName = res.m_Biome != null ? res.m_Biome.m_Name : string.Empty;
+
+                var sb = new StringBuilder(dataUrl.Length + 320);
                 sb.Append('{');
                 Prop(sb, "key", spec.Key);
                 Prop(sb, "status", "ok");
                 Prop(sb, "image", dataUrl);
                 Prop(sb, "summary", summary);
                 Prop(sb, "recipe", recipe);
+                Num(sb, "landPct", landPct);
+                Num(sb, "lakeCount", lakeCount);
+                sb.Append("\"hasRiver\":").Append(hasRiver ? "true" : "false").Append(',');
+                Prop(sb, "biomeName", biomeName);
                 Num(sb, "ms", (int)sw.ElapsedMilliseconds);
                 sb.Append("\"seed\":").Append(spec.Seed.ToString(CultureInfo.InvariantCulture)).Append('}');
+                ok = true;
                 return sb.ToString();
             }
             catch (Exception e)
@@ -489,6 +572,7 @@ namespace RandomMap.Systems
                 Prop(sb, "key", spec.Key);
                 Prop(sb, "status", "error");
                 sb.Append("\"image\":\"\"}");
+                ok = false;
                 return sb.ToString();
             }
         }
@@ -508,7 +592,7 @@ namespace RandomMap.Systems
         }
 
         /// <summary>A list of {id, name} for a choice row.</summary>
-        private static void Options(StringBuilder sb, string key, string[] ids)
+        private static void Options(StringBuilder sb, string key, string[] ids, Func<string, string> labelFn = null)
         {
             Str(sb, key);
             sb.Append(":[");
@@ -518,7 +602,25 @@ namespace RandomMap.Systems
                 sb.Append("{\"id\":");
                 Str(sb, ids[i]);
                 sb.Append(",\"name\":");
-                Str(sb, Label(ids[i]));
+                Str(sb, labelFn != null ? labelFn(ids[i]) : Label(ids[i]));
+                sb.Append('}');
+            }
+            sb.Append("],");
+        }
+
+        private static void OptionsWithInfo(StringBuilder sb, string key, string[] ids, Func<string, string> labelFn, Func<string, string> infoFn)
+        {
+            Str(sb, key);
+            sb.Append(":[");
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":");
+                Str(sb, ids[i]);
+                sb.Append(",\"name\":");
+                Str(sb, labelFn(ids[i]));
+                sb.Append(",\"info\":");
+                Str(sb, infoFn(ids[i]));
                 sb.Append('}');
             }
             sb.Append("],");
@@ -578,11 +680,14 @@ namespace RandomMap.Systems
                         if (s.Preset != MapStyle.Custom)
                         {
                             CopyPresetToCustom(s);
-                            s.Preset = MapStyle.Custom;
                         }
                         if (key == "sea" && Enum.TryParse(value, out SeaChoice sc)) s.Sea = sc;
                         if (key == "land" && Enum.TryParse(value, out LandChoice lc)) s.Land = lc;
                         if (key == "lakes" && Enum.TryParse(value, out LakeChoice kc)) s.Lakes = kc;
+                        // All parts on Random matches Surprise Me identically and keeps the map code compact.
+                        s.Preset = (s.Sea == SeaChoice.Random && s.Land == LandChoice.Random && s.Lakes == LakeChoice.Random)
+                            ? MapStyle.Surprise
+                            : MapStyle.Custom;
                         break;
                     case "hills":
                         s.Hilliness = int.Parse(value, ci) / 100f;
@@ -689,7 +794,7 @@ namespace RandomMap.Systems
 
         private static void CopyPresetToCustom(RandomMapSetting s)
         {
-            PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out _, out LakeChoice lakes);
+            PresetParts(s.Preset, out SeaChoice sea, out LandChoice land, out LakeChoice lakes);
             s.Sea = sea;
             s.Land = land;
             s.Lakes = lakes;

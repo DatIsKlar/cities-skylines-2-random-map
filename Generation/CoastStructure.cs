@@ -3,38 +3,29 @@ using System;
 namespace RandomMap.Generation
 {
     /// <summary>
-    /// Phase 8 (Coast from land and rivers): river-mouth sandy beaches/estuaries (<see cref="Flags.NoCoastMouths"/>),
-    /// geology-driven hard-rock headlands, recessed soft-rock bays, fractal shore detail and non-spiking cliffs
-    /// (<see cref="Flags.NoCoastHeadlands"/>), drowned coastal valleys / rias outside Fjords (<see cref="Flags.NoCoastRias"/>),
-    /// and fractured strike-aligned drowned-terrain archipelagos (<see cref="Flags.NoCoastArchipelago"/>).
-    /// All four are opt-in and initialized from isolated seed streams so default maps stay bit-exact.
+    /// Coast structure: river-mouth sandy beaches/estuaries, geology-driven hard-rock headlands and soft-rock bays,
+    /// fractal shore detail, drowned coastal valleys (rias), fractured strike-aligned archipelagos, and curving
+    /// barrier islands/lagoons on gentle depositional coasts.
     /// </summary>
     public sealed partial class TerrainGenerator
     {
         private const float kHeadlandPush = 0.26f;
         private const float kShoreDetailAmp = 0.24f;
 
-        private bool m_FCoastMouths, m_FCoastHeadlands, m_FCoastRias, m_FCoastArchipelago, m_FCoastLagoons, m_HasLagoons, m_InletsDone;
-        private bool m_FNeedHardLayer, m_FNeedCoastDetail;
+        private bool m_HasLagoons, m_InletsDone;
+        private bool m_FNeedCoastDetail;
         private Noise m_NCoastDetail, m_NCoastArch, m_NCoastLagoon;
         private float m_ArchAniso = 2.0f, m_ArchThresh = 0.08f;
         private float m_LagoonOffset = 0.14f, m_LagoonAmp = 0.21f;
         private bool m_HasSeaMouth;
         private float m_MouthX, m_MouthZ;
 
-        /// <summary>Reads Phase 8 flags and initializes isolated coastal detail/archipelago noise streams.</summary>
+        /// <summary>Initializes isolated coastal detail, archipelago, and lagoon noise streams.</summary>
         private void InitCoastStructure()
         {
-            m_FCoastMouths = !m_Req.Flag(Flags.NoCoastMouths);
-            m_FCoastHeadlands = !m_Req.Flag(Flags.NoCoastHeadlands);
-            m_FCoastRias = !m_Req.Flag(Flags.NoCoastRias);
-            m_FCoastArchipelago = !m_Req.Flag(Flags.NoCoastArchipelago);
-            m_FCoastLagoons = !m_Req.Flag(Flags.NoCoastLagoons);
-            // Key off m_FCoastLagoons before the lagoon rollout so m_FNeedHardLayer stays independent of the dice roll (D25).
-            m_FNeedCoastDetail = m_P.m_Sea != SeaMode.None && (m_FCoastHeadlands || (m_FCoastArchipelago && m_P.m_Archipelago) || m_FCoastLagoons);
-            m_FNeedHardLayer = m_FHardnessErosion || m_FNeedCoastDetail;
+            m_FNeedCoastDetail = m_P.m_Sea != SeaMode.None;
 
-            if (m_FCoastLagoons && (m_P.m_Sea == SeaMode.Coast || (m_P.m_Sea == SeaMode.Island && !m_P.m_Archipelago))
+            if ((m_P.m_Sea == SeaMode.Coast || (m_P.m_Sea == SeaMode.Island && !m_P.m_Archipelago))
                 && m_P.m_HillAmp <= 78f && m_P.m_MtnBias <= 0.06f)
             {
                 RegionChoice lreg = m_Out.m_Region;
@@ -55,7 +46,7 @@ namespace RandomMap.Generation
                 }
             }
 
-            if (!m_FNeedCoastDetail && !m_FCoastMouths && !m_FCoastRias)
+            if (!m_FNeedCoastDetail)
             {
                 return;
             }
@@ -74,11 +65,11 @@ namespace RandomMap.Generation
             m_ArchThresh = crng.Range(0.15f, 0.24f) + 0.14f * ((float)Math.Sqrt(water) - 1f);
         }
 
-        /// <summary>Records the river's sea outlet (if any) right after TraceRiver so coast-mouths can soften coastal cliffs.</summary>
+        /// <summary>Records the river's sea outlet (if any) right after TraceRiver so river mouths soften coastal cliffs.</summary>
         private void RecordRiverSeaMouth()
         {
             m_HasSeaMouth = false;
-            if (!m_FCoastMouths || m_P.m_Sea == SeaMode.None || m_RvCount < 2 || m_RvIntoLake)
+            if (m_P.m_Sea == SeaMode.None || m_RvCount < 2 || m_RvIntoLake)
             {
                 return;
             }
@@ -112,7 +103,7 @@ namespace RandomMap.Generation
             {
                 return 0f;
             }
-            if (m_FCoastArchipelago && m_P.m_Archipelago)
+            if (m_P.m_Archipelago)
             {
                 // Clean drowned bedrock topography: elongated main island ridges aligned with strike (no marble-cake
                 // double-warp) + isotropic rocky coastline crags and offshore skerries.
@@ -198,9 +189,9 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Track 4.2 (<see cref="Flags.CoastLagoons"/>): raises curving sandy barrier islands and spits offshore of
-        /// gentle depositional shorelines, enclosing sheltered shallow lagoons connected to the sea via wide tidal
-        /// passes. Suppressed off hard rocky headlands, river mouths, map borders, and starting tiles.
+        /// Raises curving sandy barrier islands and spits offshore of gentle depositional shorelines, enclosing
+        /// sheltered shallow lagoons connected to the sea via wide tidal passes. Suppressed off hard rocky headlands,
+        /// river mouths, map borders, and starting tiles.
         /// </summary>
         private float ApplyCoastLagoons(float land, float x, float z, float px, float pz, float rock)
         {
@@ -244,7 +235,7 @@ namespace RandomMap.Generation
         /// <summary>At a river mouth, replaces cliffs with a gentle bay-head beach / estuarine apron (no effect elsewhere).</summary>
         private void ApplyMouthSoftening(float x, float z, ref float cliff, ref float marsh)
         {
-            if (m_FCoastMouths && m_HasSeaMouth)
+            if (m_HasSeaMouth)
             {
                 float dm = Dist(x, z, m_MouthX, m_MouthZ);
                 cliff *= SmoothStep(kMouthCliffFrom, kMouthCliffTo, dm);

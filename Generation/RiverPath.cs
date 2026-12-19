@@ -478,6 +478,7 @@ namespace RandomMap.Generation
                         path = path.GetRange(from, to - from + 1);
                     }
                 }
+                int candExit = path[path.Count - 1];
                 float inMap = 0f, nearMiddle = float.MaxValue, inStart = 0f, edgeHug = 0f;
                 foreach (int c in path)
                 {
@@ -502,7 +503,7 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                double weight = Math.Pow(acc[exits[e]], 0.6) * Math.Pow(Math.Min(1f, inMap / (valley ? 14000f : 8000f)), valley ? 2.0 : 1.5);
+                double weight = Math.Pow(acc[candExit], 0.6) * Math.Pow(Math.Min(1f, inMap / (valley ? 14000f : 8000f)), valley ? 2.0 : 1.5);
                 if (valley)
                 {
                     // ...and it should come within a few km of the middle somewhere, not only hug an edge.
@@ -522,7 +523,7 @@ namespace RandomMap.Generation
                 else if (!preferSpring && spring)
                 {
                     // Small streams only when a spring is wanted; otherwise a river flowing in wins.
-                    if (acc[exits[e]] < 0.08f * biggest)
+                    if (acc[candExit] < 0.08f * biggest)
                     {
                         continue;
                     }
@@ -561,9 +562,9 @@ namespace RandomMap.Generation
                 }
                 if (DebugRiver)
                 {
-                    Log($"river candidate: acc {acc[exits[e]]}, {inMap / 1000f:F1} km on map, {(spring ? "spring" : "flowing")}, entrenchment {entr:F0} m, fallback {fallback:G2}, weight {weight:G3}");
+                    Log($"river candidate: acc {acc[candExit]}, {inMap / 1000f:F1} km on map, {(spring ? "spring" : "flowing")}, entrenchment {entr:F0} m, fallback {fallback:G2}, weight {weight:G3}");
                 }
-                picks.Add((exits[e], path, weight, inMap, spring, above, lakeAt));
+                picks.Add((candExit, path, weight, inMap, spring, above, lakeAt));
                 total += weight;
             }
             if (DebugRiver)
@@ -767,7 +768,7 @@ namespace RandomMap.Generation
                 float ax = TraceX(alt.exit), az = TraceZ(alt.exit);
                 RecordRiverTrace(alt.path, h);
                 BuildRiverLine(alt.path, h, acc, isSea, ax, az);
-                if (m_RvCount < 2 || m_RvHollowHead)
+                if (m_RvCount < 2)
                 {
                     continue;
                 }

@@ -288,10 +288,14 @@ namespace RandomMap.Generation
                         return false;
                     }
                     // (The last 400 m above the mouth may have the lake beside it, or the flood cannot leave its
-                    // start.)
+                    // start.) Reject if water below lake level itself would leak upstream past that 400 m band.
                     if ((px - ex) * ux + (pz - ez) * uz < -40f || nearRiver[nb] < at - 8)
                     {
-                        // Not up the river: it ends here.
+                        if (nearRiver[nb] < at - 8 && land[nb] < level)
+                        {
+                            m_TlWhy[1]++;
+                            return false;
+                        }
                         continue;
                     }
                     if (InBand(px, pz))

@@ -138,8 +138,9 @@ namespace RandomMap.Systems
             }
         }
 
-        /// <summary>Best spot for a water source: the deepest ground within 400 m, when that is at least 0.5 m under
-        /// the planned level. The level is never changed here — only where the source stands.</summary>
+        /// <summary>Best spot for a water source: the deepest wet cell in the same basin (surface within 1.5 m of
+        /// <paramref name="level"/>) within 400 m, when at least 0.5 m under the planned level. Staying inside the
+        /// planned basin prevents a perched lake source from teleporting across a rim into a lower valley.</summary>
         private bool FindDeeperSourceSpot(GenResult res, float level, float x0, float z0,
             out float bestX, out float bestZ, out float bestGround)
         {
@@ -148,12 +149,25 @@ namespace RandomMap.Systems
             bestGround = SampleHeights(res, x0, z0);
             float bestDepth = level - bestGround;
             const float kRange = 400f, kStep = 25f;
+            int hn = res.m_HydroResolution;
+            float[] surf = res.m_WaterSurface;
+            float hydroCell = hn > 0 ? 2f * kHalf / hn : 0f;
             for (float dz = -kRange; dz <= kRange + 0.1f; dz += kStep)
             {
                 float cz = Mathf.Clamp(z0 + dz, -kHalf, kHalf);
+                int hz = hn > 0 ? Mathf.Clamp((int)((cz + kHalf) / hydroCell), 0, hn - 1) : 0;
                 for (float dx = -kRange; dx <= kRange + 0.1f; dx += kStep)
                 {
                     float cx = Mathf.Clamp(x0 + dx, -kHalf, kHalf);
+                    if (surf != null && hn > 0)
+                    {
+                        int hx = Mathf.Clamp((int)((cx + kHalf) / hydroCell), 0, hn - 1);
+                        float s = surf[hz * hn + hx];
+                        if (s <= GenResult.Dry || Math.Abs(s - level) > 1.5f)
+                        {
+                            continue;
+                        }
+                    }
                     float g = SampleHeights(res, cx, cz);
                     if (level - g > bestDepth)
                     {
@@ -218,9 +232,17 @@ namespace RandomMap.Systems
         private static Texture2D CreateWaterPrefillTexture(int w, int h, NativeArray<float4> depths)
         {
             var texture = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
-            texture.SetPixelData(depths, 0);
-            texture.Apply(false, false);
-            return texture;
+            try
+            {
+                texture.SetPixelData(depths, 0);
+                texture.Apply(false, false);
+                return texture;
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(texture);
+                throw;
+            }
         }
 
         private void ApplyWaterPrefill(Texture2D fill)

@@ -276,13 +276,26 @@ namespace RandomMap.Generation
                     return px * px + pz * pz;
                 }
                 float best = Dist2At(k);
-                for (int j = k + 1; j < Math.Min(path.Count, k + 40); j++)
+                int lim = Math.Min(path.Count, k + 40);
+                for (int j = k + 1; j < lim; j++)
                 {
                     float d2 = Dist2At(j);
                     if (d2 < best)
                     {
                         best = d2;
                         k = j;
+                    }
+                }
+                if (best > (4f * kTraceCell) * (4f * kTraceCell))
+                {
+                    for (int j = lim; j < path.Count; j++)
+                    {
+                        float d2 = Dist2At(j);
+                        if (d2 < best)
+                        {
+                            best = d2;
+                            k = j;
+                        }
                     }
                 }
                 area[i] = acc[path[k]] * cellKm2;

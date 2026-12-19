@@ -3,16 +3,13 @@ using System;
 namespace RandomMap.Generation
 {
     /// <summary>
-    /// Phase 7 (Structure in the relief): replaces isotropic round mountain blobs with directional range lines and
-    /// foothill aprons (<see cref="Flags.NoReliefRanges"/>), intermontane and shield drainage basins
-    /// (<see cref="Flags.NoReliefBasins"/>), and asymmetric fault-block escarpments (<see cref="Flags.NoReliefEscarpments"/>).
-    /// All three default ON since 2026-12-15.
+    /// Directional mountain ranges and foothill aprons, intermontane and shield drainage basins,
+    /// and asymmetric fault-block escarpments.
     /// </summary>
     public sealed partial class TerrainGenerator
     {
         private const float kStructTwoPi = 6.2831853f;
         private const float kRangeStrikeJitter = 0.22f;
-        private const float kRangeCoastJitter = 0.35f;
         private const float kRangeFreqMin = 0.72f, kRangeFreqMax = 1.08f;
         private const float kRangeBendAmp = 0.44f;
         private const float kRangeMaskBlend = 0.72f;
@@ -25,7 +22,6 @@ namespace RandomMap.Generation
         private const float kEscarpScarpFrac = 0.28f;
         private const float kEscarpMaxAmp = 42f;
 
-        private bool m_FReliefRanges, m_FReliefBasins, m_FReliefEscarpments, m_FReliefStructure;
         private Noise m_NStructWarp, m_NStructPlunge, m_NStructEscarp;
         private float m_RangeCos = 1f, m_RangeSin;
         private float m_RangeFreq = 0.9f, m_RangePhase;
@@ -36,29 +32,14 @@ namespace RandomMap.Generation
         /// <summary>Mountain amplitude scaled by how much mountain the style really has (m_MtnBias fades it in over -0.18 .. 0.22).</summary>
         private float MtnActive() => m_P.m_MtnAmp * SmoothStep(-0.18f, 0.22f, m_P.m_MtnBias);
 
-        /// <summary>Reads Phase 7 flags and initializes directional range/basin/escarpment parameters from isolated seeds.</summary>
+        /// <summary>Initializes directional range/basin/escarpment parameters from isolated seeds.</summary>
         private void InitReliefStructure()
         {
-            m_FReliefRanges = !m_Req.Flag(Flags.NoReliefRanges);
-            m_FReliefBasins = !m_Req.Flag(Flags.NoReliefBasins);
-            m_FReliefEscarpments = !m_Req.Flag(Flags.NoReliefEscarpments);
-            m_FReliefStructure = m_FReliefRanges || m_FReliefBasins || m_FReliefEscarpments;
-            if (!m_FReliefStructure)
-            {
-                return;
-            }
-
             var srng = new Rng(m_Req.m_Seed ^ 0x7A100);
-            // Align macro range spines (u) parallel to Phase 5 bedrock cuesta ridges (vKm, perpendicular to
-            // m_StrikeCos/Sin) so Phase 5 strata and Phase 7 ranges reinforce one coherent geological grain.
+            // Align macro range spines (u) parallel to bedrock cuesta ridges (vKm, perpendicular to
+            // m_StrikeCos/Sin) so strata and ranges reinforce one coherent geological grain.
             double ridgeAngle = Math.Atan2(m_StrikeCos, -m_StrikeSin);
             double angle = ridgeAngle + srng.Range(-kRangeStrikeJitter, kRangeStrikeJitter);
-            if (!m_FHardnessErosion && m_P.m_Sea == SeaMode.Coast && srng.NextFloat() < 0.55f)
-            {
-                // Standalone coastal cordilleras commonly run sub-parallel to the continental margin.
-                double coastTangent = Math.Atan2(m_P.m_SeaDirX, -m_P.m_SeaDirZ);
-                angle = coastTangent + srng.Range(-kRangeCoastJitter, kRangeCoastJitter);
-            }
             m_RangeCos = (float)Math.Cos(angle);
             m_RangeSin = (float)Math.Sin(angle);
             m_RangeFreq = srng.Range(kRangeFreqMin, kRangeFreqMax);
@@ -144,10 +125,10 @@ namespace RandomMap.Generation
             return iso + (shaped - iso) * (0.80f * m_RangeStrength);
         }
 
-        /// <summary>Ridge noise coordinates: stretched along the range trend when relief-ranges is active.</summary>
+        /// <summary>Ridge noise coordinates stretched along the range trend.</summary>
         private void RidgeCoords(float qx, float qz, out float rx, out float rz)
         {
-            if (!m_FReliefRanges || m_RangeStrength <= 0.001f)
+            if (m_RangeStrength <= 0.001f)
             {
                 rx = qx * 1.7f + 17.3f;
                 rz = qz * 1.7f - 2.9f;
@@ -167,7 +148,7 @@ namespace RandomMap.Generation
         /// </summary>
         private float EscarpmentLayer(float qx, float qz)
         {
-            if (!m_FReliefEscarpments || m_EscarpStrength <= 0.001f)
+            if (m_EscarpStrength <= 0.001f)
             {
                 return 0f;
             }
@@ -208,7 +189,7 @@ namespace RandomMap.Generation
             float sdx = px - p.m_StartX;
             float sdz = pz - p.m_StartZ;
             float dist;
-            if (m_FReliefBasins && m_RangeStrength > 0.001f)
+            if (m_RangeStrength > 0.001f)
             {
                 float su = sdx * m_RangeCos + sdz * m_RangeSin;
                 float sv = -sdx * m_RangeSin + sdz * m_RangeCos;
@@ -224,7 +205,7 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
-        /// Applies Phase 7 foothills (7a), intermontane/shield basins (7b), and escarpments (7c) to ShapeWith relief.
+        /// Applies foothills, intermontane/shield basins, and escarpments to ShapeWith relief.
         /// </summary>
         private float ApplyReliefStructure(float qx, float qz, float belt, float escarpH, float hn, float startKeep,
             float plains, float hills, float mtn)
@@ -232,26 +213,23 @@ namespace RandomMap.Generation
             float adjHills = hills;
             float extra = 0f;
 
-            if (m_FReliefBasins)
+            float trough = 1f - SmoothStep(0.06f, 0.44f, belt);
+            if (m_RangeStrength > 0.001f)
             {
-                float trough = 1f - SmoothStep(0.06f, 0.44f, belt);
-                if (m_RangeStrength > 0.001f)
-                {
-                    // Intermontane trough floor: calm random hill bumps inside structural basins.
-                    adjHills *= 1f - kBasinHillDamp * trough * m_RangeStrength;
-                }
-                // Gentle regional drainage slope (~16 m across 14 km = ~0.11% grade) so plains, hills, and valleys
-                // drain coherently toward the sea or regional outlet without trapping closed noise hollows.
-                if (m_P.m_Sea != SeaMode.Island && m_P.m_Style != MapStyle.Lakes)
-                {
-                    float u = Clamp(qx * m_RangeCos + qz * m_RangeSin, -1.5f, 1.5f);
-                    float axial = (0.5f + 0.5f * Clamp(u * m_BasinTiltSign, -1f, 1f)) * kBasinAxialTilt;
-                    float troughBlend = 0.65f + 0.35f * trough * m_RangeStrength;
-                    extra += axial * troughBlend;
-                }
+                // Intermontane trough floor: calm random hill bumps inside structural basins.
+                adjHills *= 1f - kBasinHillDamp * trough * m_RangeStrength;
+            }
+            // Gentle regional drainage slope (~16 m across 14 km = ~0.11% grade) so plains, hills, and valleys
+            // drain coherently toward the sea or regional outlet without trapping closed noise hollows.
+            if (m_P.m_Sea != SeaMode.Island && m_P.m_Style != MapStyle.Lakes)
+            {
+                float u = Clamp(qx * m_RangeCos + qz * m_RangeSin, -1.5f, 1.5f);
+                float axial = (0.5f + 0.5f * Clamp(u * m_BasinTiltSign, -1f, 1f)) * kBasinAxialTilt;
+                float troughBlend = 0.65f + 0.35f * trough * m_RangeStrength;
+                extra += axial * troughBlend;
             }
 
-            if (m_FReliefRanges && m_RangeStrength > 0.001f)
+            if (m_RangeStrength > 0.001f)
             {
                 // Stepped foothill apron flanking the directional range spines (proportional to active mountain relief).
                 float mtnActive = MtnActive();
@@ -260,7 +238,7 @@ namespace RandomMap.Generation
                 extra += footAmp * apron * (0.20f + 0.80f * startKeep);
             }
 
-            if (m_FReliefEscarpments && escarpH > 0f)
+            if (escarpH > 0f)
             {
                 extra += escarpH * (0.15f + 0.85f * startKeep);
             }

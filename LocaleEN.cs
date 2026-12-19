@@ -24,13 +24,13 @@ namespace RandomMap
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Preset)),
                     "What the \"Random Map\" entry in the new-game map list makes. The same choices are in the map generator " +
                     "panel next to the map list. Custom uses the four parts below." },
-                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Sea)), "Sea" },
-                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Sea)), "Custom mix: no sea, a coast, one island or a group of islands." },
-                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Land)), "Land" },
-                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Land)), "Custom mix: how high and rough the land is." },
+                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Sea)), "Coastline" },
+                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Sea)), "Custom mix: inland (no sea), a coast, one island or an archipelago." },
+                { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Land)), "Terrain" },
+                { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Land)), "Custom mix: how flat, hilly or mountainous the land is." },
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.River)), "River" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.River)),
-                    "Custom mix: no river, a river flowing in from beyond the map, one rising in the hills on the map, one flowing out of a lake on the map, or one flowing in and ending in a big lake." },
+                    "No river, a river crossing the map, one starting in the hills, one flowing out of a lake, or one flowing into a terminal lake." },
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Lakes)), "Lakes" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.Lakes)), "Custom mix: how many lakes." },
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.Region)), "Region" },
@@ -40,11 +40,11 @@ namespace RandomMap
             {
                 entries[m_Setting.GetEnumValueLocaleID(v)] = RandomMapMenu.StyleName(v);
             }
-            foreach (SeaChoice v in Enum.GetValues(typeof(SeaChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v.ToString();
-            foreach (LandChoice v in Enum.GetValues(typeof(LandChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v.ToString();
+            foreach (SeaChoice v in Enum.GetValues(typeof(SeaChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v == SeaChoice.None ? "Inland" : v.ToString();
+            foreach (LandChoice v in Enum.GetValues(typeof(LandChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v == LandChoice.Mountainous ? "Mountains" : v.ToString();
             foreach (RiverChoice v in Enum.GetValues(typeof(RiverChoice)))
             {
-                entries[m_Setting.GetEnumValueLocaleID(v)] = v == RiverChoice.FlowingThrough ? "Flowing through" : v == RiverChoice.FromTheHills ? "From the hills" : v == RiverChoice.FromALake ? "From a lake" : v == RiverChoice.IntoALake ? "Into a lake" : v.ToString();
+                entries[m_Setting.GetEnumValueLocaleID(v)] = v == RiverChoice.None ? "No River" : v == RiverChoice.FlowingThrough ? "Crosses Map" : v == RiverChoice.FromTheHills ? "Starts in Hills" : v == RiverChoice.FromALake ? "Out of Lake" : v == RiverChoice.IntoALake ? "Into Lake" : v.ToString();
             }
             foreach (LakeChoice v in Enum.GetValues(typeof(LakeChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = v.ToString();
             foreach (RegionChoice v in Enum.GetValues(typeof(RegionChoice))) entries[m_Setting.GetEnumValueLocaleID(v)] = Biomes.DisplayName(v);
@@ -106,7 +106,7 @@ namespace RandomMap
 #if DEV_BUILD
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.ExperimentalFlags)), "Experimental flags" },
                 { m_Setting.GetOptionDescLocaleID(nameof(RandomMapSetting.ExperimentalFlags)),
-                    "Development build only: names of generator flags (Generation/Flags.cs, e.g. no-bank-cap-line no-bluff-fade-long), " +
+                    "Development build only: names of generator flags (Generation/Flags.cs), " +
                     "separated by spaces or commas, switched on for every generated map. Unknown names are logged and ignored." },
 #endif
                 { m_Setting.GetOptionLabelLocaleID(nameof(RandomMapSetting.VerboseLogging)), "Detailed log" },

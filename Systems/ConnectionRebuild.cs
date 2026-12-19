@@ -26,8 +26,6 @@ namespace RandomMap.Systems
         public struct NetRecord
         {
             public Entity m_Prefab;
-            public Bezier4x3 m_Curve;
-            public float2 m_StartElevation, m_EndElevation, m_Elevation;
             public string m_Kind;
         }
 
@@ -71,10 +69,6 @@ namespace RandomMap.Systems
                     records.Add(new NetRecord
                     {
                         m_Prefab = prefab,
-                        m_Curve = EntityManager.GetComponentData<Curve>(e).m_Bezier,
-                        m_StartElevation = ElevationPair(edge.m_Start),
-                        m_EndElevation = ElevationPair(edge.m_End),
-                        m_Elevation = ElevationPair(e),
                         m_Kind = kind,
                     });
                     edgesToDelete.Add(e);
@@ -209,13 +203,6 @@ namespace RandomMap.Systems
             EntityManager.AddComponent<Deleted>(removal.m_Delete.AsArray());
             Mod.Log.Info(removal.m_PylonReport);
             Mod.Log.Info(removal.m_Report);
-        }
-
-        private float2 ElevationPair(Entity e)
-        {
-            return EntityManager.HasComponent<Game.Net.Elevation>(e)
-                ? EntityManager.GetComponentData<Game.Net.Elevation>(e).m_Elevation
-                : float2.zero;
         }
 
         /// <summary>Orders one net piece: the game builds it on the next frame.</summary>
@@ -357,29 +344,5 @@ namespace RandomMap.Systems
             Mod.Log.Warn($"  none of {type} {string.Join(" / ", names)} found");
             return Entity.Null;
         }
-
-#if DEV_BUILD
-        /// <summary>Test: delete the base map's connections and order identical ones from code.</summary>
-        private void RebuildBaseConnectionsExperiment()
-        {
-            BaseRemoval removal = FindBaseConnections();
-            var ecb = new EntityCommandBuffer(Allocator.Temp);
-            try
-            {
-                int seed = 12345;
-                foreach (NetRecord r in removal.m_Records)
-                {
-                    BuildNet(ecb, r.m_Prefab, r.m_Curve, r.m_StartElevation, r.m_EndElevation, r.m_Elevation, seed++);
-                }
-                ReplaceBaseConnections(ecb, removal);
-                Mod.Log.Info($"  connections re-ordered from code: {removal.m_Records.Count} net pieces (experiment)");
-            }
-            finally
-            {
-                ecb.Dispose();
-                if (removal.m_Delete.IsCreated) removal.m_Delete.Dispose();
-            }
-        }
-#endif
     }
 }

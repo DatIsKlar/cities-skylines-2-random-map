@@ -57,7 +57,7 @@ namespace RandomMap.Generation
 
         private const float kRoadMaskPad = 30f, kElevClearance = Cs2Contract.kElevClearance, kElevInner = 16f, kElevOuter = 90f;
         private const float kTunnelSeaInner = 30f, kTunnelSeaOuter = 160f;
-        private const float kCutPad = 20f, kShipLaneInner = 110f, kShipLaneOuter = 360f, kWorldEdgeBlend = 300f;
+        private const float kShipLaneInner = 110f, kShipLaneOuter = 360f;
 
         /// <summary>
         /// Stage B localized, water-masked civil earthworks: builds corridor fields around planned constraints
@@ -68,18 +68,14 @@ namespace RandomMap.Generation
         {
             int n = kCtrlRes;
             m_GroundW = new float[n * n];
-            m_GroundT = new float[n * n];
-            m_ElevW = new float[n * n];
-            m_ElevCap = new float[n * n];
-            m_TunnelW = new float[n * n];
-            m_TunnelFloor = new float[n * n];
             m_WaterW = new float[n * n];
             m_RoadMask = new float[n * n];
-            m_CutFloor = new float[n * n];
-            for (int i = 0; i < m_CutFloor.Length; i++)
-            {
-                m_CutFloor[i] = float.MaxValue;
-            }
+            // Local transient corridor arrays (21 MB) — freed as soon as earthworks finish instead of pinned across Resources/SurfaceDetail.
+            var groundT = new float[n * n];
+            var elevW = new float[n * n];
+            var elevCap = new float[n * n];
+            var tunnelW = new float[n * n];
+            var tunnelFloor = new float[n * n];
 
             List<Constraint> segs = m_Req.m_Constraints;
             if (segs.Count == 0)
@@ -112,7 +108,7 @@ namespace RandomMap.Generation
                     int idx = zi * n + xi;
                     float natural = m_Hydro[idx];
                     float gMax = 0f, gSumW = 0f, gSumWT = 0f, roadMask = 0f;
-                    float eW = 0f, eCap = 0f, tW = 0f, tFloor = 0f, wW = 0f, cutFloor = float.MaxValue;
+                    float eW = 0f, eCap = 0f, tW = 0f, tFloor = 0f, wW = 0f;
                     for (int k = 0; k < list.Count; k++)
                     {
                         Constraint c = segs[list[k]];
@@ -192,13 +188,7 @@ namespace RandomMap.Generation
                                 break;
                             }
                             case ConstraintKind.Cut:
-                            {
-                                if (d < c.m_HalfWidth + kCutPad)
-                                {
-                                    cutFloor = Math.Min(cutFloor, y);
-                                }
                                 break;
-                            }
                             case ConstraintKind.Water:
                             {
                                 float w = 1f - SmoothStep(kShipLaneInner, kShipLaneOuter, d);
@@ -211,14 +201,13 @@ namespace RandomMap.Generation
                     if (gSumW > 0f)
                     {
                         m_GroundW[idx] = gMax;
-                        m_GroundT[idx] = gSumWT / gSumW - sea;
+                        groundT[idx] = gSumWT / gSumW - sea;
                     }
                     m_RoadMask[idx] = roadMask;
-                    m_CutFloor[idx] = cutFloor < float.MaxValue ? cutFloor - sea : float.MaxValue;
-                    m_ElevW[idx] = eW;
-                    m_ElevCap[idx] = eW > 0f ? eCap - sea : 0f;
-                    m_TunnelW[idx] = tW;
-                    m_TunnelFloor[idx] = tW > 0f ? tFloor - sea : 0f;
+                    elevW[idx] = eW;
+                    elevCap[idx] = eW > 0f ? eCap - sea : 0f;
+                    tunnelW[idx] = tW;
+                    tunnelFloor[idx] = tW > 0f ? tFloor - sea : 0f;
                     m_WaterW[idx] = wW;
                     if (gMax > 0f || eW > 0f || tW > 0f || wW > 0f)
                     {
@@ -277,7 +266,7 @@ namespace RandomMap.Generation
                     float gw = Bilinear(m_GroundW, cx, cz);
                     if (gw > 0f)
                     {
-                        float t = BilinearMasked(m_GroundT, m_GroundW, cx, cz);
+                        float t = BilinearMasked(groundT, m_GroundW, cx, cz);
                         float nextH = h + (t - h) * gw;
                         // Hard Stage-B freshwater invariant: corridor earthworks neither fill channels/lakes nor cut
                         // through protective riverbanks.
@@ -287,19 +276,19 @@ namespace RandomMap.Generation
                         }
                         h = nextH;
                     }
-                    float tw = Bilinear(m_TunnelW, cx, cz) * (1f - onRoad);
+                    float tw = Bilinear(tunnelW, cx, cz) * (1f - onRoad);
                     if (tw > 0f)
                     {
-                        float floor = BilinearMasked(m_TunnelFloor, m_TunnelW, cx, cz);
+                        float floor = BilinearMasked(tunnelFloor, tunnelW, cx, cz);
                         if (h < floor)
                         {
                             h += (floor - h) * tw * (1f - wp);
                         }
                     }
-                    float ew = Bilinear(m_ElevW, cx, cz) * (1f - onRoad);
+                    float ew = Bilinear(elevW, cx, cz) * (1f - onRoad);
                     if (ew > 0f)
                     {
-                        float cap = BilinearMasked(m_ElevCap, m_ElevW, cx, cz);
+                        float cap = BilinearMasked(elevCap, elevW, cx, cz);
                         if (h > cap)
                         {
                             h += (cap - h) * ew * (1f - wp);
@@ -323,15 +312,31 @@ namespace RandomMap.Generation
                 }
             });
 
-            // Sync m_Hydro on modified corridor control cells so Resources, Forests & SurfaceDetail see final ground.
+            // Sync m_Hydro on modified corridor control cells (including 1-cell bilinear spillover ring) so Resources,
+            // Forests & SurfaceDetail see final ground.
             int f = res / n;
             Parallel.For(0, n, cz =>
             {
-                if (!activeRow[cz]) return;
+                bool rowNear = activeRow[cz] || (cz > 0 && activeRow[cz - 1]) || (cz + 1 < n && activeRow[cz + 1]);
+                if (!rowNear) return;
                 int rowC = cz * n;
+                int zLo = Math.Max(0, cz - 1), zHi = Math.Min(n - 1, cz + 1);
                 for (int cx = 0; cx < n; cx++)
                 {
-                    if (!activeCell[rowC + cx]) continue;
+                    bool hit = activeCell[rowC + cx];
+                    if (!hit)
+                    {
+                        int xLo = Math.Max(0, cx - 1), xHi = Math.Min(n - 1, cx + 1);
+                        for (int nz = zLo; nz <= zHi && !hit; nz++)
+                        {
+                            int nRow = nz * n;
+                            for (int nx = xLo; nx <= xHi; nx++)
+                            {
+                                if (activeCell[nRow + nx]) { hit = true; break; }
+                            }
+                        }
+                    }
+                    if (!hit) continue;
                     float sum = 0f;
                     for (int dz = 0; dz < f; dz++)
                     {
@@ -342,8 +347,9 @@ namespace RandomMap.Generation
                         }
                     }
                     m_Hydro[rowC + cx] = sum / (f * f);
-                    // Ship-lane dredging below sea level extends open sea water cleanly into the dredged channel.
-                    if (m_WaterW[rowC + cx] > 0.01f && m_Hydro[rowC + cx] < sea)
+                    // Ship-lane dredging below sea level extends open sea water cleanly into the dredged channel
+                    // without overwriting protected freshwater channels/lakes.
+                    if (m_WaterW[rowC + cx] > 0.01f && m_Hydro[rowC + cx] < sea && (m_FreshWet == null || !m_FreshWet[rowC + cx]))
                     {
                         m_Surface[rowC + cx] = sea;
                         m_IsSea[rowC + cx] = true;
@@ -367,68 +373,7 @@ namespace RandomMap.Generation
 
         // ------------------------------------------------------------------ world map
 
-        private void BuildWorld(float[] heights, int res)
-        {
-            if (!m_Req.Flag(Flags.NoWorldBackdrop))
-            {
-                BuildWorldUpgraded(heights, res);
-                return;
-            }
-            int wres = m_Req.m_WorldResolution;
-            var world = new float[wres * wres];
-            float wstep = 2f * GenRequest.kWorldHalf / wres;
-            float sea = m_Req.m_SeaLevel;
-            float lo = m_Req.m_MinHeight + 0.5f;
-            float hi = m_Req.m_MaxHeight - 0.5f;
-
-            // World pixels inside the playable square copy the playable result, so both maps agree.
-            float ratio = (float)res / (2f * kHalf);
-            // The layer cache again, over the world at 56 m with the world map's octaves; nodes well inside the
-            // playable square are skipped (they copy the playable heights).
-            const float wcell = 2f * GenRequest.kWorldHalf / kLNodes;
-            BuildLayers(-GenRequest.kWorldHalf, wcell, lod: true, skipInside: kHalf - 3f * wcell);
-            using var buffers = new System.Threading.ThreadLocal<LayerBuffers>(() => new LayerBuffers());
-            ParallelRows("world map", wres, zi =>
-            {
-                LayerBuffers b = buffers.Value;
-                float z = -GenRequest.kWorldHalf + (zi + 0.5f) * wstep;
-                LayerRow(-GenRequest.kWorldHalf, wcell, z, b.Row);
-                for (int xi = 0; xi < wres; xi++)
-                {
-                    float x = -GenRequest.kWorldHalf + (xi + 0.5f) * wstep;
-                    float h;
-                    if (Math.Abs(x) < kHalf && Math.Abs(z) < kHalf)
-                    {
-                        h = AverageBlock(heights, res, (x - wstep * 0.5f + kHalf) * ratio, (z - wstep * 0.5f + kHalf) * ratio, wstep * ratio);
-                    }
-                    else
-                    {
-                        RiverSample river = SampleRiver(x, z);
-                        LayerPixel(b.Row, -GenRequest.kWorldHalf, wcell, x, b.L);
-                        h = RiverCarve(ShapeWith(x, z, true, true, b.L), river) + sea;
-                        h = h < lo ? lo : (h > hi ? hi : h);
-                        // The ring runs a reduced cascade (no erosion, fitting, creeks), so its ground stepped against the
-                        // playable edge: ease from the edge's own height out to the ring's over kWorldEdgeBlend.
-                        float outside = Math.Max(Math.Abs(x) - kHalf, Math.Abs(z) - kHalf);
-                        if (outside < kWorldEdgeBlend)
-                        {
-                            float ex = Math.Max(-kHalf + wstep, Math.Min(kHalf - wstep, x));
-                            float ez = Math.Max(-kHalf + wstep, Math.Min(kHalf - wstep, z));
-                            float edge = AverageBlock(heights, res, (ex - wstep * 0.5f + kHalf) * ratio, (ez - wstep * 0.5f + kHalf) * ratio, wstep * ratio);
-                            h = edge + (h - edge) * SmoothStep(0f, kWorldEdgeBlend, Math.Max(0f, outside));
-                        }
-                    }
-                    world[zi * wres + xi] = h;
-                }
-            });
-            m_Out.m_WorldResolution = wres;
-            m_Out.m_WorldHeights = world;
-            BuildBackdropRiverSources();
-            if (m_Req.m_BackdropWaterResolution > 0)
-            {
-                BuildBackdropWater(m_Req.m_BackdropWaterResolution);
-            }
-        }
+        private void BuildWorld(float[] heights, int res) => BuildWorldUpgraded(heights, res);
 
         /// <summary>
         /// Places water sources along flowing river stretches outside the playable square (±7168 m) so CS2's

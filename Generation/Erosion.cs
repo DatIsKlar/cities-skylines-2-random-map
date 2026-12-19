@@ -22,6 +22,9 @@ namespace RandomMap.Generation
         private float[] m_EroBaseG;
         private bool m_ShoreGulliesGraded;
 
+        private float ErosionAtCtrl(int x, int z) =>
+            m_Erosion != null ? m_Erosion[(z + kEroPad) * kEroRes + (x + kEroPad)] : 0f;
+
         private float ErosionAtWorld(float x, float z) =>
             BSplineN(m_Erosion, kEroRes, (x + kEroHalf) / kCtrlCell - 0.5f, (z + kEroHalf) / kCtrlCell - 0.5f);
 
@@ -149,7 +152,8 @@ namespace RandomMap.Generation
             {
                 for (int i = 0; i < keep.Length; i++)
                 {
-                    m_Erosion[i] = m_ErosionBase[i] * baseKeep[i] + Math.Max(0f, m_Erosion[i] - m_ErosionBase[i]) * keep[i];
+                    float eBase = Math.Min(m_ErosionBase[i], m_Erosion[i]);
+                    m_Erosion[i] = eBase * baseKeep[i] + Math.Max(0f, m_Erosion[i] - eBase) * keep[i];
                 }
             }
             else
@@ -160,11 +164,6 @@ namespace RandomMap.Generation
                 }
             }
         }
-
-        /// <summary>True when any of the slope / sediment passes (diffusion, fans, scree, desert, glacial) is on.</summary>
-        private bool SedimentWorkWanted =>
-            !m_Req.Flag(Flags.NoSlopeDiffusion) || !m_Req.Flag(Flags.NoAlluvialFans) || !m_Req.Flag(Flags.NoTalusScree)
-            || !m_Req.Flag(Flags.NoClimateDesert) || !m_Req.Flag(Flags.NoClimateGlacial);
 
         /// <summary>
         /// Stage-A gullies on hill and mountain sides across the 1080×1080 halo grid (±7560 m): pure natural terrain
@@ -183,35 +182,22 @@ namespace RandomMap.Generation
             {
                 return;
             }
-            bool hardEro = !m_Req.Flag(Flags.NoHardnessErosion);
-            bool needSedWork = SedimentWorkWanted;
             int n = kEroRes;
-            bool protectLakeRims = hardEro || needSedWork;
-            BuildErosionBaseGrids(n, protectLakeRims, out float[] g, out float[] keep);
+            BuildErosionBaseGrids(n, out float[] g, out float[] keep);
             m_EroBaseG = g;
 
-            float[] hardGrid = hardEro ? BuildHardnessHaloGrid(n) : null;
-            if (hardEro)
-            {
-                ApplyBowlProtection(keep, n);
-            }
+            float[] hardGrid = BuildHardnessHaloGrid(n);
+            ApplyBowlProtection(keep, n);
 
-            RunErosionCore(g, hardGrid, keep, n, kCtrlCell, strength, hardEro, rounds: 2, minBreachAcc: 4,
+            RunErosionCore(g, hardGrid, keep, n, kCtrlCell, strength, rounds: 2, minBreachAcc: 4,
                 out float[] cut, out float[] eroBase, out int[] workParent, out int[] workAcc);
             m_ErosionBase = eroBase;
 
-            if (!hardEro && needSedWork)
-            {
-                ApplyBowlProtection(keep, n);
-            }
-            if (needSedWork)
-            {
-                m_WorkG = g;
-                m_WorkKeep = keep;
-                m_WorkHard = hardGrid;
-                m_WorkParent = workParent;
-                m_WorkAcc = workAcc;
-            }
+            m_WorkG = g;
+            m_WorkKeep = keep;
+            m_WorkHard = hardGrid;
+            m_WorkParent = workParent;
+            m_WorkAcc = workAcc;
             float cellArea = kCtrlCell * kCtrlCell;
             float sum = 0f, max = 0f;
             int cells = 0;
@@ -233,145 +219,105 @@ namespace RandomMap.Generation
         /// gullies), used by both playable halo erosion (14 m) and WorldBackdrop inner/outer grids (28 m / 112 m).
         /// </summary>
         private static void RunErosionCore(float[] g, float[] hardGrid, float[] keep, int n, float cell, float strength,
-            bool hardEro, int rounds, int minBreachAcc, out float[] cut, out float[] eroBase, out int[] lastParent, out int[] lastAcc)
+            int rounds, int minBreachAcc, out float[] cut, out float[] eroBase, out int[] lastParent, out int[] lastAcc)
         {
             int total = n * n;
             float cellArea = cell * cell;
             cut = new float[total];
-            eroBase = null;
-            lastParent = null;
-            lastAcc = null;
 
-            if (hardEro)
+            DrainGrid(g, n, true, out int[] p0, out int[] acc0, out int[] ord0, out int cnt0);
+            var targetH = (float[])g.Clone();
+            for (int k = cnt0 - 1; k >= 0; k--)
             {
-                DrainGrid(g, n, true, out int[] p0, out int[] acc0, out int[] ord0, out int cnt0);
-                var targetH = (float[])g.Clone();
-                for (int k = cnt0 - 1; k >= 0; k--)
+                int u = ord0[k];
+                int p = p0[u];
+                if (p < 0 || acc0[u] < minBreachAcc || keep[p] <= 0.15f || targetH[u] <= 0.4f)
                 {
-                    int u = ord0[k];
-                    int p = p0[u];
-                    if (p < 0 || acc0[u] < minBreachAcc || keep[p] <= 0.15f || targetH[u] <= 0.4f)
+                    continue;
+                }
+                float step = (p % n == u % n || p / n == u / n) ? cell : cell * kDiag;
+                float wantP = targetH[u] - 0.0025f * step;
+                if (wantP < targetH[p])
+                {
+                    float maxRimCut = (14f + 22f * (1f - hardGrid[p])) * strength * keep[p];
+                    float newP = Math.Max(g[p] - maxRimCut, Math.Max(0.4f, wantP));
+                    if (newP < targetH[p])
                     {
-                        continue;
+                        targetH[p] = newP;
                     }
-                    float step = (p % n == u % n || p / n == u / n) ? cell : cell * kDiag;
-                    float wantP = targetH[u] - 0.0025f * step;
-                    if (wantP < targetH[p])
-                    {
-                        float maxRimCut = (14f + 22f * (1f - hardGrid[p])) * strength * keep[p];
-                        float newP = Math.Max(g[p] - maxRimCut, Math.Max(0.4f, wantP));
-                        if (newP < targetH[p])
-                        {
-                            targetH[p] = newP;
-                        }
-                    }
-                }
-                var breach = new float[total];
-                for (int i = 0; i < total; i++)
-                {
-                    breach[i] = Math.Max(0f, g[i] - targetH[i]);
-                }
-                FlareVNotchScaled(breach, n, cell, _ => 0.34f);
-                for (int i = 0; i < total; i++)
-                {
-                    breach[i] = g[i] > 0.4f ? Math.Min(breach[i] * keep[i], g[i] - 0.4f) : 0f;
-                }
-                float[] breachSm = BoxBlur(breach, n, 1);
-                eroBase = new float[total];
-                for (int i = 0; i < total; i++)
-                {
-                    float c = Math.Max(breachSm[i], 0.85f * breach[i]) * keep[i];
-                    if (g[i] <= 0.4f) c = 0f;
-                    else if (c > g[i] - 0.4f) c = g[i] - 0.4f;
-                    cut[i] = c;
-                    eroBase[i] = c;
-                }
-                RunHardnessGullyRoundScaled(g, cut, hardGrid, keep, eroBase, p0, acc0, ord0, cnt0, n, strength, cell, cellArea);
-                lastParent = p0;
-                lastAcc = acc0;
-
-                for (int r = 1; r < rounds; r++)
-                {
-                    var h = new float[total];
-                    for (int i = 0; i < total; i++)
-                    {
-                        h[i] = g[i] - cut[i];
-                    }
-                    DrainGrid(h, n, true, out int[] p1, out int[] acc1, out int[] ord1, out int cnt1);
-                    RunHardnessGullyRoundScaled(h, cut, hardGrid, keep, eroBase, p1, acc1, ord1, cnt1, n, strength, cell, cellArea);
-                    lastParent = p1;
-                    lastAcc = acc1;
                 }
             }
-            else
+            var breach = new float[total];
+            for (int i = 0; i < total; i++)
             {
-                for (int r = 0; r < rounds; r++)
+                breach[i] = Math.Max(0f, g[i] - targetH[i]);
+            }
+            FlareVNotchScaled(breach, n, cell, _ => 0.34f);
+            for (int i = 0; i < total; i++)
+            {
+                breach[i] = g[i] > 0.4f ? Math.Min(breach[i] * keep[i], g[i] - 0.4f) : 0f;
+            }
+            float[] breachSm = BoxBlur(breach, n, 1);
+            eroBase = new float[total];
+            for (int i = 0; i < total; i++)
+            {
+                float c = Math.Max(breachSm[i], 0.85f * breach[i]) * keep[i];
+                if (g[i] <= 0.4f) c = 0f;
+                else if (c > g[i] - 0.4f) c = g[i] - 0.4f;
+                cut[i] = c;
+                eroBase[i] = c;
+            }
+            RunHardnessGullyRoundScaled(g, cut, hardGrid, keep, eroBase, p0, acc0, ord0, cnt0, n, strength, cell, cellArea);
+            lastParent = p0;
+            lastAcc = acc0;
+
+            for (int r = 1; r < rounds; r++)
+            {
+                var h = new float[total];
+                for (int i = 0; i < total; i++)
                 {
-                    var h = new float[total];
-                    for (int i = 0; i < total; i++)
-                    {
-                        h[i] = g[i] - cut[i];
-                    }
-                    DrainGrid(h, n, true, out int[] parent, out int[] acc);
-                    lastParent = parent;
-                    lastAcc = acc;
-                    var e = new float[total];
-                    Parallel.For(0, n, z =>
-                    {
-                        for (int x = 0; x < n; x++)
-                        {
-                            int i = z * n + x;
-                            int p = parent[i];
-                            if (p < 0 || keep[i] <= 0f)
-                            {
-                                continue;
-                            }
-                            float d = (p % n == x || p / n == z) ? cell : cell * kDiag;
-                            float slope = Math.Max(0f, (h[i] - h[p]) / d);
-                            float a = (float)Math.Sqrt(acc[i] * cellArea / 10000f);
-                            e[i] = Math.Min(20f, 7f * strength * a * Math.Min(slope, 1.2f)) * keep[i];
-                        }
-                    });
-                    e = BoxBlur(e, n, 1);
-                    for (int i = 0; i < total; i++)
-                    {
-                        cut[i] = Math.Min(cut[i] + e[i], 30f * strength);
-                    }
+                    h[i] = g[i] - cut[i];
                 }
+                DrainGrid(h, n, true, out int[] p1, out int[] acc1, out int[] ord1, out int cnt1);
+                RunHardnessGullyRoundScaled(h, cut, hardGrid, keep, eroBase, p1, acc1, ord1, cnt1, n, strength, cell, cellArea);
+                lastParent = p1;
+                lastAcc = acc1;
             }
         }
-
-        private static float Mask(float[] f, int x, int z) => f == null ? 0f : f[z * kCtrlRes + x];
 
         /// <summary>Minimum over a (2r+1) square, separable.</summary>
         private static float[] MinFilter(float[] f, int n, int r)
         {
             var tmp = new float[f.Length];
             var outp = new float[f.Length];
-            for (int z = 0; z < n; z++)
+            Parallel.For(0, n, z =>
             {
+                int row = z * n;
                 for (int x = 0; x < n; x++)
                 {
                     float m = float.MaxValue;
-                    for (int d = Math.Max(0, x - r); d <= Math.Min(n - 1, x + r); d++)
+                    int x0 = Math.Max(0, x - r), x1 = Math.Min(n - 1, x + r);
+                    for (int d = x0; d <= x1; d++)
                     {
-                        m = Math.Min(m, f[z * n + d]);
+                        m = Math.Min(m, f[row + d]);
                     }
-                    tmp[z * n + x] = m;
+                    tmp[row + x] = m;
                 }
-            }
-            for (int z = 0; z < n; z++)
+            });
+            Parallel.For(0, n, z =>
             {
+                int row = z * n;
+                int z0 = Math.Max(0, z - r), z1 = Math.Min(n - 1, z + r);
                 for (int x = 0; x < n; x++)
                 {
                     float m = float.MaxValue;
-                    for (int d = Math.Max(0, z - r); d <= Math.Min(n - 1, z + r); d++)
+                    for (int d = z0; d <= z1; d++)
                     {
                         m = Math.Min(m, tmp[d * n + x]);
                     }
-                    outp[z * n + x] = m;
+                    outp[row + x] = m;
                 }
-            }
+            });
             return outp;
         }
 
@@ -489,17 +435,20 @@ namespace RandomMap.Generation
         /// outflows/inflows see the exact final clean shorelines (never connecting across a doomed gully slot), and
         /// as a fallback in TerrainGenerator.Run() when BuildWaterNetwork() skips preliminary lakes.
         /// </summary>
-        private void GradeShorelineGulliesToLakes()
+        private bool GradeShorelineGulliesToLakes(out float[] cachedHy, out float[] cachedFilled, out bool[] cachedIsSea)
         {
+            cachedHy = null;
+            cachedFilled = null;
+            cachedIsSea = null;
             if (m_ShoreGulliesGraded)
             {
-                return;
+                return false;
             }
             m_ShoreGulliesGraded = true;
             float[] baseG = m_EroBaseG;
             if (m_Erosion == null || baseG == null || m_P.m_MaxLakes <= 0)
             {
-                return;
+                return false;
             }
             int eN = kEroRes;
             int n = kCtrlRes;
@@ -716,7 +665,11 @@ namespace RandomMap.Generation
 
             if (!anySlot)
             {
-                return;
+                // Erosion untouched: hand the exact 1024x1024 flood buffers to FindPreliminaryLakes to skip a 2nd FillFlood.
+                cachedHy = hy;
+                cachedFilled = filled;
+                cachedIsSea = isSea;
+                return false;
             }
             for (int cz = 0; cz < n; cz++)
             {
@@ -738,12 +691,19 @@ namespace RandomMap.Generation
                             if (m_Erosion[ei] > maxCut)
                             {
                                 m_Erosion[ei] += (maxCut - m_Erosion[ei]) * fade;
+                                if (m_ErosionBase != null && m_ErosionBase[ei] > m_Erosion[ei])
+                                {
+                                    m_ErosionBase[ei] = m_Erosion[ei];
+                                }
                             }
                         }
                     }
                 }
             }
+            return true;
         }
+
+        private void GradeShorelineGulliesToLakes() => GradeShorelineGulliesToLakes(out _, out _, out _);
 
         /// <summary>
         /// Bound gully increments by downstream tree height drop so flared dendritic gullies never dig closed pits.

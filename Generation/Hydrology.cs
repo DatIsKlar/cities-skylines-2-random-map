@@ -9,12 +9,10 @@ namespace RandomMap.Generation
         private const float kSourceSpacing = 700f;
         /// <summary>The most (m) between a river's water sources: PlaceRiverSources' first gap, and the cap on every later one.</summary>
         private const float kRiverSourceSpacing = 320f;
-        /// <summary>Water may rise this far back above m_ElevCap (deck - TerrainFitting.kElevClearance) under a bridge: the pair leaves 5 m below the deck.</summary>
-        private const float kBridgeFillSlack = Cs2Contract.kBridgeFillSlack;
         private const float kMinSourceDepth = 1.5f;
         private const int kMaxSourcesPerLake = 3;
         private const float kWaterEps = 0.3f, kRiverBandPad = 40f, kCreekBandPad = 20f;
-        private const float kPitFillMargin = 0.05f, kLakeFloorMargin = 0.8f;
+        private const float kPitFillMargin = 0.05f;
 
         private float[] m_Hydro;
         private float[] m_Surface;
@@ -36,7 +34,7 @@ namespace RandomMap.Generation
 
             float[] hy = DownsampleControlHeights(heights, res, n, f);
             var queue = new Queue<int>();
-            SeedSeaAndRiver(hy, n, sea, queue, out bool[] isSea, out float[] riverLevel);
+            SeedSeaAndRiver(hy, n, sea, queue, out bool[] isSea, out float[] riverLevel, out bool[] creekLakeCoupled);
             m_IsSea = isSea;
 
             // Priority flood from the edge and the sea (seeds: sea, river, edge; see FillFlood).
@@ -52,8 +50,10 @@ namespace RandomMap.Generation
                 }
                 else if (riverLevel[i] > float.MinValue)
                 {
-                    // The river drains the land around it like the sea does.
-                    filled[i] = riverLevel[i];
+                    // The river drains the land around it like the sea does. For submerged creek-lake necks/mouths,
+                    // ck.Surf already carries -kWaterEps below the lake spill level, so add kWaterEps back here to
+                    // prevent FindHydroBasins from applying a second -kWaterEps drop to the coupled lake.
+                    filled[i] = creekLakeCoupled[i] ? riverLevel[i] + kWaterEps : riverLevel[i];
                     done[i] = true;
                 }
                 else if (x == 0 || z == 0 || x == n - 1 || z == n - 1)
@@ -73,7 +73,7 @@ namespace RandomMap.Generation
                 surface[i] = isSea[i] ? sea : riverLevel[i];
             }
 
-            List<Basin> basins = FindHydroBasins(hy, filled, isSea, riverLevel, n, sea, queue, out bool[] comp);
+            List<Basin> basins = FindHydroBasins(hy, filled, isSea, riverLevel, creekLakeCoupled, n, sea, queue, out bool[] comp);
             List<Pool> pools = FindBasinPools(basins, hy, comp, n, queue);
             List<Pool> lakePools = SelectLakePools(pools, cellArea);
 
@@ -108,10 +108,11 @@ namespace RandomMap.Generation
             return hy;
         }
 
-        private void SeedSeaAndRiver(float[] hy, int n, float sea, Queue<int> queue, out bool[] isSea, out float[] riverLevel)
+        private void SeedSeaAndRiver(float[] hy, int n, float sea, Queue<int> queue, out bool[] isSea, out float[] riverLevel, out bool[] creekLakeCoupled)
         {
             // Sea: below sea level and connected to the edge.
             isSea = new bool[n * n];
+            creekLakeCoupled = new bool[n * n];
             for (int i = 0; i < n; i++)
             {
                 TrySeedSea(hy, isSea, queue, i, 0, n, sea);
@@ -134,6 +135,7 @@ namespace RandomMap.Generation
                 // The per-cell probes are independent: run them in parallel into rs, then seed in index order (the queue
                 // order is part of the result).
                 var rsCell = new float[n * n];
+                bool[] coupledArr = creekLakeCoupled;
                 bool[] band = m_RiverBand;
                 bool hasRiver = m_P.m_River;
                 Parallel.For(0, n, cz =>
@@ -145,6 +147,7 @@ namespace RandomMap.Generation
                         float x = -kHalf + (cx + 0.5f) * kCtrlCell;
                         bool inBand = false;
                         float rs = float.NaN;
+                        bool coupled = false;
                         if (hasRiver)
                         {
                             RiverSample r = SampleRiver(x, z);
@@ -157,11 +160,12 @@ namespace RandomMap.Generation
                             if (!float.IsNaN(CreekSurfaceAt(x, z, kCreekBandPad)))
                             {
                                 inBand = true;
-                                rs = CreekSurfaceAt(x, z, kCtrlCell);
+                                rs = CreekSurfaceAt(x, z, kCtrlCell, out coupled);
                             }
                         }
                         band[i] = inBand;
                         rsCell[i] = rs;
+                        coupledArr[i] = coupled;
                     }
                 });
                 for (int i = 0; i < n * n; i++)
@@ -194,7 +198,7 @@ namespace RandomMap.Generation
             }
         }
 
-        private List<Basin> FindHydroBasins(float[] hy, float[] filled, bool[] isSea, float[] riverLevel, int n, float sea, Queue<int> queue, out bool[] comp)
+        private List<Basin> FindHydroBasins(float[] hy, float[] filled, bool[] isSea, float[] riverLevel, bool[] creekLakeCoupled, int n, float sea, Queue<int> queue, out bool[] comp)
         {
             // Stage A pure-nature depression components: basins fill cleanly to their natural geological spill level
             // (zero road, rail, bridge, cut, or start-area clamping).
@@ -206,7 +210,7 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                var basin = new Basin { m_Level = float.MinValue, m_MinH = float.MaxValue, m_Floor = float.MaxValue };
+                var basin = new Basin { m_Level = float.MinValue, m_MinH = float.MaxValue };
                 comp[start] = true;
                 queue.Enqueue(start);
                 while (queue.Count > 0)
@@ -240,8 +244,15 @@ namespace RandomMap.Generation
                         int nb = nz * n + nx;
                         if (riverLevel[nb] > float.MinValue)
                         {
-                            basin.m_RiverFed = true;
-                            basin.m_HeadLakeOnly = false;
+                            if (creekLakeCoupled[nb])
+                            {
+                                basin.m_CreekCoupled = true;
+                            }
+                            else
+                            {
+                                basin.m_RiverFed = true;
+                                basin.m_HeadLakeOnly = false;
+                            }
                         }
                         if (!comp[nb] && !isSea[nb] && riverLevel[nb] == float.MinValue && filled[nb] > hy[nb] + kWaterEps)
                         {
@@ -252,10 +263,6 @@ namespace RandomMap.Generation
                 }
 
                 basin.m_LakeLevel = basin.m_Level - kWaterEps;
-                if (basin.m_Floor < float.MaxValue)
-                {
-                    basin.m_LakeLevel = Math.Min(basin.m_LakeLevel, basin.m_Floor - kLakeFloorMargin);
-                }
                 basins.Add(basin);
             }
             return basins;
@@ -323,6 +330,8 @@ namespace RandomMap.Generation
                 {
                     int cx0 = Clamp((int)((wx + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
                     int cz0 = Clamp((int)((wz + kHalf) / kCtrlCell), 0, kCtrlRes - 1);
+                    Pool bestPool = null;
+                    int bestD2 = int.MaxValue;
                     for (int dz = -12; dz <= 12; dz++)
                     {
                         int z = cz0 + dz;
@@ -330,12 +339,18 @@ namespace RandomMap.Generation
                         for (int dx = -12; dx <= 12; dx++)
                         {
                             int x = cx0 + dx;
-                            if (x < 0 || x >= kCtrlRes || dx * dx + dz * dz > 144) continue;
+                            int d2 = dx * dx + dz * dz;
+                            if (x < 0 || x >= kCtrlRes || d2 > 144 || d2 >= bestD2) continue;
                             if (poolByCell.TryGetValue(z * kCtrlRes + x, out Pool hit))
                             {
-                                hit.m_PlannedCreekLake = true;
+                                bestD2 = d2;
+                                bestPool = hit;
                             }
                         }
+                    }
+                    if (bestPool != null)
+                    {
+                        bestPool.m_PlannedCreekLake = true;
                     }
                 }
                 foreach (Creek ck in m_Creeks)
@@ -372,8 +387,7 @@ namespace RandomMap.Generation
                 {
                     LakeKind kind = pool.m_Basin.m_RiverFed ? LakeKind.RiverBowl : LakeKind.Basin;
                     admit = LakeRules.Admits(kind, m_P, area, depth, ownLakes)
-                        && (!pool.m_Basin.m_RiverFed || m_P.m_MaxLakes > 0 || area >= 160_000f)
-                        && !(pool.m_Basin.m_HeadLakeOnly && area < LakeRules.kHeadLakeOnlyMinArea);
+                        && (!pool.m_Basin.m_RiverFed || m_P.m_MaxLakes > 0 || area >= 160_000f);
                 }
                 if (admit)
                 {
@@ -408,12 +422,7 @@ namespace RandomMap.Generation
                 {
                     continue;
                 }
-                Log($"DBG basin: {b.m_Cells.Count} cells, level {b.m_Level - sea:F1}, lake level {b.m_LakeLevel - sea:F1}, floor {(b.m_Floor < float.MaxValue ? b.m_Floor - sea : float.NaN):F1}, lowest {b.m_MinH - sea:F1}, river-fed {b.m_RiverFed}");
-                if (b.m_FloorCell >= 0)
-                {
-                    int fc = b.m_FloorCell;
-                    Log($"DBG   floor set at ({-kHalf + (fc % n + 0.5f) * kCtrlCell:F0},{-kHalf + (fc / n + 0.5f) * kCtrlCell:F0}): ground {hy[fc] - sea:F1}");
-                }
+                Log($"DBG basin: {b.m_Cells.Count} cells, level {b.m_Level - sea:F1}, lake level {b.m_LakeLevel - sea:F1}, lowest {b.m_MinH - sea:F1}, river-fed {b.m_RiverFed}");
                 foreach (Pool pl in pools)
                 {
                     if (pl.m_Basin == b)
@@ -441,20 +450,12 @@ namespace RandomMap.Generation
                     continue;
                 }
                 float fillTo = basin.m_Level - kPitFillMargin;
-                if (basin.m_Floor < float.MaxValue)
+                if (basin.m_RiverFed || basin.m_CreekCoupled)
                 {
-                    fillTo = Math.Min(fillTo, basin.m_Floor - kWaterEps);
-                }
-                if (basin.m_RiverFed)
-                {
-                    // A river-fed basin has water directly adjacent: fill slightly above river level (+0.22 m) and feather
-                    // onto the natural +0.22 m contour so neither a stubby side trench nor a pancake rim step remains.
-                    float bankFill = basin.m_Floor < float.MaxValue
-                        ? Math.Min(basin.m_Level + 0.22f, basin.m_Floor - kWaterEps)
-                        : basin.m_Level + 0.22f;
+                    // A river-fed or creek-adjacent basin has water directly adjacent: fill slightly above water level (+0.22 m)
+                    // and feather onto the natural +0.22 m contour so neither a stubby side trench nor a pancake rim step remains.
                     pits++;
-                    FillCells(basin.m_Cells, bankFill, hy, pitFill, allowRiverBand: true);
-                    fillTo = bankFill;
+                    FillCells(basin.m_Cells, basin.m_Level + 0.22f, hy, pitFill, allowRiverBand: true);
                 }
                 else if (basin.m_MinH < sea + 0.5f)
                 {
@@ -462,15 +463,6 @@ namespace RandomMap.Generation
                     // only raise cells below sea level so the sea cannot flood dry depressions.
                     pits++;
                     FillCells(basin.m_Cells, Math.Min(fillTo, sea + 0.5f), hy, pitFill);
-                }
-                else
-                {
-                    continue;
-                }
-                float aboveSea = Math.Min(basin.m_Level - kPitFillMargin, sea + 0.5f);
-                if (fillTo < sea && aboveSea > fillTo)
-                {
-                    FillCells(basin.m_Cells, aboveSea, hy, pitFill);
                 }
             }
             foreach (Pool pool in pools)
@@ -504,12 +496,7 @@ namespace RandomMap.Generation
                 {
                     surface[c] = float.MinValue;
                 }
-                if (pool.m_Basin.m_RiverFed)
-                {
-                    pits++;
-                    FillCells(pool.m_Cells, level + 0.22f, hy, pitFill, allowRiverBand: true);
-                }
-                else if (pool.m_MinH < sea + 0.5f)
+                if (pool.m_MinH < sea + 0.5f)
                 {
                     pits++;
                     FillCells(pool.m_Cells, Math.Min(level, sea + 0.5f), hy, pitFill);
@@ -561,9 +548,9 @@ namespace RandomMap.Generation
                                     gate = Math.Min(gate, SmoothStep(rv.m_W + 1f, rv.m_W + 16f, rv.m_D));
                                 }
                             }
-                            if (gate > 0f && hasCreeks && !float.IsNaN(CreekSurfaceAt(wx, wz, 16f)))
+                            if (gate > 0f && hasCreeks)
                             {
-                                gate = float.IsNaN(CreekSurfaceAt(wx, wz, 2f)) ? Math.Min(gate, 0.5f) : 0f;
+                                gate = Math.Min(gate, CreekPitGate(wx, wz));
                             }
                             heights[iB] = hOrig + (hFill - hOrig) * gate;
                         }
@@ -576,11 +563,28 @@ namespace RandomMap.Generation
             });
             for (int c = 0; c < n * n; c++)
             {
-                if (!m_RiverBand[c] || pitFill[c] == float.MinValue)
+                if (!m_RiverBand[c])
                 {
                     continue;
                 }
                 int cx = c % n, cz = c / n;
+                bool nearFill = pitFill[c] > float.MinValue;
+                if (!nearFill)
+                {
+                    for (int k = 0; k < 8; k++)
+                    {
+                        int nx = cx + kDx[k], nz = cz + kDz[k];
+                        if (nx >= 0 && nz >= 0 && nx < n && nz < n && pitFill[nz * n + nx] > float.MinValue)
+                        {
+                            nearFill = true;
+                            break;
+                        }
+                    }
+                }
+                if (!nearFill)
+                {
+                    continue;
+                }
                 float sum = 0f;
                 for (int dz = 0; dz < f; dz++)
                 {
@@ -830,21 +834,19 @@ namespace RandomMap.Generation
             /// <summary>Spill height (the priority-flood level).</summary>
             public float m_Level;
             public float m_MinH;
-            /// <summary>Lowest road or starting-area cell inside, the water must stay under it.</summary>
-            public float m_Floor;
             public float m_LakeLevel;
             public bool m_HasLake;
             /// <summary>Its spill is the river: a hollow the river runs through (a lake bowl), kept full by the river.</summary>
             public bool m_RiverFed;
+            /// <summary>Coupled to a creek lake-outflow neck or lake-inflow mouth (kept distinct from m_RiverFed so outflow-only lakes still place lake sources).</summary>
+            public bool m_CreekCoupled;
             /// <summary>River-fed only by lying in the river's head lake (not beside its channel): small pockets of it stay dry.</summary>
             public bool m_HeadLakeOnly;
             /// <summary>Explicitly planned river head lake (m_HlMask) or terminal lake (m_TlMask).</summary>
             public bool m_PlannedRiverLake;
-            /// <summary>The cell that set m_Floor (diagnostics).</summary>
-            public int m_FloorCell = -1;
         }
 
-        /// <summary>Bilinear pit-fill blend shared by RunHydrology and RouteLakes.RouteFillAdjust.</summary>
+        /// <summary>Bilinear pit-fill blend used by RunHydrology.</summary>
         private static float BlendFillLevel(float[] fillGrid, int n, int x0, int z0, float tx, float tz, float h)
         {
             float wSum = 0f, fSum = 0f;

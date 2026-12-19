@@ -30,13 +30,13 @@ using System.Text;
 /// during the append) is ignored by the loader. Hits (exact or by flag skip) write nothing (the file's modification time
 /// is touched once, for the least-recently-used prune: the 20 newest code-hash files are kept). NO_CACHE=1 disables it;
 /// CACHE_DIR=<dir> moves it (e.g. a tmpfs dir for a RAM-only cache). It is bypassed while an env var is set that needs a
-/// real generation (SWEEP_DUMP, SWEEP_GENLOG, RANDOMMAP_STAGETIME, DEBUG_RIVER, PERF, LIVE_LOG, MEANDER_LOG, RANDOMMAP_ROUTEDIAG, DBG_*).
+/// real generation (SWEEP_DUMP, SWEEP_GENLOG, RANDOMMAP_STAGETIME, DEBUG_RIVER, PERF, LIVE_LOG, RANDOMMAP_ROUTEDIAG, RANDOMMAP_REPAIRSTATS, DBG_*).
 /// </summary>
 internal sealed class SweepCache
 {
     private const string kFormat = "randommap-sweep-cache-3";
     private const int kKeepFiles = 20;
-    private static readonly string[] kBypassVars = { "SWEEP_DUMP", "SWEEP_GENLOG", "RANDOMMAP_STAGETIME", "DEBUG_RIVER", "PERF", "LIVE_LOG", "MEANDER_LOG", "RANDOMMAP_ROUTEDIAG" };
+    private static readonly string[] kBypassVars = { "SWEEP_DUMP", "SWEEP_GENLOG", "RANDOMMAP_STAGETIME", "DEBUG_RIVER", "PERF", "LIVE_LOG", "RANDOMMAP_ROUTEDIAG", "RANDOMMAP_REPAIRSTATS" };
 
     /// <summary>Everything the sweep outputs for one map.</summary>
     internal sealed class Entry

@@ -3,18 +3,15 @@
  *
  * Id: RandomMap
  * Author: DatIsKlar
- * Version: 1.1.0
+ * Version: 1.2.0
  * Dependencies:
  */
 
 /*
- * The map generator panel. When the "Random Map" entry is selected in the new-game screen, CS2's generic
- * placeholder banner is replaced by a compact live 2D topographic map preview + the generator controls
- * (preset, collapsible custom parts, region + description, sliders, base map, seed, shareable map code, roads).
- *
- * MapDetail is wrapped to mark (via a React context) that the selected map is ours; DetailSection is wrapped to
- * hide the generic preview banner and place the generator panel above the map info. Other uses of DetailSection
- * are untouched.
+ * The map generator panel (CS2-native Option 3 design). When the "Random Map" entry is selected in the new-game
+ * screen, CS2's generic placeholder banner is replaced by a crisp live 2D topographic map preview + two-tab
+ * generator controls (Terrain & Region | Sliders & Advanced), using CS2's native Overpass typography, official
+ * CSS variables, and official Media/Glyphs/Dice.svg glyph.
  *
  * State comes from C# (RandomMapUISystem) on "randomMap.panel" (JSON) and "randomMap.preview" (async 2D PNG);
  * changes go back through "randomMap.set"(key, value) and "randomMap.requestPreview"(mode).
@@ -28,25 +25,54 @@ const MAP_DETAIL = "game-ui/menu/components/new-game-screen/map-detail/map-detai
 const MAP_ITEM = "game-ui/menu/components/new-game-screen/map-grid/map-item.tsx";
 const DETAIL_SECTION = "game-ui/menu/components/shared/detail-section/detail-section.tsx";
 
+const REGION_ACCENTS = {
+    Random: "#afb9c4",
+    BaseMap: "#919ca8",
+    Alpine: "#c0e0f6",
+    Fjords: "#5eb8e0",
+    Subarctic: "#92c4d6",
+    Boreal: "#569472",
+    Highlands: "#7e9862",
+    Continental: "#72a85c",
+    Prairie: "#b8ae60",
+    Mediterranean: "#c2a662",
+    Subtropical: "#48a876",
+    Tropical: "#34b886",
+    DryHills: "#c08e56",
+    Desert: "#d8a660",
+    Australian: "#c4744e",
+};
+
+const REGION_SHORT = {
+    Random: "Random",
+    BaseMap: "Base map",
+    Boreal: "Boreal",
+    Highlands: "Highlands",
+    Mediterranean: "Mediter.",
+    Subtropical: "Subtrop.",
+    DryHills: "Dry hills",
+    Australian: "Australian",
+};
+
 let React;
 let API;
 let panel$;
 let preview$;
 let thumb$;
-let Field;
 let OursContext;
 
 /*
- * Self-test probe (dev builds only: the "randomMap.probe" binding exists there). Rows register their label, shown
- * value and step function while rendering; the probe reports them and clicks the arrows, by a real DOM click when the
- * element can be found, else through the same handler.
+ * Self-test probe (dev builds only: the "randomMap.probe" binding exists there). Controls register their label,
+ * shown value, step function, and DOM ids while rendering; the probe inspects layout and triggers real DOM clicks.
  */
 let probeRows = {};
-let probeMeta = { previewStatus: "idle", hasPreviewImage: false, mapCode: "", preset: "" };
+let probeMeta = { previewStatus: "idle", hasPreviewImage: false, mapCode: "", preset: "", tab: 0 };
+let probeSetTab = null;
 const probeErrors = [];
+let probeActive = false;
 
 function slug(label) {
-    return String(label).replace(/[^A-Za-z]/g, "");
+    return String(label).replace(/[^A-Za-z0-9]/g, "");
 }
 
 function h(type, props, ...children) {
@@ -96,143 +122,661 @@ function copyTextToClipboard(text) {
     }
 }
 
+function findOptionName(options, id, fallback) {
+    if (!options || !options.length) return fallback || id || "";
+    const hit = options.find((o) => o.id === id);
+    return hit ? hit.name : (fallback || id || "");
+}
+
 const styles = {
-    panel: { display: "flex", flexDirection: "column", marginBottom: "10rem" },
-    previewCard: {
-        display: "flex", flexDirection: "row", alignItems: "stretch",
-        margin: "8rem 20rem 6rem 20rem", padding: "10rem",
-        borderRadius: "6rem", backgroundColor: "rgba(12, 16, 22, 0.58)",
-        border: "1rem solid rgba(255, 255, 255, 0.12)",
+    panel: {
+        display: "flex",
+        flexDirection: "column",
+        padding: "8rem 20rem 6rem 20rem",
+        position: "relative",
+        color: "rgba(255, 255, 255, 0.88)",
     },
-    previewImgWrap: {
-        width: "160rem", height: "160rem", flexShrink: 0, position: "relative",
-        borderRadius: "4rem", overflow: "hidden",
-        backgroundColor: "rgba(18, 28, 40, 0.90)",
-        border: "1rem solid rgba(255, 255, 255, 0.16)",
-        display: "flex", alignItems: "center", justifyContent: "center",
+    // Top hero overview (Option B structure + Option 3 pure typography)
+    hero: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "stretch",
+        marginBottom: "11rem",
     },
-    previewImg: { width: "160rem", height: "160rem", display: "block" },
+    previewWrap: {
+        width: "172rem",
+        height: "172rem",
+        flexShrink: 0,
+        position: "relative",
+        overflow: "hidden",
+        backgroundColor: "rgba(12, 22, 36, 0.90)",
+        border: "1rem solid rgba(255, 255, 255, 0.28)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+    },
+    previewImg: {
+        width: "172rem",
+        height: "172rem",
+        display: "block",
+    },
     previewBadge: {
-        position: "absolute", left: "6rem", bottom: "6rem",
-        padding: "2rem 7rem", borderRadius: "3rem",
-        backgroundColor: "rgba(10, 14, 20, 0.78)", color: "#dce6f2", fontSize: "12rem",
+        position: "absolute",
+        left: "6rem",
+        bottom: "6rem",
+        padding: "2rem 7rem",
+        borderRadius: "2rem",
+        backgroundColor: "rgba(0, 0, 0, 0.78)",
+        color: "rgba(255, 255, 255, 0.92)",
+        fontSize: "11rem",
     },
-    previewInfoCol: {
-        flex: 1, marginLeft: "14rem", display: "flex", flexDirection: "column",
-        justifyContent: "space-between", minWidth: 0,
+    heroRight: {
+        flex: 1,
+        marginLeft: "16rem",
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "space-between",
+        minWidth: 0,
     },
-    previewTopRow: {
-        display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+    heroTitle: {
+        fontSize: "15rem",
+        fontWeight: 700,
+        color: "#ffffff",
+        textTransform: "uppercase",
+        letterSpacing: "0.45rem",
+        lineHeight: 1.2,
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
     },
-    heading: {
-        fontSize: "16rem", textTransform: "uppercase",
-        color: "var(--menuTitleNormal)", letterSpacing: "1rem",
+    heroSub: {
+        fontSize: "12.5rem",
+        color: "rgba(255, 255, 255, 0.66)",
+        marginTop: "2rem",
+        lineHeight: 1.25,
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
     },
-    previewRecipe: {
-        fontSize: "14rem", color: "#eef2f6", lineHeight: 1.3, marginTop: "4rem",
+    statList: {
+        display: "flex",
+        flexDirection: "column",
+        marginTop: "6rem",
     },
-    previewSummary: {
-        fontSize: "13rem", color: "#b8c7d8", lineHeight: 1.35, marginTop: "4rem",
+    statRow: {
+        display: "flex",
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "center",
+        height: "17rem",
+    },
+    statKey: {
+        fontSize: "11rem",
+        color: "rgba(255, 255, 255, 0.62)",
+        letterSpacing: "0.5rem",
+        textTransform: "uppercase",
+    },
+    statVal: {
+        fontSize: "12rem",
+        fontWeight: 700,
+        color: "#ffffff",
+    },
+    heroActions: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        marginTop: "6rem",
+    },
+    btnPrimary: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        minWidth: 0,
+        height: "30rem",
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(75, 195, 241, 0.20)",
+        border: "1rem solid rgba(75, 195, 241, 0.78)",
+        color: "#ffffff",
+        fontSize: "12rem",
+        fontWeight: 700,
+        letterSpacing: "0.45rem",
+        textTransform: "uppercase",
+        cursor: "pointer",
+        boxSizing: "border-box",
+    },
+    diceIcon: {
+        width: "16rem",
+        height: "16rem",
+        marginRight: "7rem",
+        display: "block",
+    },
+    btnNeutral: {
+        width: "76rem",
+        height: "30rem",
+        marginLeft: "6rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(255, 255, 255, 0.12)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
+        color: "rgba(255, 255, 255, 0.88)",
+        fontSize: "11.5rem",
+        letterSpacing: "0.35rem",
+        textTransform: "uppercase",
+        cursor: "pointer",
+        flexShrink: 0,
+    },
+    seedRow: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        marginTop: "5rem",
+    },
+    seedWrap: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        height: "27rem",
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        padding: "0 9rem",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.56)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
+        minWidth: 0,
+        boxSizing: "border-box",
+    },
+    seedTag: {
+        fontSize: "10.5rem",
+        color: "rgba(255, 255, 255, 0.62)",
+        letterSpacing: "0.45rem",
+        textTransform: "uppercase",
+        marginRight: "8rem",
+        flexShrink: 0,
+    },
+    seedInput: {
+        flex: 1,
+        minWidth: 0,
+        height: "23rem",
+        backgroundColor: "transparent",
+        border: "none",
+        color: "#ffffff",
+        fontSize: "13rem",
+        fontWeight: 700,
+        outline: "none",
+    },
+    btnCopy: {
+        width: "76rem",
+        height: "27rem",
+        marginLeft: "6rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(255, 255, 255, 0.12)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
+        color: "rgba(255, 255, 255, 0.88)",
+        fontSize: "11.5rem",
+        letterSpacing: "0.35rem",
+        textTransform: "uppercase",
+        cursor: "pointer",
+        flexShrink: 0,
     },
     legend: {
-        display: "flex", flexDirection: "row", flexWrap: "wrap", alignItems: "center",
-        fontSize: "11rem", color: "#9eb0c4", marginTop: "6rem",
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        marginTop: "5rem",
+        fontSize: "11rem",
+        color: "rgba(255, 255, 255, 0.64)",
     },
-    legendItem: { display: "flex", flexDirection: "row", alignItems: "center", marginRight: "10rem" },
-    swatch: { width: "8rem", height: "8rem", borderRadius: "2rem", marginRight: "4rem", display: "inline-block" },
-    previewActions: {
-        display: "flex", flexDirection: "row", alignItems: "center", marginTop: "8rem",
+    legendItem: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        marginRight: "14rem",
     },
-    info: { margin: "0 24rem 6rem 24rem", fontSize: "13rem", lineHeight: 1.35, opacity: 0.78 },
-    customGroup: {
-        margin: "2rem 12rem 6rem 12rem", padding: "4rem 0",
-        borderRadius: "4rem", backgroundColor: "rgba(255, 255, 255, 0.03)",
-        border: "1rem solid rgba(255, 255, 255, 0.07)",
+    swatch: {
+        width: "8rem",
+        height: "8rem",
+        borderRadius: "1rem",
+        marginRight: "5rem",
+        display: "inline-block",
     },
-    cycler: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
-    arrow: {
-        width: "26rem", height: "26rem", display: "flex", alignItems: "center", justifyContent: "center",
-        borderRadius: "4rem", backgroundColor: "rgba(255,255,255,0.09)", cursor: "pointer", fontSize: "17rem",
+
+    // Native CS2 2-tab switcher
+    tabBar: {
+        display: "flex",
+        flexDirection: "row",
+        height: "32rem",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.34)",
+        border: "1rem solid rgba(255, 255, 255, 0.20)",
+        overflow: "hidden",
+        marginBottom: "11rem",
+    },
+    tabBtn: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        minWidth: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        fontSize: "12rem",
+        letterSpacing: "0.55rem",
+        textTransform: "uppercase",
+        color: "rgba(255, 255, 255, 0.66)",
+        cursor: "pointer",
+        position: "relative",
+        borderBottom: "2rem solid transparent",
+        boxSizing: "border-box",
+    },
+    tabBtnActive: {
+        backgroundColor: "rgba(255, 255, 255, 0.17)",
+        color: "#ffffff",
+        fontWeight: 700,
+        borderBottom: "2rem solid #4bc3f1",
+    },
+    tabDivider: {
+        width: "1rem",
+        margin: "4rem 0",
+        backgroundColor: "rgba(255, 255, 255, 0.16)",
+    },
+
+    // Tab 1 sections
+    section: {
+        display: "flex",
+        flexDirection: "column",
+        marginBottom: "9rem",
+    },
+    sectionLabel: {
+        fontSize: "11rem",
+        letterSpacing: "0.55rem",
+        textTransform: "uppercase",
+        color: "rgba(255, 255, 255, 0.66)",
+        marginBottom: "5rem",
+    },
+    pillTrack: {
+        display: "flex",
+        flexDirection: "row",
+        height: "29rem",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.30)",
+        border: "1rem solid rgba(255, 255, 255, 0.13)",
+        overflow: "hidden",
+    },
+    pillOpt: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        minWidth: 0,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        fontSize: "12rem",
+        color: "rgba(255, 255, 255, 0.86)",
+        cursor: "pointer",
+        borderLeft: "1rem solid rgba(255, 255, 255, 0.10)",
+        whiteSpace: "nowrap",
+        padding: "0 4rem",
+        boxSizing: "border-box",
+    },
+    pillOptFirst: {
+        borderLeft: "none",
+    },
+    pillOptActive: {
+        backgroundColor: "rgba(75, 195, 241, 0.20)",
+        color: "#ffffff",
+        fontWeight: 700,
+        border: "1rem solid rgba(75, 195, 241, 0.78)",
+    },
+
+    // River 3x2 grid
+    gridRow: {
+        display: "flex",
+        flexDirection: "row",
+        marginBottom: "4rem",
+    },
+    gridCard: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        minWidth: 0,
+        height: "28rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.30)",
+        border: "1rem solid rgba(255, 255, 255, 0.13)",
+        color: "rgba(255, 255, 255, 0.86)",
+        fontSize: "12rem",
+        cursor: "pointer",
+        whiteSpace: "nowrap",
+        marginRight: "5rem",
+        boxSizing: "border-box",
+    },
+    gridCardLast: {
+        marginRight: 0,
+    },
+    gridCardActive: {
+        backgroundColor: "rgba(75, 195, 241, 0.20)",
+        border: "1rem solid rgba(75, 195, 241, 0.78)",
+        color: "#ffffff",
+        fontWeight: 700,
+    },
+
+    // Paired 2-column row (Streams + Lakes)
+    twoCol: {
+        display: "flex",
+        flexDirection: "row",
+        marginBottom: "9rem",
+    },
+    colHalfLeft: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        marginRight: "7rem",
+        minWidth: 0,
+    },
+    colHalfRight: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        marginLeft: "7rem",
+        minWidth: 0,
+    },
+
+    // Region 5x3 grid with biome accent ticks
+    regionCard: {
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        width: 0,
+        height: "27rem",
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.30)",
+        border: "1rem solid rgba(255, 255, 255, 0.13)",
+        color: "rgba(255, 255, 255, 0.86)",
+        fontSize: "11.5rem",
+        cursor: "pointer",
+        marginRight: "4rem",
+        overflow: "hidden",
+        minWidth: 0,
+        boxSizing: "border-box",
+    },
+    regionCardActive: {
+        backgroundColor: "rgba(75, 195, 241, 0.20)",
+        border: "1rem solid rgba(75, 195, 241, 0.78)",
+        color: "#ffffff",
+        fontWeight: 700,
+    },
+    regionTick: {
+        width: "3rem",
+        height: "15rem",
+        marginLeft: "2rem",
+        borderRadius: "1rem",
+        flexShrink: 0,
+    },
+    regionTickActive: {
+        height: "21rem",
+    },
+    regionLabel: {
+        flex: 1,
+        textAlign: "center",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        padding: "0 3rem",
+    },
+
+    // Tab 2: Sliders & Advanced
+    sliderRow: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        height: "38rem",
+    },
+    sliderLabel: {
+        width: "180rem",
+        flexShrink: 0,
+        fontSize: "12rem",
+        letterSpacing: "0.45rem",
+        textTransform: "uppercase",
+        color: "rgba(255, 255, 255, 0.86)",
+    },
+    sliderTrackHit: {
+        flex: 1,
+        height: "26rem",
+        display: "flex",
+        alignItems: "center",
+        cursor: "pointer",
+        position: "relative",
+    },
+    sliderTrack: {
+        width: "100%",
+        height: "6rem",
+        borderRadius: "2rem",
+        backgroundColor: "rgba(0, 0, 0, 0.50)",
+        border: "1rem solid rgba(255, 255, 255, 0.18)",
+        position: "relative",
+    },
+    sliderFill: {
+        position: "absolute",
+        left: 0,
+        top: 0,
+        height: "6rem",
+        borderRadius: "2rem",
+        backgroundColor: "#4bc3f1",
+    },
+    sliderThumb: {
+        position: "absolute",
+        top: "-5rem",
+        width: "6rem",
+        height: "14rem",
+        marginLeft: "-3rem",
+        borderRadius: "2rem",
+        backgroundColor: "#ffffff",
+    },
+    sliderVal: {
+        width: "56rem",
+        flexShrink: 0,
+        textAlign: "right",
+        fontSize: "12.5rem",
+        fontWeight: 700,
+        color: "#ffffff",
+    },
+    divider: {
+        height: "1rem",
+        backgroundColor: "rgba(255, 255, 255, 0.14)",
+        margin: "12rem 0 15rem 0",
+    },
+    advRow: {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        marginBottom: "11rem",
+        minHeight: "31rem",
+    },
+    advLabel: {
+        width: "126rem",
+        flexShrink: 0,
+        fontSize: "12rem",
+        letterSpacing: "0.45rem",
+        textTransform: "uppercase",
+        color: "rgba(255, 255, 255, 0.86)",
+    },
+    advControl: {
+        flex: 1,
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        minWidth: 0,
+    },
+    codeInput: {
+        flex: 1,
+        minWidth: 0,
+        height: "31rem",
+        padding: "0 10rem",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.56)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
+        color: "rgba(255, 255, 255, 0.90)",
+        fontSize: "11.5rem",
+        outline: "none",
+    },
+    applyBtn: {
+        width: "74rem",
+        height: "31rem",
+        marginLeft: "6rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(255, 255, 255, 0.12)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
+        color: "#ffffff",
+        fontSize: "11.5rem",
+        letterSpacing: "0.35rem",
+        textTransform: "uppercase",
+        cursor: "pointer",
+        flexShrink: 0,
+    },
+    cyclerArrow: {
+        width: "31rem",
+        height: "31rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(255, 255, 255, 0.12)",
+        border: "1rem solid rgba(255, 255, 255, 0.16)",
+        color: "#ffffff",
+        fontSize: "15rem",
+        fontWeight: 700,
+        cursor: "pointer",
+        flexShrink: 0,
+    },
+    cyclerVal: {
+        flex: 1,
+        height: "31rem",
         margin: "0 4rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(0, 0, 0, 0.30)",
+        border: "1rem solid rgba(255, 255, 255, 0.14)",
+        color: "#ffffff",
+        fontSize: "12.5rem",
+        cursor: "pointer",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        padding: "0 8rem",
     },
-    value: { minWidth: "146rem", textAlign: "center", padding: "0 6rem" },
-    dim: { opacity: 0.55 },
-    button: {
-        padding: "4rem 10rem", margin: "0 0 0 6rem", borderRadius: "4rem",
-        backgroundColor: "rgba(255,255,255,0.11)", border: "1rem solid rgba(255,255,255,0.14)",
-        color: "#eef2f6", cursor: "pointer", fontSize: "13rem",
+    repeatBtn: {
+        flex: 1,
+        height: "31rem",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(255, 255, 255, 0.12)",
+        border: "1rem solid rgba(255, 255, 255, 0.20)",
+        color: "rgba(255, 255, 255, 0.88)",
+        fontSize: "12rem",
+        cursor: "pointer",
     },
-    smallBtn: {
-        padding: "3rem 9rem", margin: "0 6rem 0 0", borderRadius: "4rem",
-        backgroundColor: "rgba(255,255,255,0.11)", border: "1rem solid rgba(255,255,255,0.14)",
-        color: "#eef2f6", cursor: "pointer", fontSize: "12rem",
+    feedbackOk: {
+        fontSize: "11.5rem",
+        color: "#8ad49c",
+        marginTop: "-6rem",
+        marginBottom: "8rem",
+        marginLeft: "126rem",
     },
-    darkInput: {
-        height: "26rem", padding: "2rem 8rem", borderRadius: "4rem",
-        backgroundColor: "rgba(14, 18, 24, 0.86)", color: "#eef2f6",
-        border: "1rem solid rgba(255, 255, 255, 0.22)", fontSize: "14rem",
+    feedbackErr: {
+        fontSize: "11.5rem",
+        color: "#f08a80",
+        marginTop: "-6rem",
+        marginBottom: "8rem",
+        marginLeft: "126rem",
     },
-    feedback: { fontSize: "12rem", color: "#8ad49c", marginLeft: "6rem" },
-    feedbackErr: { fontSize: "12rem", color: "#f08a80", marginLeft: "6rem" },
+
+    // Non-layout-shifting hover tooltip bar (zero helper paragraphs on screen unless hovering)
+    tooltipBar: {
+        position: "absolute",
+        left: "20rem",
+        right: "20rem",
+        bottom: "2rem",
+        padding: "5rem 10rem",
+        borderRadius: "3rem",
+        backgroundColor: "rgba(10, 12, 14, 0.92)",
+        border: "1rem solid rgba(255, 255, 255, 0.24)",
+        color: "rgba(255, 255, 255, 0.92)",
+        fontSize: "11.5rem",
+        lineHeight: 1.3,
+        pointerEvents: "none",
+        zIndex: 20,
+    },
 };
 
-/**
- * The shared body of Cycler and Stepper: "prev | value | next". The ids (rm-<slug>-row, -prev, -value, -next) and the
- * probeRows entry are what the self-test's menu check finds the row by, so they must stay as they are.
- */
-function ArrowRow({ step, name, probeLabel, options, symbols, valueStyle, onValueClick }) {
-    const id = "rm-" + slug(probeLabel || "");
-    if (probeLabel) {
-        probeRows[probeLabel] = { value: name, step, options, id };
-    }
-    return h("div", { style: styles.cycler, id: id + "-row" },
-        h("div", { style: styles.arrow, id: id + "-prev", onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, symbols[0]),
-        h("div", { style: valueStyle, id: id + "-value", onClick: onValueClick }, name),
-        h("div", { style: styles.arrow, id: id + "-next", onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, symbols[1]));
-}
-
-/** "‹ value ›": arrows step through options; clicking the value steps forward. */
-function Cycler({ options, current, onPick, dim, probeLabel }) {
-    const n = options.length;
-    const index = n ? Math.max(0, options.findIndex((o) => o.id === current)) : 0;
+function buildProbeEntry(label, options, currentId, onPick, prevElId, nextElId) {
+    const id = "rm-" + slug(label);
+    const n = options ? options.length : 0;
+    const idx = n ? Math.max(0, options.findIndex((o) => o.id === currentId)) : 0;
+    const name = n ? options[idx].name : String(currentId || "");
     const step = (d) => {
         if (!n) return;
-        onPick(options[((index + d) % n + n) % n].id);
+        const nextIdx = ((idx + d) % n + n) % n;
+        onPick(options[nextIdx].id);
     };
-    const name = n ? options[index].name : current;
-    return h(ArrowRow, {
-        step, name, probeLabel, options: n, symbols: ["‹", "›"],
-        valueStyle: dim ? { ...styles.value, ...styles.dim } : styles.value,
-        onValueClick: () => step(1),
-    });
-}
-
-/** A percentage in 10 % steps between min and max. */
-function Stepper({ value, min, max, onPick, probeLabel }) {
-    const clamp = (v) => Math.max(min, Math.min(max, v));
-    const step = (d) => {
-        const next = clamp(value + 10 * d);
-        if (next !== value) {
-            onPick(next);
-        }
+    const nextIdx = n ? (idx + 1) % n : 0;
+    const prevIdx = n ? (idx - 1 + n) % n : 0;
+    return {
+        value: name,
+        step,
+        options: n,
+        id,
+        nextElId: nextElId || (n ? id + "-opt-" + slug(options[nextIdx].id) : null),
+        prevElId: prevElId || (n ? id + "-opt-" + slug(options[prevIdx].id) : null),
     };
-    return h(ArrowRow, {
-        step, name: value + " %", probeLabel, options: 0, symbols: ["−", "+"], valueStyle: styles.value,
-    });
 }
 
-function Row(label, control) {
-    const tagged = control && (control.type === Cycler || control.type === Stepper)
-        ? React.cloneElement(control, { probeLabel: label })
-        : control;
-    if (!tagged || tagged === control) {
-        probeRows[label] = probeRows[label] || { value: null, step: null, options: 0, id: null };
-    }
-    return h(Field, { label }, tagged);
+function buildProbeSlider(label, value, min, max, onPick) {
+    return {
+        value: value + " %",
+        step: (d) => {
+            const next = Math.max(min, Math.min(max, value + 10 * d));
+            if (next !== value) onPick(next);
+        },
+        options: 0,
+        id: "rm-" + slug(label),
+        nextElId: null,
+        prevElId: null,
+    };
 }
 
-/** Dark-styled seed box: typed seed is committed on blur or Enter. */
-function SeedBox({ seed }) {
+/** Inline editable seed field inside the Hero block. */
+function SeedInput({ seed }) {
     const [text, setText] = React.useState(String(seed));
     const [editing, setEditing] = React.useState(false);
     React.useEffect(() => {
@@ -251,59 +795,328 @@ function SeedBox({ seed }) {
             setText(String(seed));
         }
     };
-    return h("input", {
-        type: "text",
-        id: "rm-seed-input",
-        value: text,
-        maxLength: 10,
-        style: { ...styles.darkInput, width: "124rem", textAlign: "right" },
-        onFocus: () => setEditing(true),
-        onChange: (e) => setText(e.target.value),
-        onBlur: commit,
-        onKeyDown: (e) => {
-            if (e.keyCode === 13) {
-                if (e.currentTarget && typeof e.currentTarget.blur === "function") {
-                    e.currentTarget.blur();
-                } else {
-                    commit();
+    return h("div", { style: styles.seedWrap, id: "rm-Seed-row" },
+        h("span", { style: styles.seedTag }, "Seed"),
+        h("input", {
+            type: "text",
+            id: "rm-seed-input",
+            value: text,
+            maxLength: 10,
+            style: styles.seedInput,
+            onFocus: () => setEditing(true),
+            onChange: (e) => setText(e.target.value),
+            onBlur: commit,
+            onKeyDown: (e) => {
+                if (e.keyCode === 13) {
+                    if (e.currentTarget && typeof e.currentTarget.blur === "function") {
+                        e.currentTarget.blur();
+                    } else {
+                        commit();
+                    }
                 }
-            }
-        },
-    });
+            },
+        }));
 }
 
-/** Dark-styled shareable map code box with Copy button & paste-to-apply. */
-function CodeBox({ code, feedback, feedbackSeq }) {
-    const [text, setText] = React.useState(code || "");
-    const [editing, setEditing] = React.useState(false);
+/** Hero top block: 1:1 live map preview on left + stats, New Seed (Dice.svg), Reset, Seed + Copy on right. */
+function HeroOverview({ s, preview, onHover }) {
     const [copied, setCopied] = React.useState(false);
-    const [shownFb, setShownFb] = React.useState("");
-    const inputRef = React.useRef(null);
+    React.useEffect(() => {
+        if (!copied) return;
+        const t = setTimeout(() => setCopied(false), 1600);
+        return () => clearTimeout(t);
+    }, [copied]);
+
+    const stale = !preview || preview.key !== s.previewKey;
+    const isErr = !stale && preview && preview.status === "error";
+    const hasImg = !!(preview && preview.image);
+    const loadingText = !hasImg ? "Generating preview..." : "Updating...";
+
+    const seaName = findOptionName(s.seas, s.sea, s.sea);
+    const landName = findOptionName(s.lands, s.land, s.land);
+    const riverName = findOptionName(s.rivers, s.river, s.river);
+    const regionName = findOptionName(s.regions, s.region, s.region);
+
+    let titleText;
+    if (s.sea === "Random" && s.land === "Random") {
+        titleText = "Surprise Map";
+    } else if (s.sea === "Random") {
+        titleText = "Any Coast  ·  " + landName;
+    } else if (s.land === "Random") {
+        titleText = seaName + "  ·  Any Terrain";
+    } else {
+        titleText = seaName + "  ·  " + landName;
+    }
+
+    const subText = s.river === "Random"
+        ? (preview && preview.recipe ? preview.recipe : regionName + " · Random river")
+        : regionName + " · " + (s.river === "None" ? "No river" : "River: " + riverName.toLowerCase());
+
+    const landStat = preview && typeof preview.landPct === "number" ? preview.landPct + "%" : "—";
+    const lakesStat = preview && typeof preview.lakeCount === "number" ? String(preview.lakeCount) : "—";
+    const climateStat = (preview && preview.biomeName) ? preview.biomeName : regionName;
+
+    const onCopy = () => {
+        playSound("select-item");
+        copyTextToClipboard(s.mapCode || "");
+        setCopied(true);
+    };
+
+    return h("div", { style: styles.hero, id: "rm-preview-card" },
+        h("div", {
+            style: styles.previewWrap,
+            id: "rm-preview-btn",
+            onClick: () => {
+                playSound("select-item");
+                API.trigger("randomMap", "requestPreview", "force");
+            },
+            onMouseEnter: () => onHover("Click map preview to force a refresh."),
+            onMouseLeave: () => onHover(""),
+        },
+            hasImg
+                ? h("img", { src: preview.image, style: styles.previewImg, id: "rm-preview-img" })
+                : h("div", { style: { fontSize: "12rem", color: isErr ? "#f08a80" : "rgba(255, 255, 255, 0.65)", textAlign: "center", padding: "12rem" } },
+                    isErr ? "Preview failed — click to retry" : "Rendering map..."),
+            stale ? h("div", { style: styles.previewBadge }, loadingText) : null),
+        h("div", { style: styles.heroRight },
+            h("div", null,
+                h("div", { style: styles.heroTitle }, titleText),
+                h("div", { style: styles.heroSub }, subText),
+                h("div", { style: styles.statList },
+                    h("div", { style: styles.statRow },
+                        h("span", { style: styles.statKey }, "Land"),
+                        h("span", { style: styles.statVal }, landStat)),
+                    h("div", { style: styles.statRow },
+                        h("span", { style: styles.statKey }, "Lakes"),
+                        h("span", { style: styles.statVal }, lakesStat)),
+                    h("div", { style: styles.statRow },
+                        h("span", { style: styles.statKey }, "Climate"),
+                        h("span", { style: styles.statVal }, climateStat)))),
+            h("div", null,
+                h("div", { style: styles.heroActions },
+                    h("div", {
+                        id: "rm-roll-top",
+                        className: "rm-btn-primary",
+                        style: styles.btnPrimary,
+                        onClick: () => set("dice", ""),
+                        onMouseEnter: () => playSound("hover-item"),
+                    },
+                        h("img", { src: "Media/Glyphs/Dice.svg", style: styles.diceIcon }),
+                        "New Seed"),
+                    h("div", {
+                        id: "rm-reset-btn",
+                        className: "rm-btn",
+                        style: styles.btnNeutral,
+                        onClick: () => set("reset", ""),
+                        onMouseEnter: () => playSound("hover-item"),
+                    }, "Reset")),
+                h("div", { style: styles.seedRow },
+                    h(SeedInput, { seed: s.seed }),
+                    h("div", {
+                        id: "rm-code-copy",
+                        className: "rm-btn",
+                        style: styles.btnCopy,
+                        onClick: onCopy,
+                        onMouseEnter: () => {
+                            playSound("hover-item");
+                            onHover("Copy shareable map code: " + (s.mapCode || ""));
+                        },
+                        onMouseLeave: () => onHover(""),
+                    }, copied ? "Copied" : "Copy")),
+                h("div", { style: styles.legend },
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#ec4e48" } }), "Start"),
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#f6cc44" } }), "Highway"),
+                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#e0e4ee" } }), "Rail")))));
+}
+
+/** Flat CS2 segmented strip (Coastline, Terrain, Streams, Lakes, Next map). */
+function PillStrip({ label, probeLabel, options, current, onPick, compact, onHover }) {
+    const pLabel = probeLabel || label;
+    const id = "rm-" + slug(pLabel);
+    return h("div", { style: compact ? null : styles.section },
+        label ? h("div", { style: styles.sectionLabel }, label) : null,
+        h("div", { style: compact ? { ...styles.pillTrack, height: "28rem" } : styles.pillTrack, id: id + "-row" },
+            (options || []).map((opt, i) => {
+                const active = opt.id === current;
+                const optStyle = {
+                    ...styles.pillOpt,
+                    ...(i === 0 ? styles.pillOptFirst : null),
+                    ...(active ? styles.pillOptActive : null),
+                    ...(compact ? { fontSize: "11.5rem" } : null),
+                };
+                return h("div", {
+                    key: opt.id,
+                    id: id + "-opt-" + slug(opt.id),
+                    className: active ? "rm-opt-active" : "rm-opt",
+                    style: optStyle,
+                    onClick: () => onPick(opt.id),
+                    onMouseEnter: () => {
+                        playSound("hover-item");
+                        if (onHover && opt.info) onHover(opt.name + " — " + opt.info);
+                    },
+                    onMouseLeave: () => { if (onHover && opt.info) onHover(""); },
+                }, opt.name);
+            })));
+}
+
+/** 3x2 self-explanatory River grid with hover descriptions. */
+function RiverGrid({ options, current, onPick, onHover }) {
+    const id = "rm-River";
+    const rows = [options.slice(0, 3), options.slice(3, 6)];
+    return h("div", { style: styles.section, id: id + "-row" },
+        h("div", { style: styles.sectionLabel }, "River"),
+        rows.map((row, ri) =>
+            h("div", { key: ri, style: ri === rows.length - 1 ? { ...styles.gridRow, marginBottom: 0 } : styles.gridRow },
+                row.map((opt, ci) => {
+                    const active = opt.id === current;
+                    const st = {
+                        ...styles.gridCard,
+                        ...(ci === row.length - 1 ? styles.gridCardLast : null),
+                        ...(active ? styles.gridCardActive : null),
+                    };
+                    return h("div", {
+                        key: opt.id,
+                        id: id + "-opt-" + slug(opt.id),
+                        className: active ? "rm-opt-active" : "rm-opt",
+                        style: st,
+                        onClick: () => onPick(opt.id),
+                        onMouseEnter: () => {
+                            playSound("hover-item");
+                            if (opt.info) onHover(opt.name + " — " + opt.info);
+                        },
+                        onMouseLeave: () => onHover(""),
+                    }, opt.name);
+                }))));
+}
+
+/** 5x3 Region biome grid with subtle biome color accent ticks and hover descriptions. */
+function RegionGrid({ options, current, onPick, onHover }) {
+    const id = "rm-Region";
+    const rows = [];
+    for (let i = 0; i < options.length; i += 5) {
+        rows.push(options.slice(i, i + 5));
+    }
+    return h("div", { style: { ...styles.section, marginBottom: 0 }, id: id + "-row" },
+        h("div", { style: styles.sectionLabel }, "Region"),
+        rows.map((row, ri) =>
+            h("div", { key: ri, style: ri === rows.length - 1 ? { ...styles.gridRow, marginBottom: 0 } : styles.gridRow },
+                row.map((opt, ci) => {
+                    const active = opt.id === current;
+                    const tickCol = REGION_ACCENTS[opt.id] || "#9eb0c4";
+                    const st = {
+                        ...styles.regionCard,
+                        ...(ci === row.length - 1 ? styles.gridCardLast : null),
+                        ...(active ? styles.regionCardActive : null),
+                    };
+                    const shortName = REGION_SHORT[opt.id] || opt.name;
+                    return h("div", {
+                        key: opt.id,
+                        id: id + "-opt-" + slug(opt.id),
+                        className: active ? "rm-opt-active" : "rm-opt",
+                        style: st,
+                        onClick: () => onPick(opt.id),
+                        onMouseEnter: () => {
+                            playSound("hover-item");
+                            if (opt.info) onHover(opt.name + " — " + opt.info);
+                        },
+                        onMouseLeave: () => onHover(""),
+                    },
+                        h("span", {
+                            style: {
+                                ...styles.regionTick,
+                                ...(active ? styles.regionTickActive : null),
+                                backgroundColor: tickCol,
+                                opacity: active ? 1 : 0.78,
+                            },
+                        }),
+                        h("span", { style: styles.regionLabel }, shortName));
+                }))));
+}
+
+/** Interactive CS2-native sky-blue slider (click or drag in 10% steps). */
+function SliderRow({ label, value, min, max, onPick }) {
+    const trackRef = React.useRef(null);
+    const [dragVal, setDragVal] = React.useState(null);
+    const draggingRef = React.useRef(false);
+    const latestValRef = React.useRef(value);
+
+    const shown = dragVal !== null ? dragVal : value;
+    const frac = max > min ? Math.max(0, Math.min(1, (shown - min) / (max - min))) : 0;
+
+    const valFromClientX = (clientX) => {
+        const el = trackRef.current;
+        if (!el) return value;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width <= 0) return value;
+        const t = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+        const raw = min + t * (max - min);
+        return Math.max(min, Math.min(max, Math.round(raw / 10) * 10));
+    };
 
     React.useEffect(() => {
-        if (!editing) {
-            setText(code || "");
-        }
+        const onMove = (e) => {
+            if (!draggingRef.current) return;
+            const next = valFromClientX(e.clientX);
+            latestValRef.current = next;
+            setDragVal(next);
+        };
+        const onUp = () => {
+            if (!draggingRef.current) return;
+            draggingRef.current = false;
+            const finalVal = latestValRef.current;
+            setDragVal(null);
+            if (finalVal !== value) {
+                onPick(finalVal);
+            }
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+        return () => {
+            window.removeEventListener("mousemove", onMove);
+            window.removeEventListener("mouseup", onUp);
+        };
+    }, [value, min, max, onPick]);
+
+    const id = "rm-" + slug(label);
+
+    return h("div", { style: styles.sliderRow, id: id + "-row" },
+        h("div", { style: styles.sliderLabel }, label),
+        h("div", {
+            ref: trackRef,
+            id: id + "-track",
+            style: styles.sliderTrackHit,
+            onMouseDown: (e) => {
+                draggingRef.current = true;
+                const next = valFromClientX(e.clientX);
+                latestValRef.current = next;
+                setDragVal(next);
+            },
+            onMouseEnter: () => playSound("hover-item"),
+        },
+            h("div", { style: styles.sliderTrack },
+                h("div", { style: { ...styles.sliderFill, width: (frac * 100) + "%" } }),
+                h("div", { style: { ...styles.sliderThumb, left: (frac * 100) + "%" } }))),
+        h("div", { style: styles.sliderVal, id: id + "-value" }, shown + "%"));
+}
+
+/** Shareable map code paste & apply row on Tab 2. */
+function CodeApplyRow({ code, feedback, feedbackSeq }) {
+    const [text, setText] = React.useState(code || "");
+    const [editing, setEditing] = React.useState(false);
+    const [shownFb, setShownFb] = React.useState("");
+
+    React.useEffect(() => {
+        if (!editing) setText(code || "");
     }, [code, editing]);
 
     React.useEffect(() => {
-        if (!feedbackSeq || !feedback) {
-            return;
-        }
+        if (!feedbackSeq || !feedback) return;
         setShownFb(feedback);
         const t = setTimeout(() => setShownFb(""), 2600);
         return () => clearTimeout(t);
     }, [feedback, feedbackSeq]);
 
-    React.useEffect(() => {
-        if (!copied) {
-            return;
-        }
-        const t = setTimeout(() => setCopied(false), 1600);
-        return () => clearTimeout(t);
-    }, [copied]);
-
-    const commit = () => {
+    const apply = () => {
         setEditing(false);
         const trimmed = text.trim();
         if (trimmed && trimmed !== code) {
@@ -313,100 +1126,61 @@ function CodeBox({ code, feedback, feedbackSeq }) {
         }
     };
 
-    const onCopy = () => {
-        playSound("select-item");
-        copyTextToClipboard(code || "");
-        if (inputRef.current && typeof inputRef.current.select === "function") {
-            inputRef.current.select();
-        }
-        setCopied(true);
-    };
-
-    return h("div", { style: { display: "flex", flexDirection: "column", alignItems: "flex-end" } },
-        h("div", { style: styles.cycler },
-            h("input", {
-                ref: inputRef,
-                type: "text",
-                id: "rm-code-input",
-                value: text,
-                maxLength: 80,
-                style: { ...styles.darkInput, width: "228rem", fontSize: "11.5rem", textAlign: "left" },
-                onFocus: () => setEditing(true),
-                onChange: (e) => setText(e.target.value),
-                onBlur: commit,
-                onKeyDown: (e) => {
-                    if (e.keyCode === 13) {
-                        if (e.currentTarget && typeof e.currentTarget.blur === "function") {
-                            e.currentTarget.blur();
-                        } else {
-                            commit();
-                        }
-                    }
-                },
-            }),
-            h("div", {
-                id: "rm-code-copy",
-                style: styles.button,
-                onClick: onCopy,
-                onMouseEnter: () => playSound("hover-item"),
-            }, copied ? "Copied" : "Copy")),
+    return h(React.Fragment, null,
+        h("div", { style: styles.advRow, id: "rm-Mapcode-row" },
+            h("div", { style: styles.advLabel }, "Map code"),
+            h("div", { style: styles.advControl },
+                h("input", {
+                    type: "text",
+                    id: "rm-code-input",
+                    value: text,
+                    maxLength: 80,
+                    style: styles.codeInput,
+                    onFocus: () => setEditing(true),
+                    onChange: (e) => setText(e.target.value),
+                    onBlur: () => setEditing(false),
+                    onKeyDown: (e) => {
+                        if (e.keyCode === 13) apply();
+                    },
+                }),
+                h("div", {
+                    id: "rm-code-apply",
+                    className: "rm-btn",
+                    style: styles.applyBtn,
+                    onClick: apply,
+                    onMouseEnter: () => playSound("hover-item"),
+                }, "Apply"))),
         shownFb
-            ? h("div", { style: shownFb.indexOf("Invalid") >= 0 ? styles.feedbackErr : styles.feedback }, shownFb)
+            ? h("div", { style: shownFb.indexOf("Invalid") >= 0 ? styles.feedbackErr : styles.feedbackOk }, shownFb)
             : null);
 }
 
-/** Compact live 2D shaded-relief map preview banner (replaces CS2's giant generic placeholder). */
-function PreviewBanner({ s, preview }) {
-    const stale = !preview || preview.key !== s.previewKey;
-    const hasImg = !!(preview && preview.image);
-    const loadingText = !hasImg ? "Generating preview..." : "Updating...";
-
-    return h("div", { style: styles.previewCard, id: "rm-preview-card" },
-        h("div", { style: styles.previewImgWrap },
-            hasImg
-                ? h("img", { src: preview.image, style: styles.previewImg, id: "rm-preview-img" })
-                : h("div", { style: { fontSize: "12rem", color: "#9eb0c4", textAlign: "center", padding: "12rem" } }, "Rendering map..."),
-            stale ? h("div", { style: styles.previewBadge }, loadingText) : null),
-        h("div", { style: styles.previewInfoCol },
-            h("div", null,
-                h("div", { style: styles.previewTopRow },
-                    h("div", { style: styles.heading }, "Map generator"),
-                    h("div", {
-                        id: "rm-reset-btn",
-                        style: { ...styles.smallBtn, margin: 0 },
-                        onClick: () => set("reset", ""),
-                        onMouseEnter: () => playSound("hover-item"),
-                    }, "Reset")),
-                h("div", { style: styles.previewRecipe },
-                    preview && preview.recipe ? preview.recipe : s.preset),
-                h("div", { style: styles.previewSummary },
-                    preview && preview.summary ? preview.summary : "Preview matches the upcoming seed #" + s.seed),
-                h("div", { style: styles.legend },
-                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#ec4e48" } }), "Start"),
-                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#f6cc44" } }), "Highway"),
-                    h("span", { style: styles.legendItem }, h("span", { style: { ...styles.swatch, backgroundColor: "#e0e4ee" } }), "Rail"))),
-            h("div", { style: styles.previewActions },
-                h("div", {
-                    id: "rm-preview-btn",
-                    style: styles.smallBtn,
-                    onClick: () => {
-                        playSound("select-item");
-                        API.trigger("randomMap", "requestPreview", "force");
-                    },
-                    onMouseEnter: () => playSound("hover-item"),
-                }, "Refresh"),
-                h("div", {
-                    id: "rm-roll-top",
-                    style: styles.smallBtn,
-                    onClick: () => set("dice", ""),
-                    onMouseEnter: () => playSound("hover-item"),
-                }, "New seed"))));
+/** Compact "< value >" cycler for Base Map on Tab 2. */
+function BaseMapRow({ label, options, current, onPick }) {
+    const id = "rm-" + slug(label);
+    const n = options ? options.length : 0;
+    const idx = n ? Math.max(0, options.findIndex((o) => o.id === current)) : 0;
+    const name = n ? options[idx].name : current;
+    const step = (d) => {
+        if (!n) return;
+        onPick(options[((idx + d) % n + n) % n].id);
+    };
+    return h("div", { style: styles.advRow, id: id + "-row" },
+        h("div", { style: styles.advLabel }, label),
+        h("div", { style: styles.advControl },
+            h("div", { id: id + "-prev", className: "rm-btn", style: styles.cyclerArrow, onClick: () => step(-1), onMouseEnter: () => playSound("hover-item") }, "‹"),
+            h("div", { id: id + "-value", className: "rm-opt", style: styles.cyclerVal, onClick: () => step(1) }, name),
+            h("div", { id: id + "-next", className: "rm-btn", style: styles.cyclerArrow, onClick: () => step(1), onMouseEnter: () => playSound("hover-item") }, "›")));
 }
 
 function GeneratorPanel() {
-    probeRows = {};
+    const [tab, setTab] = React.useState(0);
+    const [hoverTip, setHoverTip] = React.useState("");
     const json = API.useValue(panel$);
     const previewJson = API.useValue(preview$);
+
+    probeSetTab = setTab;
+
     let s = null;
     try {
         s = json ? JSON.parse(json) : null;
@@ -437,48 +1211,107 @@ function GeneratorPanel() {
         return null;
     }
 
-    probeMeta = {
-        previewStatus: preview && preview.status ? preview.status : "pending",
-        hasPreviewImage: !!(preview && preview.image && preview.image.indexOf("data:image/png;base64,") === 0),
-        previewKeyMatches: !!(preview && preview.key === s.previewKey),
-        mapCode: s.mapCode || "",
-        preset: s.preset || "",
-    };
+    const baseLabel = s.region === "BaseMap" ? "Climate (base map)" : "Base map";
+    const nextMapOpts = [{ id: "new", name: "New seed" }, { id: "same", name: "Same seed" }];
 
-    const custom = s.preset === "Custom";
+    if (probeActive) {
+        probeMeta = {
+            previewStatus: preview && preview.status ? preview.status : "pending",
+            hasPreviewImage: !!(preview && preview.image && preview.image.indexOf("data:image/png;base64,") === 0),
+            previewKeyMatches: !!(preview && preview.key === s.previewKey),
+            mapCode: s.mapCode || "",
+            preset: s.preset || "",
+            tab,
+        };
+        const rows = {
+            Seed: { value: String(s.seed), step: null, options: 0, id: "rm-Seed" },
+        };
+        if (tab === 0) {
+            rows["Coastline"] = buildProbeEntry("Coastline", s.seas, s.sea, (v) => set("sea", v));
+            rows["Terrain"] = buildProbeEntry("Terrain", s.lands, s.land, (v) => set("land", v));
+            rows["River"] = buildProbeEntry("River", s.rivers, s.river, (v) => set("river", v));
+            rows["Streams"] = buildProbeEntry("Streams", s.streamOptions, s.streams, (v) => set("streams", v));
+            rows["Lakes"] = buildProbeEntry("Lakes", s.lakeOptions, s.lakes, (v) => set("lakes", v));
+            rows["Region"] = buildProbeEntry("Region", s.regions, s.region, (v) => set("region", v));
+        } else {
+            rows["Hills and mountains"] = buildProbeSlider("Hills and mountains", s.hills, 50, 200, (v) => set("hills", v));
+            rows["Water"] = buildProbeSlider("Water", s.water, 50, 200, (v) => set("water", v));
+            rows["Natural resources"] = buildProbeSlider("Natural resources", s.resources, 50, 200, (v) => set("resources", v));
+            rows["Forest"] = buildProbeSlider("Forest", s.forest, 0, 150, (v) => set("forest", v));
+            rows["Map code"] = { value: s.mapCode || "", step: null, options: 0, id: "rm-Mapcode" };
+            const bmId = "rm-" + slug(baseLabel);
+            rows[baseLabel] = buildProbeEntry(baseLabel, s.baseMaps, s.baseMap, (v) => set("baseMap", v), bmId + "-prev", bmId + "-next");
+            rows["Next map"] = buildProbeEntry("Next map", nextMapOpts, s.fixedSeed ? "same" : "new", (v) => set("seedMode", v));
+        }
+        probeRows = rows;
+    }
 
     return h("div", { style: styles.panel, id: "rm-panel" },
-        h(PreviewBanner, { s, preview }),
-        Row("Preset", h(Cycler, { options: s.presets, current: s.preset, onPick: (v) => set("preset", v) })),
-        h("div", { style: styles.info }, s.presetInfo),
-        custom
-            ? h("div", { style: styles.customGroup, id: "rm-custom-group" },
-                Row("Sea", h(Cycler, { options: s.seas, current: s.sea, onPick: (v) => set("sea", v) })),
-                Row("Land", h(Cycler, { options: s.lands, current: s.land, onPick: (v) => set("land", v) })),
-                Row("Lakes", h(Cycler, { options: s.lakeOptions, current: s.lakes, onPick: (v) => set("lakes", v) })))
-            : null,
-        Row("Region", h(Cycler, { options: s.regions, current: s.region, onPick: (v) => set("region", v) })),
-        s.regionInfo ? h("div", { style: styles.info }, s.regionInfo) : null,
-        Row("River", h(Cycler, { options: s.rivers, current: s.river, onPick: (v) => set("river", v) })),
-        Row("Streams", h(Cycler, { options: s.streamOptions, current: s.streams, onPick: (v) => set("streams", v) })),
-        Row("Hills and mountains", h(Stepper, { value: s.hills, min: 50, max: 200, onPick: (v) => set("hills", v) })),
-        Row("Water", h(Stepper, { value: s.water, min: 50, max: 200, onPick: (v) => set("water", v) })),
-        Row("Natural resources", h(Stepper, { value: s.resources, min: 50, max: 200, onPick: (v) => set("resources", v) })),
-        Row("Forest", h(Stepper, { value: s.forest, min: 0, max: 150, onPick: (v) => set("forest", v) })),
-        Row(s.region === "BaseMap" ? "Climate (base map)" : "Base map", h(Cycler, { options: s.baseMaps, current: s.baseMap, onPick: (v) => set("baseMap", v) })),
-        Row("Seed", h("div", { style: styles.cycler },
-            h(SeedBox, { seed: s.seed }),
-            h("div", { style: styles.button, onClick: () => set("dice", ""), onMouseEnter: () => playSound("hover-item"), title: "New random seed" }, "Roll"))),
-        Row("Map code", h(CodeBox, { code: s.mapCode, feedback: s.codeFeedback, feedbackSeq: s.codeFeedbackSeq })),
-        Row("Next map", h(Cycler, {
-            options: [{ id: "new", name: "New seed" }, { id: "same", name: "Same seed" }],
-            current: s.fixedSeed ? "same" : "new",
-            onPick: (v) => set("seedMode", v),
-        })),
-        s.lastSeed > 0 && s.seed !== s.lastSeed
-            ? h("div", { style: { ...styles.info, textAlign: "right" } },
-                h("span", { style: styles.button, onClick: () => set("seed", "last") }, "Repeat last map (#" + s.lastSeed + ")"))
-            : null);
+        h(HeroOverview, { s, preview, onHover: setHoverTip }),
+
+        // Native CS2 2-tab switcher
+        h("div", { style: styles.tabBar, id: "rm-tabs" },
+            h("div", {
+                id: "rm-tab-0",
+                className: tab === 0 ? "rm-tab-active" : "rm-tab",
+                style: tab === 0 ? { ...styles.tabBtn, ...styles.tabBtnActive } : styles.tabBtn,
+                onClick: () => { playSound("select-item"); if (hoverTip) setHoverTip(""); setTab(0); },
+                onMouseEnter: () => playSound("hover-item"),
+            }, "Terrain & Region"),
+            h("div", { style: styles.tabDivider }),
+            h("div", {
+                id: "rm-tab-1",
+                className: tab === 1 ? "rm-tab-active" : "rm-tab",
+                style: tab === 1 ? { ...styles.tabBtn, ...styles.tabBtnActive } : styles.tabBtn,
+                onClick: () => { playSound("select-item"); if (hoverTip) setHoverTip(""); setTab(1); },
+                onMouseEnter: () => playSound("hover-item"),
+            }, "Sliders & Advanced")),
+
+        tab === 0
+            ? h("div", { id: "rm-tab-terrain" },
+                h(PillStrip, { label: "Coastline", options: s.seas, current: s.sea, onPick: (v) => set("sea", v), onHover: setHoverTip }),
+                h(PillStrip, { label: "Terrain", options: s.lands, current: s.land, onPick: (v) => set("land", v), onHover: setHoverTip }),
+                h(RiverGrid, { options: s.rivers, current: s.river, onPick: (v) => set("river", v), onHover: setHoverTip }),
+                h("div", { style: styles.twoCol },
+                    h("div", { style: styles.colHalfLeft },
+                        h(PillStrip, { label: "Streams", options: s.streamOptions, current: s.streams, onPick: (v) => set("streams", v), compact: true, onHover: setHoverTip })),
+                    h("div", { style: styles.colHalfRight },
+                        h(PillStrip, { label: "Lakes", options: s.lakeOptions, current: s.lakes, onPick: (v) => set("lakes", v), compact: true, onHover: setHoverTip }))),
+                h(RegionGrid, { options: s.regions, current: s.region, onPick: (v) => set("region", v), onHover: setHoverTip }))
+            : h("div", { id: "rm-tab-advanced" },
+                h(SliderRow, { label: "Hills and mountains", value: s.hills, min: 50, max: 200, onPick: (v) => set("hills", v) }),
+                h(SliderRow, { label: "Water", value: s.water, min: 50, max: 200, onPick: (v) => set("water", v) }),
+                h(SliderRow, { label: "Natural resources", value: s.resources, min: 50, max: 200, onPick: (v) => set("resources", v) }),
+                h(SliderRow, { label: "Forest", value: s.forest, min: 0, max: 150, onPick: (v) => set("forest", v) }),
+                h("div", { style: styles.divider }),
+                h(CodeApplyRow, { code: s.mapCode, feedback: s.codeFeedback, feedbackSeq: s.codeFeedbackSeq }),
+                h(BaseMapRow, { label: baseLabel, options: s.baseMaps, current: s.baseMap, onPick: (v) => set("baseMap", v) }),
+                h("div", { style: styles.advRow },
+                    h("div", { style: styles.advLabel }, "Next map"),
+                    h("div", { style: styles.advControl },
+                        h("div", { style: { flex: 1 } },
+                            h(PillStrip, {
+                                label: "",
+                                probeLabel: "Next map",
+                                options: nextMapOpts,
+                                current: s.fixedSeed ? "same" : "new",
+                                onPick: (v) => set("seedMode", v),
+                                compact: true,
+                            })))),
+                s.lastSeed > 0 && s.seed !== s.lastSeed
+                    ? h("div", { style: { ...styles.advRow, marginBottom: 0 } },
+                        h("div", { style: { ...styles.advLabel, color: "rgba(255, 255, 255, 0.62)" } }, "Last played"),
+                        h("div", { style: styles.advControl },
+                            h("div", {
+                                id: "rm-repeat-last",
+                                className: "rm-btn",
+                                style: styles.repeatBtn,
+                                onClick: () => set("seed", "last"),
+                                onMouseEnter: () => playSound("hover-item"),
+                            }, "Repeat last map (#" + s.lastSeed + ")")))
+                    : null),
+
+        hoverTip ? h("div", { style: styles.tooltipBar, id: "rm-hover-tip" }, hoverTip) : null);
 }
 
 /** Keeps a failure in the panel from taking the new-game screen down with it. */
@@ -510,24 +1343,16 @@ export default (registry) => {
     panel$ = API.bindValue("randomMap", "panel", "");
     preview$ = API.bindValue("randomMap", "preview", "{}");
     thumb$ = API.bindValue("randomMap", "thumbnail", "");
-    try {
-        Field = registry.get(DETAIL_SECTION, "Field");
-        if (typeof Field !== "function" && typeof Field !== "object") {
-            throw new Error("no Field");
-        }
-    } catch (e) {
-        // A plain label-and-value row if the game's own one has moved.
-        Field = ({ label, children }) => h("div", { style: { display: "flex", flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: "0 24rem", minHeight: "34rem" } },
-            h("div", { style: { textTransform: "uppercase", color: "var(--menuTitleNormal)" } }, label), children);
-    }
+
     OursContext = React.createContext(false);
     const Boundary = makeBoundary();
 
     registry.extend(MAP_ITEM, "MapItem", (Original) => (props) => {
+        // Unconditional hook call (Rules of Hooks): MapItem fibers may be reused across filter switches.
+        const thumb = API.useValue(thumb$);
         if (!props.map || props.map.id !== GENERATOR_ID) {
             return h(Original, props);
         }
-        const thumb = API.useValue(thumb$);
         const map = thumb ? { ...props.map, thumbnail: thumb } : props.map;
         return h(Original, { ...props, map });
     });
@@ -552,7 +1377,13 @@ export default (registry) => {
         const st = document.createElement("style");
         st.id = "rm-panel-style";
         // DetailSection's scrollable-content uses justify-content:flex-end, which pushes tall panels upward off-screen.
-        st.textContent = ".rm-detail-section [class*=\"scrollable-content\"] { justify-content: flex-start !important; }";
+        st.textContent = [
+            '.rm-detail-section [class*="scrollable-content"] { justify-content: flex-start !important; }',
+            '.rm-opt:hover { background-color: rgba(255, 255, 255, 0.12) !important; color: #ffffff !important; }',
+            '.rm-btn:hover { background-color: rgba(255, 255, 255, 0.19) !important; color: #ffffff !important; }',
+            '.rm-btn-primary:hover { background-color: rgba(75, 195, 241, 0.30) !important; }',
+            '.rm-tab:hover { background-color: rgba(255, 255, 255, 0.08) !important; color: rgba(255, 255, 255, 0.90) !important; }',
+        ].join("\n");
         (document.head || document.documentElement).appendChild(st);
     }
 
@@ -632,12 +1463,24 @@ function runProbe(command) {
                 }
                 break;
             }
+            case "tab": {
+                const idx = Number(parts[1] || "0");
+                const el = document.getElementById("rm-tab-" + idx);
+                report.tab = idx;
+                report.method = domClick(el);
+                if (!report.method && typeof probeSetTab === "function") {
+                    probeSetTab(idx);
+                    report.method = "handler";
+                }
+                break;
+            }
             case "dump": {
                 const panel = document.getElementById("rm-panel");
                 const img = document.getElementById("rm-preview-img");
                 report.panel = !!panel;
                 report.panelRect = rectOf(panel);
                 report.screen = { w: window.innerWidth, h: window.innerHeight };
+                report.tab = probeMeta.tab;
                 report.preview = {
                     status: probeMeta.previewStatus,
                     hasImage: probeMeta.hasPreviewImage,
@@ -662,7 +1505,8 @@ function runProbe(command) {
                     report.error = "no row";
                     break;
                 }
-                const el = r.id ? document.getElementById(r.id + (d < 0 ? "-prev" : "-next")) : null;
+                const targetId = d < 0 ? r.prevElId : r.nextElId;
+                const el = targetId ? document.getElementById(targetId) : null;
                 report.method = domClick(el);
                 if (!report.method && r.step) {
                     r.step(d);
@@ -689,27 +1533,36 @@ function runProbe(command) {
     API.trigger("randomMap", "probeReport", seq + "|" + JSON.stringify(report));
 }
 
-let probeStarted = false;
-
 function maybeStartProbe(panelBinding) {
     if (!panelBinding) return;
+    let checked = false;
+    let sub = null;
     const checkDev = (raw) => {
-        if (probeStarted || !raw) return;
+        if (checked || !raw) return;
         try {
             const parsed = JSON.parse(raw);
-            if (parsed && parsed.devBuild) {
-                probeStarted = true;
-                startProbe();
+            if (parsed) {
+                checked = true;
+                if (sub && typeof sub.unsubscribe === "function") {
+                    try { sub.unsubscribe(); } catch (e) { /* ignore */ }
+                    sub = null;
+                }
+                if (parsed.devBuild) {
+                    probeActive = true;
+                    startProbe();
+                }
             }
         } catch (e) {
             /* ignore */
         }
     };
     checkDev(panelBinding.value);
-    try {
-        panelBinding.subscribe(checkDev);
-    } catch (e) {
-        /* ignore */
+    if (!checked) {
+        try {
+            sub = panelBinding.subscribe(checkDev);
+        } catch (e) {
+            /* ignore */
+        }
     }
 }
 
@@ -740,7 +1593,6 @@ function startProbe() {
         }
     };
     window.addEventListener("error", onError);
-    // The probe lives as long as the page; stop it when the page goes away.
     window.addEventListener("pagehide", () => {
         clearInterval(timer);
         window.removeEventListener("error", onError);

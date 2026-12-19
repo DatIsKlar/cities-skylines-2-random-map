@@ -148,9 +148,6 @@ namespace RandomMap.Generation
         /// <summary>Cells across the game's water layer for the world outside the map (0: not needed).</summary>
         public int m_BackdropWaterResolution;
 
-        /// <summary>Stage 2: plan the mod's own connections instead of fitting the base map's (m_Constraints then starts empty).</summary>
-        public bool m_OwnConnections;
-
         /// <summary>
         /// Choose the starting tiles on the new terrain. m_StartAreas holds the base map's tiles in, the chosen ones
         /// out.
@@ -179,17 +176,12 @@ namespace RandomMap.Generation
         public static float StreamDensity(StreamChoice c) => c == StreamChoice.None ? 0f : c == StreamChoice.Few ? 0.5f : c == StreamChoice.Many ? 2f : 1f;
         /// <summary>Gully erosion on hill and mountain sides: 0 none, 1 normal.</summary>
         public float m_Erosion = 1f;
-        /// <summary>
-        /// Land shaping by stream-power erosion on the trace grid before the river is traced (StreamPower.cs, P4): 0 off
-        /// (bit-exact with the old generator), 1 full; scales the carved depth.
-        /// </summary>
-        public float m_LandShape = 0f;
         /// <summary>Named feature flags that are on (Flags.cs); empty = defaults, bit-exact. Private on purpose: the ONLY way the
         /// generator learns a flag's value is <see cref="Flag"/>, which records the name (the sweep cache skips a flag that was never read).</summary>
         private readonly HashSet<string> m_Flags = new HashSet<string>();
-        // Names read through Flag(): a bit per Flags.Known entry (two longs = 128 bits) plus a locked set for names outside
+        // Names read through Flag(): a bit per Flags.Known entry (64 bits) plus a locked set for names outside
         // the list. Per request, so two maps generating at once record separately; generation may call Flag from Parallel.For.
-        private long m_FlagsRead0, m_FlagsRead1; // enforced <= 128 entries by Flags' static constructor
+        private long m_FlagsRead; // enforced <= 64 entries by Flags' static constructor
         private HashSet<string> m_FlagsReadOther;
         private readonly object m_FlagsLock = new object();
 
@@ -216,10 +208,9 @@ namespace RandomMap.Generation
             int i = Flags.IndexOf(name);
             if (i >= 0)
             {
-                ref long word = ref (i < 64 ? ref m_FlagsRead0 : ref m_FlagsRead1);
-                long bit = 1L << (i & 63);
-                if ((System.Threading.Volatile.Read(ref word) & bit) != 0) { return; }
-                lock (m_FlagsLock) { System.Threading.Volatile.Write(ref word, word | bit); }
+                long bit = 1L << i;
+                if ((System.Threading.Volatile.Read(ref m_FlagsRead) & bit) != 0) { return; }
+                lock (m_FlagsLock) { System.Threading.Volatile.Write(ref m_FlagsRead, m_FlagsRead | bit); }
                 return;
             }
             lock (m_FlagsLock) { (m_FlagsReadOther ??= new HashSet<string>()).Add(name); }
@@ -233,9 +224,7 @@ namespace RandomMap.Generation
             {
                 for (int i = 0; i < Flags.Known.Length; i++)
                 {
-                    long word = i < 64 ? m_FlagsRead0 : m_FlagsRead1;
-                    int shift = i < 64 ? i : i - 64;
-                    if ((word & (1L << shift)) != 0) { list.Add(Flags.Known[i].Name); }
+                    if ((m_FlagsRead & (1L << i)) != 0) { list.Add(Flags.Known[i].Name); }
                 }
                 if (m_FlagsReadOther != null) { list.AddRange(m_FlagsReadOther); }
             }
@@ -407,6 +396,10 @@ namespace RandomMap.Generation
         public float m_FertilityScale = 1f;
         /// <summary>Share of the base map's groundwater the map gets (dry regions have less).</summary>
         public float m_GroundWaterScale = 1f;
+        /// <summary>Share of the base map's ore the map gets (hard-rock / shield regions have more).</summary>
+        public float m_OreScale = 1f;
+        /// <summary>Share of the base map's oil the map gets (sedimentary / arid basins have more).</summary>
+        public float m_OilScale = 1f;
         /// <summary>Hard old rock (1) vs soft sediment (0) on the 256 grid, for previews.</summary>
         public float[] m_Geology;
         public float[] m_Ore;

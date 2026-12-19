@@ -6,19 +6,19 @@ namespace RandomMap.Generation
 {
     public sealed partial class TerrainGenerator
     {
-        private const float kMaxSedimentDelta = 18f, kSedimentSeaFloor = 0.4f;
-        // Larger sediment cap when desert washes or glacial valleys run (they move more material than fans and scree).
+        private const float kSedimentSeaFloor = 0.4f;
+        // Sediment delta cap (metres) including desert washes and glacial valleys.
         private const float kMaxSedimentDeltaWide = 24f;
         private const int kSwaleMaxCrownDist = 8;
         private const float kSwaleMinGrade = 0.022f, kSwaleCrownMaxFrac = 0.35f;
 
         /// <summary>
-        /// Signed height delta (metres, positive = deposition/fill, negative = creep/recession) on the 1024 control grid
-        /// from hillslope diffusion, talus scree, and alluvial fans. Baked into m_Erosion before playable heights.
+        /// Signed height delta (metres, positive = deposition/fill, negative = creep/recession) on the 1080 halo grid
+        /// from hillslope diffusion, talus scree, alluvial fans, desert washes, and glacial valleys. Baked into m_Erosion before playable heights.
         /// </summary>
         private float[] m_Sediment;
 
-        // Transient buffers passed from BuildErosion to BuildSlopesAndSediment to avoid recomputing FinalHeight / keep / DrainGrid.
+        // Transient buffers passed from BuildErosion to BuildSlopesAndSediment to avoid recomputing base heights / keep / DrainGrid.
         private float[] m_WorkG, m_WorkKeep, m_WorkHard;
         private int[] m_WorkParent, m_WorkAcc;
 
@@ -57,16 +57,6 @@ namespace RandomMap.Generation
         private void BuildSlopesAndSediment()
         {
             m_Sediment = null;
-            bool doDiff = !m_Req.Flag(Flags.NoSlopeDiffusion);
-            bool doFans = !m_Req.Flag(Flags.NoAlluvialFans);
-            bool doScree = !m_Req.Flag(Flags.NoTalusScree);
-            bool doDesert = !m_Req.Flag(Flags.NoClimateDesert);
-            bool doGlacial = !m_Req.Flag(Flags.NoClimateGlacial);
-            if (!SedimentWorkWanted)
-            {
-                ClearErosionWork();
-                return;
-            }
 
             int n = kEroRes;
             int total = n * n;
@@ -105,32 +95,14 @@ namespace RandomMap.Generation
                 DrainGrid(h, n, true, out parent, out acc);
             }
 
-            if (doDiff)
-            {
-                ApplyHillslopeDiffusion(h, hardGrid, keep, acc, n);
-            }
-            if (doScree)
-            {
-                ApplyTalusScree(h, hardGrid, keep, acc, n);
-            }
-            int fanCount = 0;
-            if (doFans)
-            {
-                fanCount = ApplyAlluvialFans(h, hardGrid, keep, parent, acc, n);
-            }
-            int desertCells = 0;
-            if (doDesert)
-            {
-                desertCells = ApplyDesertWashesAndPlayas(h, hardGrid, keep, parent, acc, n);
-            }
-            int glacialCells = 0;
-            if (doGlacial)
-            {
-                glacialCells = ApplyGlacialValleys(h, hardGrid, keep, parent, acc, n);
-            }
+            ApplyHillslopeDiffusion(h, hardGrid, keep, acc, n);
+            ApplyTalusScree(h, hardGrid, keep, acc, n);
+            int fanCount = ApplyAlluvialFans(h, hardGrid, keep, parent, acc, n);
+            int desertCells = ApplyDesertWashesAndPlayas(h, hardGrid, keep, parent, acc, n);
+            int glacialCells = ApplyGlacialValleys(h, hardGrid, keep, parent, acc, n);
 
             var sed = new float[total];
-            float maxDelta = (doDesert || doGlacial) ? kMaxSedimentDeltaWide : kMaxSedimentDelta;
+            float maxDelta = kMaxSedimentDeltaWide;
             float maxAdd = 0f, maxCut = 0f;
             int touched = 0;
             for (int i = 0; i < total; i++)
@@ -149,8 +121,8 @@ namespace RandomMap.Generation
                 }
             }
             m_Sediment = sed;
-            Log($"slopes/sediment: {(doDiff ? "diff " : "")}{(doScree ? "scree " : "")}{(doFans ? $"fans({fanCount}) " : "")}" +
-                $"{(doDesert && desertCells > 0 ? $"desert({desertCells}) " : "")}{(doGlacial && glacialCells > 0 ? $"glacial({glacialCells}) " : "")}" +
+            Log($"slopes/sediment: diff scree fans({fanCount}) " +
+                $"{(desertCells > 0 ? $"desert({desertCells}) " : "")}{(glacialCells > 0 ? $"glacial({glacialCells}) " : "")}" +
                 $"on {touched / (float)total:P0} of map, max +{maxAdd:F1}/-{maxCut:F1} m");
         }
 
@@ -235,15 +207,20 @@ namespace RandomMap.Generation
         /// Stage-A pure natural height and open-land keep mask on the 1080×1080 halo grid (±7560 m) for BuildErosion
         /// and BuildSlopesAndSediment. Contains ZERO road, rail, tunnel, bridge, or start-area masks.
         /// </summary>
-        private void BuildErosionBaseGrids(int n, bool protectLakeRims, out float[] g, out float[] keep)
+        private void BuildErosionBaseGrids(int n, out float[] g, out float[] keep)
         {
             g = new float[n * n];
+            keep = new float[n * n];
             var gLocal = g;
+            var kLocal = keep;
+            // Single pass computes natural carved height and open-land keep mask (zero road/rail/start coupling).
             Parallel.For(0, n, z =>
             {
                 float wz = -kEroHalf + (z + 0.5f) * kCtrlCell;
+                int row = z * n;
                 for (int x = 0; x < n; x++)
                 {
+                    int i = row + x;
                     float wx = -kEroHalf + (x + 0.5f) * kCtrlCell;
                     RiverSample rv = SampleRiver(wx, wz);
                     float gh = RavineCarve(wx, wz, RiverCarve(ShapeWith(wx, wz, false), rv));
@@ -251,22 +228,9 @@ namespace RandomMap.Generation
                     {
                         gh = CreekCarve(wx, wz, gh);
                     }
-                    gLocal[z * n + x] = gh;
-                }
-            });
-            // Where erosion/sediment may act: 1 across all open dry land (fading only near rivers, major branches, sea,
-            // and the outer halo rim so playable ±7168 m borders stay 100% uninterrupted).
-            keep = new float[n * n];
-            var kLocal = keep;
-            Parallel.For(0, n, z =>
-            {
-                float wz = -kEroHalf + (z + 0.5f) * kCtrlCell;
-                for (int x = 0; x < n; x++)
-                {
-                    int i = z * n + x;
-                    float wx = -kEroHalf + (x + 0.5f) * kCtrlCell;
-                    float k = SmoothStep(4f, 15f, gLocal[i]);
-                    RiverSample rv = SampleRiver(wx, wz);
+                    gLocal[i] = gh;
+
+                    float k = SmoothStep(4f, 15f, gh);
                     if (rv.m_Has)
                     {
                         k *= SmoothStep(rv.m_W + kBankFade, rv.m_W + kBankReach, rv.m_D);
@@ -284,7 +248,7 @@ namespace RandomMap.Generation
             });
             keep = MinFilter(keep, n, 4);
             keep = BoxBlur(keep, n, 5);
-            if (protectLakeRims && (m_HlMask != null || m_TlMask != null))
+            if (m_HlMask != null || m_TlMask != null)
             {
                 // Keep the head and terminal lakes' rims uncut, spreading the zero ~300 m and fading like the rest.
                 var lk = new float[n * n];
@@ -318,7 +282,7 @@ namespace RandomMap.Generation
 
         private void BuildSlopeBaseGrids(int n, out float[] g, out float[] keep)
         {
-            BuildErosionBaseGrids(n, protectLakeRims: true, out g, out keep);
+            BuildErosionBaseGrids(n, out g, out keep);
             ApplyBowlProtection(keep, n);
         }
 

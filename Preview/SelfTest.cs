@@ -37,7 +37,6 @@ internal static class SelfTest
             req.m_River = RiverChoice.FromALake;
             req.m_Lakes = LakeChoice.Random;
             req.m_WorldResolution = 0;
-            req.m_OwnConnections = true;
             req.m_ChooseStart = true;
             req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
             req.m_Constraints.Clear();
@@ -1085,7 +1084,13 @@ internal static class SelfTest
             Console.WriteLine($"  FAIL base map findings changed after the undo: {string.Join(",", after)}");
             failures++;
         }
-        Console.WriteLine($"faults tested: {tested.Count} kinds of {CountKinds()}");
+        int kindCount = CountKinds();
+        Console.WriteLine($"faults tested: {tested.Count} kinds of {kindCount}");
+        if (tested.Count < kindCount)
+        {
+            Console.WriteLine($"  FAIL fault coverage: tested {tested.Count} of {kindCount} detector kinds");
+            failures++;
+        }
         failures += CheckFlagsRead();
         failures += CheckRetryRestore();
         failures += CheckMixStreams();
@@ -1117,7 +1122,7 @@ internal static class SelfTest
         src = StripComments(src);
         var constants = typeof(Flags).GetFields().Where(f => f.IsLiteral && f.FieldType == typeof(string))
             .ToLookup(f => (string)f.GetRawConstantValue(), f => f.Name);
-        var switches = Flags.Known.Where(k => !k.Numeric).Select(k => k.Name).ToList();
+        var switches = Flags.Known.Select(k => k.Name).ToList();
         var unread = switches.Where(name => !constants[name].Any(c => System.Text.RegularExpressions.Regex.IsMatch(src, $@"\b(?:Cached)?Flag\(\s*(?:ref\s+\w+\s*,\s*)?Flags\.{c}\b"))).ToList();
         Console.WriteLine(unread.Count == 0 ? $"  ok   flags read: all {switches.Count} switches are read by the generator"
             : $"  FAIL flags read: in Flags.Known but never read by the generator: {string.Join(", ", unread)}");
@@ -1182,7 +1187,7 @@ internal static class SelfTest
     private static string StripComments(string src) =>
         System.Text.RegularExpressions.Regex.Replace(src, @"(""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])*')|//[^\r\n]*|/\*[\s\S]*?\*/", "$1");
 
-    // Detector kinds in Sweep.cs: the fixed names plus the net kinds built as name + "-xxx" (each exists for the road and the rail).
+    // Detector kinds in Sweep.cs: the fixed names (excluding synthetic "crash"), CheckLakeNear kinds, and net kinds (road/rail).
     // Counted from the source when it is found next to the binary, else the last known count.
     private static int CountKinds()
     {
@@ -1193,13 +1198,18 @@ internal static class SelfTest
                 if (System.IO.File.Exists(p))
                 {
                     string src = StripComments(System.IO.File.ReadAllText(p));
-                    int fixedKinds = System.Text.RegularExpressions.Regex.Matches(src, "Add\\(\\(\"([a-z0-9-]+)\"").Select(x => x.Groups[1].Value).Distinct().Count();
+                    var fixedSet = System.Text.RegularExpressions.Regex.Matches(src, "Add\\(\\(\"([a-z0-9-]+)\"")
+                        .Select(x => x.Groups[1].Value).Where(v => v != "crash").ToHashSet();
+                    foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(src, "CheckLakeNear\\([^;]+?\"([a-z0-9-]+)\""))
+                    {
+                        fixedSet.Add(m.Groups[1].Value);
+                    }
                     int netKinds = System.Text.RegularExpressions.Regex.Matches(src, "Add\\(\\(name \\+ \"-([a-z0-9-]+)\"").Select(x => x.Groups[1].Value).Distinct().Count();
-                    return fixedKinds + 2 * netKinds;
+                    return fixedSet.Count + 2 * netKinds;
                 }
             }
         }
-        return 47;
+        return 58;
     }
 
     /// Raises one height pixel by `rise` metres. Returns the undo.
@@ -1427,18 +1437,18 @@ internal static class SelfTest
         int fail = 0;
         var cases = new[]
         {
-            new MapCode.Data { Preset = MapStyle.Surprise, Region = RegionChoice.BaseMap, Streams = StreamChoice.Normal, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 42, BaseMap = "*" },
-            new MapCode.Data { Preset = MapStyle.Coast, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
-            new MapCode.Data { Preset = MapStyle.Coast, River = RiverChoice.FromTheHills, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, OwnConnections = true, Seed = 203, BaseMap = "*" },
-            new MapCode.Data { Preset = MapStyle.Lakes, River = RiverChoice.None, Region = RegionChoice.Subarctic, Streams = StreamChoice.None, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, OwnConnections = true, Seed = 99, BaseMap = "*" },
-            new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, OwnConnections = true, Seed = 812, BaseMap = "Mountain Village" },
+            new MapCode.Data { Preset = MapStyle.Surprise, Region = RegionChoice.BaseMap, Streams = StreamChoice.Normal, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, Seed = 42, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Coast, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, Seed = 203, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Coast, River = RiverChoice.FromTheHills, Region = RegionChoice.Fjords, Streams = StreamChoice.Many, Hilliness = 1.4f, WaterAmount = 0.8f, ResourceAmount = 1.2f, ForestAmount = 0.7f, Seed = 203, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Lakes, River = RiverChoice.None, Region = RegionChoice.Subarctic, Streams = StreamChoice.None, Hilliness = 1f, WaterAmount = 1f, ResourceAmount = 1f, ForestAmount = 1f, Seed = 99, BaseMap = "*" },
+            new MapCode.Data { Preset = MapStyle.Custom, Sea = SeaChoice.Coast, Land = LandChoice.Mountainous, River = RiverChoice.IntoALake, Lakes = LakeChoice.Few, Region = RegionChoice.Desert, Streams = StreamChoice.None, Hilliness = 2f, WaterAmount = 0.5f, ResourceAmount = 0.6f, ForestAmount = 0f, Seed = 812, BaseMap = "Mountain Village" },
         };
         foreach (MapCode.Data d in cases)
         {
             string code = MapCode.Encode(d);
             if (!MapCode.TryDecode(code, out MapCode.Data back)
                 || back.Preset != d.Preset || back.River != d.River || back.Region != d.Region || back.Streams != d.Streams
-                || !back.OwnConnections || back.Seed != d.Seed || back.BaseMap != d.BaseMap
+                || back.Seed != d.Seed || back.BaseMap != d.BaseMap
                 || Math.Abs(back.Hilliness - d.Hilliness) > 0.01f || Math.Abs(back.WaterAmount - d.WaterAmount) > 0.01f
                 || Math.Abs(back.ResourceAmount - d.ResourceAmount) > 0.01f || Math.Abs(back.ForestAmount - d.ForestAmount) > 0.01f
                 || (d.Preset == MapStyle.Custom && (back.Sea != d.Sea || back.Land != d.Land || back.Lakes != d.Lakes)))
@@ -1448,13 +1458,13 @@ internal static class SelfTest
             }
         }
         if (!MapCode.TryDecode("RM1-CO-FJ-M-14.8.12.7-1-203", out MapCode.Data legacy)
-            || legacy.Preset != MapStyle.Coast || legacy.River != RiverChoice.Random || legacy.Seed != 203 || !legacy.OwnConnections)
+            || legacy.Preset != MapStyle.Coast || legacy.River != RiverChoice.Random || legacy.Seed != 203)
         {
             Console.WriteLine("FAIL MapCode legacy bare-preset decode");
             fail++;
         }
         if (!MapCode.TryDecode("RM1-CU.C.M.E.F-DE-0-20.5.6.0-0-812@Mountain Village", out MapCode.Data legacyOwn0)
-            || !legacyOwn0.OwnConnections || legacyOwn0.River != RiverChoice.IntoALake || legacyOwn0.Seed != 812 || legacyOwn0.BaseMap != "Mountain Village")
+            || legacyOwn0.River != RiverChoice.IntoALake || legacyOwn0.Seed != 812 || legacyOwn0.BaseMap != "Mountain Village")
         {
             Console.WriteLine("FAIL MapCode legacy own=0 backwards-compatible decode");
             fail++;
@@ -1478,13 +1488,11 @@ internal static class SelfTest
         preq.m_Region = RegionChoice.Fjords;
         preq.m_Seed = 203;
         preq.m_Resolution = 1024;
-        preq.m_WorldResolution = 0;
+        preq.m_WorldResolution = 1024;
         preq.m_TreeTarget = 0;
-        preq.m_OwnConnections = true;
         preq.m_ChooseStart = true;
         preq.m_StartTileCount = 9;
         preq.m_Constraints.Clear();
-        preq.m_WorldResolution = 1024;
         GenResult pres = TerrainGenerator.Generate(preq);
         byte[] png = PreviewImage.RenderResultPng(pres, preq.m_SeaLevel, 256);
         if (png.Length < 4000 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71)
@@ -1567,7 +1575,6 @@ internal static class SelfTest
                 r.m_Resolution = res;
                 r.m_WorldResolution = 0;
                 r.m_TreeTarget = 0;
-                r.m_OwnConnections = true;
                 r.m_ChooseStart = true;
                 r.m_StartTileCount = 9;
                 r.m_Constraints.Clear();
@@ -1599,6 +1606,7 @@ internal static class SelfTest
                     break;
                 }
             }
+            int f = res4096.m_Resolution / n;
             foreach (PlannedNet net in res4096.m_Planned)
             {
                 if (net.m_Covered == null) continue;
@@ -1609,10 +1617,16 @@ internal static class SelfTest
                     int cx = Math.Clamp((int)((net.m_X[i] + kHalf) / (2f * kHalf / n)), 0, n - 1);
                     int cz = Math.Clamp((int)((net.m_Z[i] + kHalf) / (2f * kHalf / n)), 0, n - 1);
                     float stageAH = nat1024[cz * n + cx];
-                    float finalH = Program.SamplePublic(res4096, net.m_X[i], net.m_Z[i]);
-                    if (finalH - stageAH > 0.75f)
+                    float sum4 = 0f;
+                    for (int dz = 0; dz < f; dz++)
                     {
-                        Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: land tunnel {net.m_Kind} lifted ground +{finalH - stageAH:F2} m at ({net.m_X[i]:F0},{net.m_Z[i]:F0})");
+                        int row = (cz * f + dz) * res4096.m_Resolution + cx * f;
+                        for (int dx = 0; dx < f; dx++) sum4 += res4096.m_Heights[row + dx];
+                    }
+                    float finalCellH = sum4 / (f * f);
+                    if (finalCellH - stageAH > 0.01f)
+                    {
+                        Console.WriteLine($"FAIL StageA/B invariant {tc.style}:{tc.seed}: land tunnel {net.m_Kind} lifted ground +{finalCellH - stageAH:F3} m at ({net.m_X[i]:F0},{net.m_Z[i]:F0})");
                         fail++;
                         break;
                     }
@@ -1620,7 +1634,6 @@ internal static class SelfTest
             }
 
             // 2. Zero freshwater-cell modification by Stage B invariant (exact 1024 block average vs Stage A).
-            int f = res4096.m_Resolution / n;
             float maxFreshDelta = 0f;
             int freshCells = 0, worstCi = -1;
             for (int cz = 0; cz < n; cz++)

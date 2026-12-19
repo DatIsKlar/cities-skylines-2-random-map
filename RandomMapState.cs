@@ -30,10 +30,6 @@ namespace RandomMap
         /// <summary>Flags the self-test line of the running map sets (tokens flag.name=1); added to the options field's.</summary>
         public static readonly List<string> AutoTestFlags = new List<string>();
 
-        /// <summary>Splits flag names on spaces, commas and semicolons; known ones go to <paramref name="known"/>, the rest to <paramref name="unknown"/>.</summary>
-        public static void ParseFlags(string text, List<string> known, List<string> unknown) =>
-            RandomMap.Generation.Flags.ParseList(text, known, unknown);
-
         /// <summary>Self-test look=x,z: world point the extra screenshots aim at (set per map, null = none).</summary>
         public static float[] AutoTestLook;
 
@@ -42,8 +38,6 @@ namespace RandomMap
         /// what survives. "none" forces nothing but checks the same expectations for a load that succeeds.
         /// </summary>
         public static string AutoTestFail;
-        /// <summary>Test switch for rebuilding base connections, set only by the dev-build self-test.</summary>
-        public static bool ExperimentRebuildConnections;
 
         /// <summary>Points the self-test re-measures in game once the map is running.</summary>
         public static readonly List<CheckPoint> LastChecks = new List<CheckPoint>();

@@ -33,7 +33,7 @@ namespace RandomMap.Generation
             float sea = m_Req.m_SeaLevel;
             float cellSize = 2f * kHalf / cr;
 
-            ComputeResourceGrid(cr, sea, cellSize, out float[] alt, out float[] slopes, out float[] wets, out float low, out int gentle);
+            ComputeResourceGrid(cr, sea, cellSize, out float[] alt, out float[] slopes, out float[] wets, out bool[] freshWet, out float low, out int gentle);
 
             // Little gentle low land (mountains) means less farmland in total, not the full amount packed into valleys.
             // A region scales it too: thin cold soils, deserts farmed only where water reaches.
@@ -42,15 +42,15 @@ namespace RandomMap.Generation
             m_Out.m_FertilityScale = Clamp(gentle / (float)alt.Length / 0.25f, 0.35f, 1f) * Clamp(biome?.m_Fertile ?? 1f, 0.2f, 1f);
             m_Out.m_GroundWaterScale = Clamp(biome?.m_Aquifer ?? 1f, 0.3f, 1f);
 
-            bool debugHardness = m_Req.Flag(Flags.RockHardness);
-            bool resHardness = !m_Req.Flag(Flags.NoHardnessResources);
-            float[] hard = BuildGeology(alt, slopes, wets, low, out float[] cFresh, resHardness);
-            m_Out.m_Geology = debugHardness && !resHardness ? BuildHardnessGrid256() : hard;
+            float[] hard = BuildGeology(alt, wets, freshWet, low, out float[] cFresh);
+            m_Out.m_Geology = hard;
 
             BuildFertilityAndGroundwater(cr, cellSize, alt, slopes, wets, hard, cFresh, low, riverFed,
                 out float[] fert, out int fertCount, out float[] ground, out int groundCount);
-            BuildOreAndOil(alt, slopes, wets, hard, biome, resHardness,
+            BuildOreAndOil(alt, wets, hard, biome,
                 out float[] ore, out int oreCount, out float oreScale, out float[] oil, out int oilCount, out float oilScale, out float hardShare);
+            m_Out.m_OreScale = oreScale;
+            m_Out.m_OilScale = oilScale;
 
             Log($"resources: {oreCount} ore deposits (x{oreScale:F2}, hard rock {hardShare:P0}), {oilCount} oil fields (x{oilScale:F2}), {fertCount} fertile regions, {groundCount} groundwater regions; fertile land on {Coverage(fert):P0} of the map " +
                 $"(x{m_Out.m_FertilityScale:F2} of the base map's amount), " +
@@ -81,20 +81,22 @@ namespace RandomMap.Generation
             m_Out.m_Forest = forest;
         }
 
-        private void ComputeResourceGrid(int cr, float sea, float cellSize, out float[] alt, out float[] slopes, out float[] wets, out float low, out int gentle)
+        private void ComputeResourceGrid(int cr, float sea, float cellSize, out float[] alt, out float[] slopes, out float[] wets, out bool[] freshWet, out float low, out int gentle)
         {
             int n = kCtrlRes;
             int f = n / cr;
             alt = new float[cr * cr];
             slopes = new float[cr * cr];
             wets = new float[cr * cr];
+            freshWet = new bool[cr * cr];
             float[] altArr = alt, slopeArr = slopes, wetArr = wets;
+            bool[] freshArr = freshWet;
             Parallel.For(0, cr, cz =>
             {
                 for (int cx = 0; cx < cr; cx++)
                 {
                     float sum = 0f, minH = float.MaxValue, maxH = float.MinValue;
-                    int wet = 0;
+                    int wet = 0, fresh = 0;
                     for (int dz = 0; dz < f; dz++)
                     {
                         for (int dx = 0; dx < f; dx++)
@@ -107,12 +109,17 @@ namespace RandomMap.Generation
                             if (m_Surface[i] > h + 0.2f)
                             {
                                 wet++;
+                                if ((m_IsSea == null || !m_IsSea[i]) && m_Surface[i] > sea + 0.5f)
+                                {
+                                    fresh++;
+                                }
                             }
                         }
                     }
                     int idx = cz * cr + cx;
                     altArr[idx] = sum / (f * f) - sea;
                     wetArr[idx] = wet / (float)(f * f);
+                    freshArr[idx] = fresh > 0;
                     slopeArr[idx] = (maxH - minH) / cellSize;
                 }
             });
@@ -169,7 +176,7 @@ namespace RandomMap.Generation
             var frng = new Rng(m_Req.m_Seed ^ 0x0FE271);
             fert = Deposits(ref frng, 3, 5, m_Req.m_FertileCells * m_Out.m_FertilityScale, m_NFert,
                 i => fertSuit[i], i => SmoothStep(0.3f, 0.5f, fertSuit[i]) * (1f - SmoothStep(0.3f, 0.6f, wets[i])), out fertCount);
-            if (FertileSum(fert) < 50f)
+            if (FieldSum(fert) < 50f)
             {
                 // Every region fell on land under the suitability mask (desert and steep country), so the field is
                 // empty. One region on the flattest low dry land instead (its own Rng: the other deposits keep their draws).
@@ -201,7 +208,7 @@ namespace RandomMap.Generation
                 i => groundSuit[i], i => SmoothStep(0.25f, 0.45f, groundSuit[i]) * (1f - SmoothStep(0.3f, 0.6f, wets[i])), out groundCount);
         }
 
-        private void BuildOreAndOil(float[] alt, float[] slopes, float[] wets, float[] hard, Biome biome, bool resHardness,
+        private void BuildOreAndOil(float[] alt, float[] wets, float[] hard, Biome biome,
             out float[] ore, out int oreCount, out float oreScale, out float[] oil, out int oilCount, out float oilScale, out float hardShare)
         {
             // How much ore and oil: the base map's amount, more where the land is old hard rock (ore) or a sediment
@@ -226,22 +233,13 @@ namespace RandomMap.Generation
             var rng = new Rng(m_Req.m_Seed ^ 0x0DE905);
             // Ore in hard rock, on dry ground only (hard edge). Oil in sedimentary basins: plains, below the mountains,
             // and the shallow sea shelf, rarely under hard uplands or deep water.
-            ore = resHardness
-                ? Deposits(ref rng, oreMin, oreMax, m_Req.m_OreCells * oreScale, m_NOre,
-                    i => (1f - wets[i]) * (0.04f + 0.96f * hard[i] * hard[i]) * (0.25f + 0.75f * SmoothStep(15f, 220f, alt[i])),
-                    i => wets[i] < 0.5f ? 0.15f + 0.85f * SmoothStep(0.32f, 0.68f, hard[i]) : 0f, out oreCount)
-                : Deposits(ref rng, oreMin, oreMax, m_Req.m_OreCells * oreScale, m_NOre,
-                    i => (1f - wets[i]) * (0.1f + 0.9f * hard[i]) * (0.3f + 0.7f * SmoothStep(30f, 260f, alt[i]) * (0.4f + 0.6f * SmoothStep(0.05f, 0.3f, slopes[i]))),
-                    i => wets[i] < 0.5f ? 1f : 0f, out oreCount);
-            oil = resHardness
-                ? Deposits(ref rng, oilMin, oilMax, m_Req.m_OilCells * oilScale, m_NOil,
-                    i => (0.04f + 0.96f * (1f - hard[i]) * (1f - hard[i])) * (1f - SmoothStep(280f, 650f, alt[i]))
-                         * (wets[i] > 0.5f && alt[i] < 0f ? 0.7f * (1f - SmoothStep(40f, 120f, -alt[i])) : 1f - 0.5f * wets[i]),
-                    i => 0.15f + 0.85f * SmoothStep(0.28f, 0.68f, 1f - hard[i]), out oilCount)
-                : Deposits(ref rng, oilMin, oilMax, m_Req.m_OilCells * oilScale, m_NOil,
-                    i => (0.08f + 0.92f * (1f - hard[i])) * (1f - SmoothStep(300f, 700f, alt[i]))
-                         * (wets[i] > 0.5f && alt[i] < 0f ? 0.7f * (1f - SmoothStep(40f, 120f, -alt[i])) : 1f - 0.5f * wets[i]),
-                    i => 1f, out oilCount);
+            ore = Deposits(ref rng, oreMin, oreMax, m_Req.m_OreCells * oreScale, m_NOre,
+                i => (1f - wets[i]) * (0.04f + 0.96f * hard[i] * hard[i]) * (0.25f + 0.75f * SmoothStep(15f, 220f, alt[i])),
+                i => wets[i] < 0.5f ? 0.15f + 0.85f * SmoothStep(0.32f, 0.68f, hard[i]) : 0f, out oreCount);
+            oil = Deposits(ref rng, oilMin, oilMax, m_Req.m_OilCells * oilScale, m_NOil,
+                i => (0.04f + 0.96f * (1f - hard[i]) * (1f - hard[i])) * (1f - SmoothStep(280f, 650f, alt[i]))
+                     * (wets[i] > 0.5f && alt[i] < 0f ? 0.7f * (1f - SmoothStep(40f, 120f, -alt[i])) : 1f - 0.5f * wets[i]),
+                i => 0.15f + 0.85f * SmoothStep(0.28f, 0.68f, 1f - hard[i]), out oilCount);
         }
 
         private bool SampleForestCell(int x, int z, int n, float sea, out float a, out float slope, out float gz, out float noise)
@@ -278,7 +276,6 @@ namespace RandomMap.Generation
         private float[] BuildDefaultForest(float sea)
         {
             int n = kCtrlRes;
-            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             var forest = new float[n * n];
             Parallel.For(0, n, z =>
             {
@@ -289,19 +286,15 @@ namespace RandomMap.Generation
                     {
                         continue;
                     }
+                    float wx = -kHalf + (x + 0.5f) * kCtrlCell;
                     float v = SmoothStep(0.12f, 0.38f, noise) * (1f - SmoothStep(750f, 1150f, a)) * (1f - SmoothStep(0.55f, 0.95f, slope))
-                              * SmoothStep(0.5f, 2f, a);
-                    if (borderFade)
-                    {
-                        float wx = -kHalf + (x + 0.5f) * kCtrlCell;
-                        v *= BorderForestFadeFactor(wx, wz, noise);
-                    }
+                              * SmoothStep(0.5f, 2f, a) * BorderForestFadeFactor(wx, wz, noise);
                     forest[z * n + x] = v;
                 }
             });
             return forest;
         }
-        private static float FertileSum(float[] f)
+        private static float FieldSum(float[] f)
         {
             float sum = 0f;
             foreach (float v in f)
@@ -446,7 +439,7 @@ namespace RandomMap.Generation
                         }
                     }
                 }
-                float capacity = FertileSum(field);
+                float capacity = FieldSum(field);
                 // A touch under the amount, so the game's scaling saturates the cores at full strength.
                 float goal = kDepositGoalRatio * cells;
                 if (capacity <= 0f || Math.Abs(capacity / goal - 1f) < kDepositTol)
@@ -485,7 +478,6 @@ namespace RandomMap.Generation
             int steps = (int)(2f * kHalf / kTreeSpacing);
             var rng = new Rng(m_Req.m_Seed ^ kTreeRngSalt);
             var species = new Noise(m_Req.m_Seed ^ kTreeSpeciesNoiseSalt);
-            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             for (int gz = 0; gz < steps; gz++)
             {
                 for (int gx = 0; gx < steps; gx++)
@@ -502,14 +494,24 @@ namespace RandomMap.Generation
                     {
                         continue;
                     }
-                    float f = forest[c] > 0f ? forest[c] : (m_Hydro[c] - m_Req.m_SeaLevel > 1f ? kMeadow : 0f);
-                    if (borderFade && f > 0f)
+                    float f;
+                    if (forest[c] > 0f)
                     {
+                        // BuildDefaultForest already applied BorderForestFadeFactor; avoid double-fading woods.
+                        f = forest[c];
+                    }
+                    else if (m_Hydro[c] - m_Req.m_SeaLevel > 1f)
+                    {
+                        f = kMeadow;
                         float edge = kHalf - Math.Max(Math.Abs(x), Math.Abs(z));
                         if (edge < 260f)
                         {
                             f *= SmoothStep(10f, 260f, edge);
                         }
+                    }
+                    else
+                    {
+                        f = 0f;
                     }
                     if (keepRoll >= f * keepFactor)
                     {

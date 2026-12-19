@@ -39,7 +39,6 @@ namespace RandomMap.Generation
 
             var f = new float[n * n];
             var w = new float[n * n];
-            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             float t0 = 0.12f + (0.5f - b.m_Cover) * 0.7f;
             float ripW = b.m_RiparianWidth;
             float north = b.m_South ? -1f : 1f;
@@ -78,13 +77,10 @@ namespace RandomMap.Generation
                     // Scrub on flat ground beside fresh water (reeds and willow scrub stand-in).
                     float wv = b.m_Wetland * (1f - SmoothStep(50f, 160f, fresh[i])) * (1f - SmoothStep(0.02f, 0.06f, slope))
                                * SmoothStep(-0.2f, 0.4f, noise + 0.2f) * dry;
-                    if (borderFade)
-                    {
-                        float wx = -kHalf + (x + 0.5f) * kCtrlCell;
-                        float bf = BorderForestFadeFactor(wx, wz, noise);
-                        fv *= bf;
-                        wv *= bf;
-                    }
+                    float wx = -kHalf + (x + 0.5f) * kCtrlCell;
+                    float bf = BorderForestFadeFactor(wx, wz, noise);
+                    fv *= bf;
+                    wv *= bf;
                     f[i] = fv;
                     w[i] = wv;
                 }
@@ -143,7 +139,6 @@ namespace RandomMap.Generation
             var rng = new Rng(m_Req.m_Seed ^ kTreeRngSalt);
             var pick = new Rng(m_Req.m_Seed ^ kTreePickSalt);
             var clusters = new Noise(m_Req.m_Seed ^ kTreeSpeciesNoiseSalt);
-            bool borderFade = !m_Req.Flag(Flags.NoBorderForestFade);
             Species[] pal = b.m_Palette;
             var w = new float[pal.Length];
             var counts = new int[pal.Length];
@@ -169,7 +164,7 @@ namespace RandomMap.Generation
                     if (density <= 0f)
                     {
                         density = a > 1f ? b.m_Lone : 0f;
-                        if (borderFade && density > 0f)
+                        if (density > 0f)
                         {
                             float edge = kHalf - Math.Max(Math.Abs(x), Math.Abs(z));
                             if (edge < 260f)

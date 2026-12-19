@@ -79,10 +79,8 @@ internal static partial class Program
             case "flags":
                 foreach (string line in Flags.Lines()) Console.WriteLine(line);
                 return 0;
-            case "noisetest":        return NoiseTest.Run();
             case "floodbench":       return FloodBench.Run(args);
             case "routebench":       return RouteBench.Run(args);
-            case "noisebench":       return NoiseTest.Bench();
             case "selftest":         return SelfTest.Run();
             case "sweep":            return Sweep.Run(args);
             default:                 return CmdRender(args);
@@ -290,19 +288,17 @@ internal static partial class Program
     {
         // probe <constraints.tsv> <style> <seed> <x> <z>: heights on a 1.6 km cross through (x, z), and the nets near it.
         var ci2 = CultureInfo.InvariantCulture;
-        // probe <constraints.tsv|synthetic> <style> <seed> <x> <z> [--own] or probe <constraints|synthetic> <Style:seed[:mix]> <x> <z> [--own].
-        // Without --own the vanilla constraints stay and the map is NOT the sweep's (hash differs); with --own it is.
+        // probe <constraints.tsv|synthetic> <style> <seed> <x> <z> or probe <constraints|synthetic> <Style:seed[:mix]> <x> <z> (--own accepted as no-op).
         MapSpec pspec = SpecAt(args, 2, out int pused);
-        bool pown = Array.IndexOf(args, "--own") >= 0;
         GenRequest preq = pspec.BuildRequest(new MapSpecOptions
         {
-            Own = pown, FlatWorld = pown, TreeTarget = pown ? 0 : -1,
+            Own = true, FlatWorld = true, TreeTarget = 0,
             ConstraintsFile = args[1] == "synthetic" ? null : args[1],
         });
         int pa = 2 + pused;
         float px = float.Parse(args[pa], ci2), pz = float.Parse(args[pa + 1], ci2);
         GenResult pres = TerrainGenerator.Generate(preq);
-        Console.WriteLine(pspec.HashLine(pres) + (pown ? "" : " (no --own: vanilla constraints kept, not the sweep's map)"));
+        Console.WriteLine(pspec.HashLine(pres));
         Console.WriteLine($"sea {preq.m_SeaLevel:F1}");
         foreach (Constraint c in preq.m_Constraints)
         {
@@ -336,18 +332,15 @@ internal static partial class Program
 
     private static int CmdSlopes(string[] args)
     {
-        // slopes <style> <seed...> [--own]: how steep the land is (slope over 14 m), how much is flat.
-        var ci3 = CultureInfo.InvariantCulture;
+        // slopes <style> <seed...>: how steep the land is (slope over 14 m), how much is flat (--own accepted as no-op).
         MapStyle st = Enum.Parse<MapStyle>(args[1], true);
-        bool ownS = Array.IndexOf(args, "--own") >= 0;
         for (int a = 2; a < args.Length; a++)
         {
-            if (!char.IsDigit(args[a][0])) continue;
-            // Without --own the vanilla constraints stay (not the sweep's map); with --own it is the sweep's request.
+            if (args[a].Length == 0 || !char.IsDigit(args[a][0])) continue;
             MapSpec sspec = MapSpec.Create(st.ToString(), args[a]);
-            GenRequest sreq = sspec.BuildRequest(new MapSpecOptions { Own = ownS, TreeTarget = ownS ? 0 : -1 });
+            GenRequest sreq = sspec.BuildRequest(new MapSpecOptions { Own = true, TreeTarget = 0 });
             GenResult sres = TerrainGenerator.Generate(sreq);
-            Console.WriteLine(sspec.HashLine(sres) + (ownS ? "" : " (no --own: not the sweep's map)"));
+            Console.WriteLine(sspec.HashLine(sres));
             int n = sres.m_Resolution;
             float[] h = sres.m_Heights;
             long land = 0, flat = 0, s50 = 0, s100 = 0, s150 = 0, up150 = 0, up400 = 0;
@@ -403,7 +396,7 @@ internal static partial class Program
                 rreq.m_Style = rst;
                 rreq.m_Seed = ParseSeedArg(args[a]);
                 rreq.m_WorldResolution = 0;
-                rreq.m_OwnConnections = true; rreq.m_ChooseStart = true; rreq.m_StartTileCount = Math.Max(1, rreq.m_StartAreas.Count); rreq.m_Constraints.Clear();
+                rreq.m_ChooseStart = true; rreq.m_StartTileCount = Math.Max(1, rreq.m_StartAreas.Count); rreq.m_Constraints.Clear();
                 rreq.m_OreCells = cells;
                 rreq.m_OilCells = cells;
                 rreq.m_FertileCells = cells;
@@ -412,7 +405,8 @@ internal static partial class Program
                 string line = $"{rst} {rreq.m_Seed} at {cells:F0} cells: ";
                 foreach (var (name, field) in new[] { ("ore", rres.m_Ore), ("oil", rres.m_Oil), ("fertile", rres.m_Fertility), ("ground", rres.m_GroundWater) })
                 {
-                    double lo = 0, hi = 1e7, target = cells * 10000.0 * (name == "fertile" ? rres.m_FertilityScale : name == "ground" ? rres.m_GroundWaterScale : 1f);
+                    float scale = name == "fertile" ? rres.m_FertilityScale : name == "ground" ? rres.m_GroundWaterScale : name == "ore" ? rres.m_OreScale : rres.m_OilScale;
+                    double lo = 0, hi = 1e7, target = cells * 10000.0 * scale;
                     for (int it = 0; it < 40; it++)
                     {
                         double k = 0.5 * (lo + hi), tot = 0;
@@ -445,7 +439,7 @@ internal static partial class Program
             creq.m_Style = MapStyle.Archipelago;
             creq.m_Seed = ParseSeedArg(sd);
             creq.m_WorldResolution = 0;
-            creq.m_OwnConnections = true; creq.m_ChooseStart = true; creq.m_StartTileCount = 9; creq.m_Constraints.Clear();
+            creq.m_ChooseStart = true; creq.m_StartTileCount = 9; creq.m_Constraints.Clear();
             GenResult cres = TerrainGenerator.Generate(creq);
             int n = cres.m_HydroResolution;
             float cell = kPlayableSize / n;
@@ -528,22 +522,17 @@ internal static partial class Program
         var styles = new List<MapStyle>();
         var seeds = new List<int>();
         string constraintFile = null;
-        bool own = false;
-        var seedMix = new Dictionary<(MapStyle, int), string>();
-        var specJobs = new List<(MapStyle, int)>();
+        var specJobs = new List<MapSpec>();
         for (int i = 1; i < args.Length; i++)
         {
             if (args[i].Contains(':'))
             {
                 // Style:seed[:mix] renders exactly that map (own mix; MIX env still the base).
-                string[] sf = args[i].Split(':', 3);
-                MapSpec given = MapSpec.Parse(args[i], false);
-                specJobs.Add((given.Style, given.Seed));
-                seedMix[(given.Style, given.Seed)] = sf.Length > 2 ? sf[2] : "";
+                specJobs.Add(MapSpec.Parse(args[i]));
             }
             else if (args[i] == "--own")
             {
-                own = true;
+                // Legacy no-op flag: RandomMap always routes its own connections.
             }
             else if (args[i] == "--constraints")
             {
@@ -565,18 +554,18 @@ internal static partial class Program
         }
         if (styles.Count == 0 && specJobs.Count == 0) styles.Add(MapStyle.Island);
         if (seeds.Count == 0 && specJobs.Count == 0) seeds.Add(12345);
-        var renderJobs = styles.SelectMany(st => seeds.Select(sd => (st, sd))).Concat(specJobs).ToList();
+        var renderJobs = styles.SelectMany(st => seeds.Select(sd => MapSpec.Create(st.ToString(), sd.ToString(CultureInfo.InvariantCulture))))
+            .Concat(specJobs).ToList();
 
-        foreach ((MapStyle style, int seed) in renderJobs)
+        foreach (MapSpec rspec in renderJobs)
         {
-            // MIX="sea=Island ..." as before, or Style:seed[:mix] specs as arguments. Without --own the vanilla constraints
-            // stay (not the sweep's map); with --own it is the sweep's request except the world map (kept) and TreeTarget 200000.
-            MapSpec rspec = seedMix.TryGetValue((style, seed), out string rmix) ? MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture), rmix) : MapSpec.Create(style.ToString(), seed.ToString(CultureInfo.InvariantCulture));
-            GenRequest req = rspec.BuildRequest(new MapSpecOptions { Own = own, FlatWorld = false, TreeTarget = own ? 200000 : -1, ConstraintsFile = constraintFile });
+            MapStyle style = rspec.Style;
+            int seed = rspec.Seed;
+            GenRequest req = rspec.BuildRequest(new MapSpecOptions { Own = true, FlatWorld = false, TreeTarget = 200000, ConstraintsFile = constraintFile });
             var sw = Stopwatch.StartNew();
             GenResult res = TerrainGenerator.Generate(req);
             Console.WriteLine($"== {style} seed {seed}: {sw.ElapsedMilliseconds} ms");
-            Console.WriteLine(rspec.HashLine(res) + (own ? "" : " (no --own: not the sweep's map)"));
+            Console.WriteLine(rspec.HashLine(res));
             string dumpNet = Environment.GetEnvironmentVariable("DUMP_NET");
             if (dumpNet != null)
             {
@@ -719,7 +708,7 @@ internal static partial class Program
             for (int i = 0; i + 1 < net.Count; i++)
             {
                 float e = 0.5f * (net.m_Elevation[i] + net.m_Elevation[i + 1]);
-                var c2 = net.m_Kind == PlannedKind.Ship || net.m_Kind == PlannedKind.Power ? col : e > 4f ? (1f, 0.55f, 0f) : e < -15f ? (0.1f, 0.1f, 0.35f) : col;
+                var c2 = net.m_Kind == PlannedKind.Ship || net.m_Kind == PlannedKind.Power ? col : e > Cs2Contract.kModeBridgeElev ? (1f, 0.55f, 0f) : e <= Cs2Contract.kTunnelThreshold ? (0.1f, 0.1f, 0.35f) : col;
                 for (int w = -1; w <= 1; w++)
                     Line(img, W, P, ToPx(net.m_X[i]) + w, ToPx(net.m_Z[i]), ToPx(net.m_X[i + 1]) + w, ToPx(net.m_Z[i + 1]), c2);
             }

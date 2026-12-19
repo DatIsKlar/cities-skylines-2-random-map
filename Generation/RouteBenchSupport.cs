@@ -129,6 +129,53 @@ namespace RandomMap.Generation
             }
         }
 
+        /// <summary>Reference single-edge 16-dir step cost (used by Preview routebench to verify Search bit-for-bit).</summary>
+        private float StepCost16(PlannedKind kind, int a, int b, int k)
+        {
+            float nb = NodePenaltyPerMetre(kind, b);
+            if (float.IsPositiveInfinity(nb)) return float.PositiveInfinity;
+            if (k >= 8)
+            {
+                float nm1 = NodePenaltyPerMetre(kind, a + kRouteM1Off[k]);
+                float nm2 = NodePenaltyPerMetre(kind, a + kRouteM2Off[k]);
+                if (float.IsPositiveInfinity(nm1) || float.IsPositiveInfinity(nm2)) return float.PositiveInfinity;
+                nb = 0.5f * nb + 0.25f * (nm1 + nm2);
+            }
+            float dist = kRouteDist[k], invDist = kRouteInvDist[k];
+            switch (kind)
+            {
+                case PlannedKind.Ship:
+                    return dist * nb;
+                case PlannedKind.Power:
+                {
+                    float g = Math.Abs(m_RouteH[b] - m_RouteH[a]) * invDist;
+                    float gr = g * 5f;
+                    return dist * (nb + gr * gr);
+                }
+                case PlannedKind.Rail:
+                {
+                    float gs = Math.Abs(m_RouteHs[b] - m_RouteHs[a]) * invDist;
+                    float gr = gs * (1f / kRailMaxGrade);
+                    float across = Math.Abs(-m_RouteGx[b] * kRouteUz[k] + m_RouteGz[b] * kRouteUx[k]);
+                    float ac = across > 0.1f ? across - 0.1f : 0f;
+                    float acTerm = 25f * ac * ac;
+                    if (acTerm > 6f) acTerm = 6f;
+                    return dist * (nb + 4f * gr * gr + acTerm);
+                }
+                case PlannedKind.Road:
+                default:
+                {
+                    float g = Math.Abs(m_RouteH[b] - m_RouteH[a]) * invDist;
+                    float gr = g * 20f;
+                    float across = Math.Abs(-m_RouteGx[b] * kRouteUz[k] + m_RouteGz[b] * kRouteUx[k]);
+                    float ac = across > 0.14f ? across - 0.14f : 0f;
+                    float acTerm = 18f * ac * ac;
+                    if (acTerm > 5f) acTerm = 5f;
+                    return dist * (nb + 3f * gr * gr + acTerm);
+                }
+            }
+        }
+
         /// <summary>The rail via-candidate searches (the captured rail4 group): shared step costs, one after another or side by side.</summary>
         public static void RouteRailGroup(RouteInput[] group, bool parallel)
         {
@@ -171,7 +218,7 @@ namespace RandomMap.Generation
             RouteScratch sc = r.m_Gen.RentScratch();
             try
             {
-                WithRouteState(r, () => r.m_Gen.Search(r.m_Kind, r.m_Source, sc, r.m_Gen.EdgeCostsFor(r.m_Kind), r.m_Gen.MakeStop(r)));
+                WithRouteState(r, () => r.m_Gen.Search(r.m_Kind, r.m_Source, sc, r.m_Gen.ComputeNodeCosts(r.m_Kind), r.m_Gen.MakeStop(r)));
             }
             finally
             {

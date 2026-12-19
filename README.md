@@ -10,15 +10,16 @@ behaves like an ordinary city.
 *Alpine Mountains, Fjords Coast, Desert Canyons, and Continental River Valley.*
 
 ![New-game map generator panel](docs/menu-preview.jpg)
-*New-game panel with live 2D preview, region descriptions, sliders, and shareable `RM1-...` map codes.*
+*New-game panel with live 2D preview, direct Coastline/Terrain/River/Streams/Lakes & Region controls, sliders, and shareable `RM1-...` map codes.*
 
 ![A generated Alpine Mountains map in the Preview tool](docs/preview.jpg)
 *Offline Preview tool: playable map, eroded world backdrop, and resource layers.*
 
 ## Features
 
-- **Presets & Custom mixes:** Surprise Me, Island, Archipelago, Coast, River Valley, Mountains, Lakes, or
-  mix your own sea, land, river, streams, and lakes.
+- **Direct terrain mixing:** pick any combination of Coastline (Inland, Coast, Island, Archipelago),
+  Terrain (Flat, Gentle, Hilly, Mountains), River (Crosses Map, Starts in Hills, Out of Lake, Into Lake,
+  None), Streams, and Lakes — or leave any part on Random.
 - **13 regions:** Boreal, Subarctic, Fjords, Alpine, Highlands, Continental, Mediterranean, Subtropical,
   Tropical, Australian bush, Desert, Prairie, Dry hills, or Random — setting climate, trees, ground textures,
   rocks, and regional landforms (glaciers, dunes, playas, dry washes).
@@ -59,7 +60,7 @@ Close the game first, then copy `bin/Release/RandomMap.dll` and `UI/RandomMap.mj
 Generate maps offline as PNGs (relief, water, connections, resources):
 
 ```sh
-cd Preview && dotnet run -c Release -- out/ Mountains 42 --own
+cd Preview && dotnet run -c Release -- out/ Mountains 42
 ```
 
-Optional env vars: `MIX="region=Desert"` (plus `sea=`, `land=`, `river=`, `lakes=` for Custom), `TREES=1`, `RES=1`.
+Optional env vars: `MIX="region=Desert,river=FromTheHills,streams=2"` (plus `sea=`, `land=`, `lakes=` for Custom), `TREES=1`, `RES=1`.

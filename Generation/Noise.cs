@@ -8,7 +8,7 @@ namespace RandomMap.Generation
     /// Pure C#, no Unity types, so the offline preview tool runs the exact same code as the game.
     /// Output of <see cref="Sample"/> is roughly [-1, 1].
     /// </summary>
-    public sealed partial class Noise
+    public sealed class Noise
     {
         private static readonly float[] kGradX = { 1, -1, 1, -1, 1, -1, 0, 0, 0.7071f, -0.7071f, 0.7071f, -0.7071f };
         private static readonly float[] kGradY = { 0, 0, 0, 0, 1, 1, -1, -1, 0.7071f, 0.7071f, -0.7071f, -0.7071f };
@@ -109,10 +109,6 @@ namespace RandomMap.Generation
         /// (S3 + ((a3 + a4) + a5) vs ((S3 + a3) + a4) + a5); the two agree to float precision only.
         /// </summary>
         public float FbmSum(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)
-            => FbmSumScalar(x, y, o0, o1, lacunarity, gain);
-
-        /// <summary>The scalar FbmSum loop (what the game runs; the reference for the offline vector path).</summary>
-        public float FbmSumScalar(float x, float y, int o0, int o1, float lacunarity = 2.03f, float gain = 0.5f)
         {
             float sum = 0f, amp = 1f;
             for (int o = 0; o < o1; o++)
@@ -198,6 +194,10 @@ namespace RandomMap.Generation
         /// <summary>Ridged with the raw values of its first `given` octaves (0-2) passed in (RidgedRaw), the rest sampled.</summary>
         public float RidgedFrom(float x, float y, int octaves, float lacunarity, float gain, int given, float raw0, float raw1)
         {
+            if (octaves <= 0)
+            {
+                return 0f;
+            }
             float sum = 0f, amp = 0.5f, weight = 1f, norm = 0f;
             for (int o = 0; o < octaves; o++)
             {

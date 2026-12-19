@@ -34,6 +34,7 @@ namespace RandomMap.Generation
             public int JoinRvIndex = -1;
             /// <summary>Local valley-head relief (m p90 within 450 m) above the spring for on-map highland springs.</summary>
             public float SpringRelief;
+            public int RimIndex;
             public WaterTerminus Terminus = WaterTerminus.Channel;
             public float MinX, MaxX, MinZ, MaxZ;
             /// <summary>Its trace cells, mouth first.</summary>
@@ -46,23 +47,21 @@ namespace RandomMap.Generation
         private static int PackCreekSeg(int creek, int seg) => (creek << 16) | (seg & 0xFFFF);
         private static void UnpackCreekSeg(int entry, out int creek, out int seg) { creek = entry >> 16; seg = entry & 0xFFFF; }
 
-        /// <summary>Segments near each 128 m cell of the playable map: packed by <see cref="PackCreekSeg"/>.</summary>
+        /// <summary>Segments near each 128 m cell of the ±kEroHalf erosion halo: packed by <see cref="PackCreekSeg"/>.</summary>
         private List<int>[] m_CkGrid;
         private const float kCkCell = 128f;
-        private const int kCkRes = (int)(2f * kHalf / kCkCell) + 1;
+        private const int kCkRes = (int)(2f * kEroHalf / kCkCell) + 1;
         /// <summary>How far a creek's valley sides reach from its channel.</summary>
         private const float kCkReach = 160f;
-        private const float kCkBank = 0.8f;
         private const float kCkSide = 0.15f;
 
         /// <summary>
         /// River-tributary passes called by BuildWaterNetwork when a trunk river exists: main tributaries, head streams
         /// near a spring head, and side streams of the longer tributaries. All share the unified hydraulic &amp; origin rules.
         /// </summary>
-        private void BuildRiverTributaries(float density, float streamScale, bool climateStreams, ref Rng rng, int[] up, bool[] used, List<Creek> creeks,
-            ref int rejected, out int mains, out int heads, out int sides, out int fromMouths, out int torrents, out int headCand, out int want, out float onMap)
+        private void BuildRiverTributaries(float density, float streamScale, bool[] river, ref Rng rng, int[] up, bool[] used, List<Creek> creeks,
+            ref int rejected, out int mains, out int heads, out int sides, out int fromMouths, out int headCand, out int want, out float onMap)
         {
-            int n = kTraceRes;
             float half = GenRequest.kWorldHalf;
 
             // How many: about one per 3 km of river on the map (per 1.5 km when streams are many), give or take.
@@ -75,35 +74,13 @@ namespace RandomMap.Generation
                 }
             }
             int baseCap = m_Req.m_Streams >= 1.5f ? 10 : m_Req.m_Streams >= 1f ? 5 : 2;
-            int cap = climateStreams ? Clamp((int)Math.Round(baseCap * streamScale), 1, 12) : baseCap;
-            int minWant = climateStreams && density < 0.45f ? 0 : 1;
+            int cap = Clamp((int)Math.Round(baseCap * streamScale), 1, 12);
+            int minWant = density < 0.45f ? 0 : 1;
             want = m_Req.m_Tributaries > 0 ? m_Req.m_Tributaries
                 : Clamp((int)Math.Round(onMap / 3000f * density * rng.Range(0.55f, 1.25f)), minWant, cap);
 
-            // The river's cells on the trace grid, with a margin.
-            var river = new bool[n * n];
-            for (int i = 0; i + 1 < m_RvCount; i++)
-            {
-                float len = Dist(m_RvX[i], m_RvZ[i], m_RvX[i + 1], m_RvZ[i + 1]);
-                int steps = Math.Max(1, (int)(len / 15f));
-                for (int k = 0; k <= steps; k++)
-                {
-                    float t = k / (float)steps;
-                    float x = m_RvX[i] + (m_RvX[i + 1] - m_RvX[i]) * t, z = m_RvZ[i] + (m_RvZ[i + 1] - m_RvZ[i]) * t;
-                    float r = m_RvW[i] + 30f;
-                    int x0 = TraceCell(x - r, half), x1 = TraceCell(x + r, half), z0 = TraceCell(z - r, half), z1 = TraceCell(z + r, half);
-                    for (int cz = z0; cz <= z1; cz++)
-                    {
-                        for (int cx = x0; cx <= x1; cx++)
-                        {
-                            river[cz * n + cx] = true;
-                        }
-                    }
-                }
-            }
-
-            mains = PlaceTributaries(want, density, river, up, used, creeks, half, ref rejected, out fromMouths, out torrents);
-            heads = PlaceHeadStreams(density, ref rng, river, up, used, creeks, half, ref rejected, out headCand);
+            mains = PlaceTributaries(want, density, river, up, used, creeks, half, ref rejected, out fromMouths);
+            heads = PlaceHeadStreams(density, river, up, used, creeks, half, ref rejected, out headCand);
             sides = PlaceSideStreams(creeks.Count, density, ref rng, river, up, used, creeks, half, ref rejected);
         }
 
@@ -152,7 +129,7 @@ namespace RandomMap.Generation
         /// Short 500-700 m flat-meadow stubs are retired.
         /// </summary>
         private int PlaceTributaries(int want, float density, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
-            ref int rejected, out int fromMouths, out int torrents)
+            ref int rejected, out int fromMouths)
         {
             int n = kTraceRes;
             var mouths = new List<int>();
@@ -170,7 +147,6 @@ namespace RandomMap.Generation
             }
             fromMouths = mouths.Count;
             bool many = density >= 1.5f;
-            torrents = 0;
             int remaining = Math.Max(0, want - creeks.Count);
             if (remaining <= 0)
             {
@@ -184,7 +160,7 @@ namespace RandomMap.Generation
         /// BuildTributaries pass 2: a river rising at a steep mountain spring gathers canyon head streams in its first
         /// 1.5 km (requires strong immediate valley relief >= 40 m within 450 m, never flat meadow).
         /// </summary>
-        private int PlaceHeadStreams(float density, ref Rng rng, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
+        private int PlaceHeadStreams(float density, bool[] river, int[] up, bool[] used, List<Creek> creeks, float half,
             ref int rejected, out int headCand)
         {
             int n = kTraceRes;
@@ -259,9 +235,21 @@ namespace RandomMap.Generation
                             continue;
                         }
                         int c = cz * n + cx;
-                        if (!mine[c] && !used[c] && m_TrParent[c] == pc && m_TrAcc[c] >= (many ? 16 : 24) && !river[c])
+                        if (!mine[c] && m_TrParent[c] == pc && m_TrAcc[c] >= (many ? 16 : 24) && !river[c])
                         {
-                            sm.Add(c);
+                            bool otherCore = false;
+                            for (int oi = 0; oi < creeks.Count; oi++)
+                            {
+                                if (oi != t && creeks[oi].Cells != null && creeks[oi].CellSet(c))
+                                {
+                                    otherCore = true;
+                                    break;
+                                }
+                            }
+                            if (!otherCore)
+                            {
+                                sm.Add(c);
+                            }
                         }
                     }
                 }
@@ -407,10 +395,10 @@ namespace RandomMap.Generation
             for (int k = 0; k + 1 < ck.N; k++)
             {
                 float rk = ck.Reach != null ? Math.Max(ck.Reach[k], ck.Reach[k + 1]) : kCkReach;
-                float r = rk + Math.Max(ck.W[k], ck.W[k + 1]);
+                float r = Math.Max(rk, 64f) + Math.Max(ck.W[k], ck.W[k + 1]);
                 float minX = Math.Min(ck.X[k], ck.X[k + 1]) - r, maxX = Math.Max(ck.X[k], ck.X[k + 1]) + r;
                 float minZ = Math.Min(ck.Z[k], ck.Z[k + 1]) - r, maxZ = Math.Max(ck.Z[k], ck.Z[k + 1]) + r;
-                if (maxX < -kHalf || minX > kHalf || maxZ < -kHalf || minZ > kHalf)
+                if (maxX < -kEroHalf || minX > kEroHalf || maxZ < -kEroHalf || minZ > kEroHalf)
                 {
                     continue;
                 }
@@ -458,8 +446,6 @@ namespace RandomMap.Generation
             RiverSample rv = SampleRiver(x, z);
             return (rv.m_Has && rv.m_D < rv.m_W + margin) || !float.IsNaN(CreekSurfaceAt(x, z, margin));
         }
-
-        private static float Mask(float[] f, float cx, float cz) => f == null ? 0f : Bilinear(f, cx, cz);
 
         private const int kWhyShort = 0, kWhyBlocked = 1, kWhyFarFromLine = 2, kWhyBackwater = 3, kWhyLittleFall = 4, kWhyTooDeep = 5, kWhyPerched = 6, kWhyLowSpring = 7, kWhyCount = 8;
         private int[] m_CkWhy = new int[kWhyCount];
@@ -589,7 +575,7 @@ namespace RandomMap.Generation
 
         private static int TraceCell(float v, float half) => Clamp((int)((v + half) / kTraceCell), 0, kTraceRes - 1);
 
-        private static int CkCell(float v) => Clamp((int)((v + kHalf) / kCkCell), 0, kCkRes - 1);
+        private static int CkCell(float v) => Clamp((int)((v + kEroHalf) / kCkCell), 0, kCkRes - 1);
 
         /// <summary>Stage A: true only when a head-lake rim lies within ~60 m (zero road/rail/start coupling).</summary>
         private bool Built(float x, float z)
@@ -792,9 +778,8 @@ namespace RandomMap.Generation
             pz.Add(zs[zs.Count - 1]);
             // Head: a wider, deeper mountain stream holds water up to ~6.5 % over the first 200 m (like the main
             // river's 9 % head limit); only trim truly cliff-steep heads, and never push a spring off its hill.
-            int lastKeep = -1;
-            float endSurf = riverSurf;
             float[] gg = null;
+            int preTrimPts = 0;
             if (!flowsIn)
             {
                 int cnt = px.Count;
@@ -821,6 +806,7 @@ namespace RandomMap.Generation
                     Array.Copy(gg, first, trimmed, 0, trimmed.Length);
                     gg = trimmed;
                     cnt -= first;
+                    preTrimPts = first;
                 }
             }
             int wetN = int.MaxValue;
@@ -858,7 +844,7 @@ namespace RandomMap.Generation
                         wetInMap++;
                     }
                 }
-                if (f >= 0 && (lastKeep < 0 || lastKeep >= f))
+                if (f >= 0)
                 {
                     if (wetInMap * kCreekStep < MinWetLen(minLen))
                     {
@@ -872,20 +858,7 @@ namespace RandomMap.Generation
                     wetN = f;
                 }
             }
-            if (lastKeep >= 0)
-            {
-                // Mouth ends above the canyon wall; if the shorter course does not work, the full one is tried.
-                int[] why = (int[])m_CkWhy.Clone();
-                var tx = px.GetRange(0, lastKeep + 1);
-                var tz = pz.GetRange(0, lastKeep + 1);
-                Creek short1 = FitCourse(tx, tz, endSurf, jx, jz, jw, cells, half, minLen, flowsIn, reqRelief, reqUpRise, up, WaterTerminus.Channel, isMajorBranch);
-                if (short1 != null)
-                {
-                    return TagParent(wetN != int.MaxValue ? SeaDrain(short1, wetX, wetZ, minLen) : short1);
-                }
-                m_CkWhy = why;
-            }
-            Creek full = FitCourse(px, pz, riverSurf, jx, jz, jw, cells, half, minLen, flowsIn, reqRelief, reqUpRise, up, WaterTerminus.Channel, isMajorBranch);
+            Creek full = FitCourse(px, pz, riverSurf, jx, jz, jw, cells, half, minLen, flowsIn, reqRelief, reqUpRise, up, WaterTerminus.Channel, isMajorBranch, preTrimPts: preTrimPts);
             return TagParent(full != null && wetN != int.MaxValue ? SeaDrain(full, wetX, wetZ, minLen) : full);
         }
 
@@ -916,7 +889,7 @@ namespace RandomMap.Generation
         /// <summary>... when sea-connected water (sea cells, the river's reach at sea level) is within this many metres.
         /// Note: requiring cut creeks to end within 180 m of the river was tried and dropped (cut flat-coast streams 22 -> 2).</summary>
         private const float kCreekSeaReach = 300f;
-        private int m_CkSeaCut, m_CkSeaRefused, m_CkSeaDrained;
+        private int m_CkSeaRefused, m_CkSeaDrained;
 
         /// <summary>Sea-connected water within `reach` m: a river point at (about) sea level, or ground under sea level on 8 rays.</summary>
         private bool SeaNear(float x, float z, float reach)
@@ -953,13 +926,13 @@ namespace RandomMap.Generation
 
         private Creek FitCourse(List<float> px, List<float> pz, float riverSurf, float jx, float jz, float jw, List<int> cells, float half, float minLen,
             bool flowsIn, float reqRelief, float reqUpRise, int[] up, WaterTerminus terminus = WaterTerminus.Channel,
-            bool isMajorBranch = false, bool fromLake = false, float lakeStartSurf = float.NaN)
+            bool isMajorBranch = false, bool fromLake = false, float lakeStartSurf = float.NaN, int preTrimPts = 0, float minRimS = -1f)
         {
             // Where the course is perched near its head, the spring moves down below that stretch (only for on-map springs, never lake outflows).
             bool headStep = !flowsIn && !fromLake;
             float sx0 = px[0], sz0 = pz[0];
-            int origPts = px.Count;
-            int maxTotalCut = Math.Min(24, (int)(origPts * 0.35f));
+            int origPts = px.Count + preTrimPts;
+            int maxTotalCut = Math.Max(0, Math.Min(24, (int)(origPts * 0.35f)) - preTrimPts);
             List<float> origX = headStep ? new List<float>(px) : null, origZ = headStep ? new List<float>(pz) : null;
             int stepMoves = 0;
             int totalCut = 0;
@@ -972,7 +945,7 @@ namespace RandomMap.Generation
             }
             for (int attempt = 0; ; attempt++)
             {
-                Creek ck = Profile(px, pz, riverSurf, jx, jz, jw, CatchmentAlong(px, pz, cellAcc, half), headStep, flowsIn, terminus, isMajorBranch, fromLake, lakeStartSurf, out int perched);
+                Creek ck = Profile(px, pz, riverSurf, jx, jz, jw, CatchmentAlong(px, pz, cellAcc, half), headStep, flowsIn, terminus, isMajorBranch, fromLake, lakeStartSurf, minRimS, out int perched);
                 if (ck != null && perched < 0)
                 {
                     // Re-verify the final settled spring still sits inside a real local valley head (450 m relief):
@@ -1085,7 +1058,7 @@ namespace RandomMap.Generation
         /// <summary>Bed, level and width along the course px/pz (head first); perched = last point whose water stands
         /// over the land beside it, else -1. Null when the creek does not work at all.</summary>
         private Creek Profile(List<float> px, List<float> pz, float riverSurf, float jx, float jz, float jw, float[] area,
-            bool headStep, bool flowsIn, WaterTerminus terminus, bool isMajorBranch, bool fromLake, float lakeStartSurf, out int perched)
+            bool headStep, bool flowsIn, WaterTerminus terminus, bool isMajorBranch, bool fromLake, float lakeStartSurf, float minRimS, out int perched)
         {
             int m = px.Count;
             perched = -1;
@@ -1117,12 +1090,8 @@ namespace RandomMap.Generation
             }
             // Width first (same hydraulic geometry as the main river: W1 * A^0.4; major branches scale like real
             // rivers 15..46 m half-width with wide carved river valleys 190..460 m).
-            bool valleyCatch = !m_Req.Flag(Flags.NoValleyCatchment);
-            if (valleyCatch || isMajorBranch)
-            {
-                ck.Reach = new float[m];
-                ck.Side = new float[m];
-            }
+            ck.Reach = new float[m];
+            ck.Side = new float[m];
             float maxW = isMajorBranch ? Clamp(0.75f * jw, 16f, 46f)
                 : terminus == WaterTerminus.Channel ? Clamp(0.75f * jw, 12f, 36f) : 34f;
             float minW = isMajorBranch ? Math.Min(flowsIn ? 15f : 13f, maxW)
@@ -1181,10 +1150,12 @@ namespace RandomMap.Generation
             // Water surface profile: sits naturally below ground (or starts at lakeStartSurf across the spillway rim for a lake outflow),
             // never rising downstream, smoothly joining riverSurf at the terminus.
             float sRim = 0f;
+            int rimIndex = 0;
             if (fromLake)
             {
+                float maxScanS = Math.Max(380f, minRimS > 0f ? minRimS + 150f : 380f);
                 bool leftLake = false;
-                for (int k = 0; k < m && s[k] <= 380f; k++)
+                for (int k = 0; k < m && s[k] <= maxScanS; k++)
                 {
                     if (g[k] >= lakeStartSurf - 0.15f)
                     {
@@ -1193,13 +1164,23 @@ namespace RandomMap.Generation
                     if (!leftLake || g[k] > lakeStartSurf - 0.35f)
                     {
                         sRim = s[k];
+                        rimIndex = k;
                     }
                     else
                     {
                         break;
                     }
                 }
-                sRim = Math.Max(75f, Math.Min(sRim, s[m - 1] * 0.45f));
+                if (minRimS > sRim)
+                {
+                    sRim = minRimS;
+                    while (rimIndex + 1 < m - 2 && s[rimIndex] < sRim)
+                    {
+                        rimIndex++;
+                    }
+                }
+                sRim = Math.Max(75f, Math.Min(sRim, s[m - 1] - 120f));
+                ck.RimIndex = Clamp(rimIndex, 0, Math.Max(0, m - 3));
                 if (ck.Reach != null)
                 {
                     // Cone-bound valley reach below a lake spillway so a deep downstream segment's radial valley cut
@@ -1557,9 +1538,36 @@ namespace RandomMap.Generation
             return gate;
         }
 
-        /// <summary>Nearest creek channel within `reach` of the channel's edge: its level (sea-relative) there, else NaN.</summary>
-        internal float CreekSurfaceAt(float x, float z, float reach)
+        /// <summary>Smooth 0..1 pitFill fade beside any creek channel (0 inside channel + 1 m, 1 past w + 16 m).</summary>
+        private float CreekPitGate(float x, float z)
         {
+            List<int> list = CreekList(x, z);
+            if (list == null)
+            {
+                return 1f;
+            }
+            float gate = 1f;
+            foreach (int e in list)
+            {
+                UnpackCreekSeg(e, out int ci, out int k);
+                Creek ck = m_Creeks[ci];
+                float d = SegDist(ck, k, x, z, out float u);
+                float w = ck.W[k] + (ck.W[k + 1] - ck.W[k]) * u;
+                if (d < w + 16f)
+                {
+                    float g = SmoothStep(w + 1f, w + 16f, d);
+                    if (g < gate) gate = g;
+                }
+            }
+            return gate;
+        }
+
+        /// <summary>Nearest creek channel within `reach` of the channel's edge: its level (sea-relative) there, else NaN.</summary>
+        internal float CreekSurfaceAt(float x, float z, float reach) => CreekSurfaceAt(x, z, reach, out _);
+
+        internal float CreekSurfaceAt(float x, float z, float reach, out bool lakeCoupled)
+        {
+            lakeCoupled = false;
             List<int> list = CreekList(x, z);
             if (list == null)
             {
@@ -1576,6 +1584,8 @@ namespace RandomMap.Generation
                 {
                     best = d - w;
                     surf = ck.Surf[k] + (ck.Surf[k + 1] - ck.Surf[k]) * u;
+                    lakeCoupled = (ck.FromLake && k <= ck.RimIndex + 2)
+                        || (ck.Terminus == WaterTerminus.Lake && k >= ck.N - 8);
                 }
             }
             return surf;
@@ -1656,15 +1666,15 @@ namespace RandomMap.Generation
             for (int ci = 0; ci < m_Creeks.Count; ci++)
             {
                 Creek ck = m_Creeks[ci];
-                if (!ck.FlowsIn || x < ck.MinX - 350f || x > ck.MaxX + 350f || z < ck.MinZ - 350f || z > ck.MaxZ + 350f)
+                if (!ck.FlowsIn || x < ck.MinX - 520f || x > ck.MaxX + 520f || z < ck.MinZ - 520f || z > ck.MaxZ + 520f)
                 {
                     continue;
                 }
                 for (int k = 0; k + 1 < ck.N; k++)
                 {
                     // Skip segments completely deep inside the playable square.
-                    if (Math.Abs(ck.X[k]) < kHalf - 350f && Math.Abs(ck.Z[k]) < kHalf - 350f
-                        && Math.Abs(ck.X[k + 1]) < kHalf - 350f && Math.Abs(ck.Z[k + 1]) < kHalf - 350f)
+                    if (Math.Abs(ck.X[k]) < kHalf - 520f && Math.Abs(ck.Z[k]) < kHalf - 520f
+                        && Math.Abs(ck.X[k + 1]) < kHalf - 520f && Math.Abs(ck.Z[k + 1]) < kHalf - 520f)
                     {
                         continue;
                     }
@@ -1784,7 +1794,7 @@ namespace RandomMap.Generation
 
         private List<int> CreekList(float x, float z)
         {
-            if (m_CkGrid == null || Math.Abs(x) > kHalf || Math.Abs(z) > kHalf)
+            if (m_CkGrid == null || Math.Abs(x) > kEroHalf || Math.Abs(z) > kEroHalf)
             {
                 return null;
             }
@@ -1809,16 +1819,20 @@ namespace RandomMap.Generation
                 return;
             }
             float sea = m_Req.m_SeaLevel;
-            // Metric: the worst head step of any creek (steepest bed fall over 50 m within 300 m of the spring).
+            // Metric: the worst head step of any on-map spring creek (steepest bed fall over 50 m within 300 m of the spring).
             float worstStep = 0f;
             foreach (Creek ck in m_Creeks)
             {
+                int kStart = ck.FromLake ? Math.Min(ck.RimIndex, Math.Max(0, ck.N - 3)) : 0;
                 float sAcc = 0f;
-                for (int k = 0; k + 2 < ck.N && sAcc <= kHeadStepZone; k++)
+                for (int k = kStart; k + 2 < ck.N && sAcc <= kHeadStepZone; k++)
                 {
                     float d1 = Dist(ck.X[k], ck.Z[k], ck.X[k + 1], ck.Z[k + 1]);
-                    float d50 = Math.Max(1f, d1 + Dist(ck.X[k + 1], ck.Z[k + 1], ck.X[k + 2], ck.Z[k + 2]));
-                    worstStep = Math.Max(worstStep, (ck.Bed[k] - ck.Bed[k + 2]) / d50);
+                    if (InMap(ck.X[k], ck.Z[k], 0f) && InMap(ck.X[k + 2], ck.Z[k + 2], 0f))
+                    {
+                        float d50 = Math.Max(1f, d1 + Dist(ck.X[k + 1], ck.Z[k + 1], ck.X[k + 2], ck.Z[k + 2]));
+                        worstStep = Math.Max(worstStep, (ck.Bed[k] - ck.Bed[k + 2]) / d50);
+                    }
                     sAcc += d1;
                 }
             }
@@ -1840,11 +1854,11 @@ namespace RandomMap.Generation
                 int srcIdx = 0;
                 if (ck.FromLake)
                 {
-                    // Lake outflow: place the driving flow source right at the lake spillway neck where water leaves the rim.
-                    int rimK = Math.Min(3, ck.N - 3);
-                    for (int k = 2; k <= Math.Min(12, ck.N - 3); k++)
+                    // Lake outflow: place the driving flow source right at the lake spillway rim where water leaves the lake.
+                    int rimK = Clamp(ck.RimIndex, Math.Min(2, ck.N - 3), Math.Max(0, ck.N - 3));
+                    for (int k = rimK; k <= Math.Min(rimK + 6, ck.N - 3); k++)
                     {
-                        if (ck.Surf[0] - ck.Surf[k] <= 0.35f)
+                        if (ck.Surf[0] - ck.Surf[k] <= 0.45f)
                         {
                             rimK = k;
                         }

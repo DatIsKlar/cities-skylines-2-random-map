@@ -38,6 +38,7 @@ namespace RandomMap.Generation
             var river = new bool[cells];
             var openSea = new bool[cells];
             var lake = new bool[cells];
+            var wetCellFrac = new float[cells];
             float sea = m_Req.m_SeaLevel;
             int hn = kCtrlRes;
             Parallel.For(0, n, z =>
@@ -51,7 +52,7 @@ namespace RandomMap.Generation
                     int cx0 = Clamp((int)((wx0 + kHalf) / kCtrlCell), 0, hn - 1);
                     int cx1 = Clamp((int)((wx1 + kHalf) / kCtrlCell), 0, hn - 1);
                     float sumH = 0f;
-                    int cnt = 0;
+                    int cnt = 0, wCnt = 0;
                     bool isRv = false, isSea = false, isLk = false;
                     for (int cz = cz0; cz <= cz1; cz++)
                     {
@@ -62,12 +63,10 @@ namespace RandomMap.Generation
                             sumH += m_Hydro[ci] - sea;
                             cnt++;
                             if (m_RiverBand[ci]) isRv = true;
+                            bool wet = m_Surface[ci] > m_Hydro[ci];
+                            if (wet) wCnt++;
                             if (m_IsSea[ci]) isSea = true;
-                            else if (m_Surface[ci] > m_Hydro[ci])
-                            {
-                                if (m_RiverBand[ci]) isRv = true;
-                                else isLk = true;
-                            }
+                            else if (wet && !m_RiverBand[ci]) isLk = true;
                         }
                     }
                     int i = z * n + x;
@@ -75,31 +74,7 @@ namespace RandomMap.Generation
                     river[i] = isRv;
                     openSea[i] = isSea;
                     lake[i] = isLk;
-                }
-            });
-            // Exact wet fraction per 184x184 cell from Stage-A m_Surface > m_Hydro (matches ComputeStartAreaLandFraction).
-            var wetCellFrac = new float[cells];
-            Parallel.For(0, n, z =>
-            {
-                float wz0 = -kHalf + z * cell, wz1 = wz0 + cell;
-                int cz0 = Clamp((int)((wz0 + kHalf) / kCtrlCell), 0, hn - 1);
-                int cz1 = Clamp((int)((wz1 + kHalf) / kCtrlCell), 0, hn - 1);
-                for (int x = 0; x < n; x++)
-                {
-                    float wx0 = -kHalf + x * cell, wx1 = wx0 + cell;
-                    int cx0 = Clamp((int)((wx0 + kHalf) / kCtrlCell), 0, hn - 1);
-                    int cx1 = Clamp((int)((wx1 + kHalf) / kCtrlCell), 0, hn - 1);
-                    int wCnt = 0, cCnt = 0;
-                    for (int cz = cz0; cz <= cz1; cz++)
-                    {
-                        int row = cz * hn;
-                        for (int cx = cx0; cx <= cx1; cx++)
-                        {
-                            cCnt++;
-                            if (m_Surface[row + cx] > m_Hydro[row + cx]) wCnt++;
-                        }
-                    }
-                    wetCellFrac[z * n + x] = cCnt > 0 ? wCnt / (float)cCnt : 0f;
+                    wetCellFrac[i] = cnt > 0 ? wCnt / (float)cnt : 0f;
                 }
             });
             var slope = new float[cells];
@@ -284,10 +259,13 @@ namespace RandomMap.Generation
                             if (tileWet[ti] < tileWet[anchor]) anchor = ti;
                         }
                         float avgW = wSum / wantCount;
-                        if (avgW < clusterWet)
+                        float avgS = sSum / wantCount;
+                        float cScore = avgW + 0.35f * avgS;
+                        float bestClusterScore = clusterTiles == null ? float.MaxValue : clusterWet + 0.35f * clusterSlope;
+                        if (cScore < bestClusterScore)
                         {
                             clusterWet = avgW;
-                            clusterSlope = sSum / wantCount;
+                            clusterSlope = avgS;
                             clusterTiles = picked.ToArray();
                             clusterX = -kHalf + (anchor % kMapTiles + 0.5f) * kTileSize;
                             clusterZ = -kHalf + (anchor / kMapTiles + 0.5f) * kTileSize;
@@ -296,7 +274,7 @@ namespace RandomMap.Generation
                 }
             }
 
-            if (clusterTiles != null && (bx < 0 || clusterWet + 0.01f < bWet))
+            if (clusterTiles != null && (bx < 0 || (clusterWet <= 0.30f && clusterWet + 0.01f < bWet)))
             {
                 m_Req.m_StartAreas.Clear();
                 foreach (int ti in clusterTiles)

@@ -93,11 +93,10 @@ namespace RandomMap.Generation
             m_WaterNetUsed = null;
             m_MajorBranchCount = 0;
             m_CkWhy = new int[kWhyCount];
-            m_CkSeaCut = m_CkSeaRefused = m_CkSeaDrained = 0;
+            m_CkSeaRefused = m_CkSeaDrained = 0;
             m_HeadStepMoved = m_HeadStepKept = 0;
 
-            bool climateStreams = !m_Req.Flag(Flags.NoClimateStreams);
-            float streamScale = climateStreams ? ClimateStreamScale() : 1f;
+            float streamScale = ClimateStreamScale();
             float density = m_Req.m_Streams * streamScale;
             if (!m_P.m_River || m_RvCount < 2 || m_TrParent == null || m_Req.m_Tributaries == 0 || density <= 0f)
             {
@@ -252,8 +251,12 @@ namespace RandomMap.Generation
 
             if (anyAdded)
             {
-                BuildRiverField();
-                BuildValleyField();
+                // WidenTrunkBelowConfluence only mutates m_RvW (never m_RvX/Z/DX/DZ/Len2), so m_RvField is unchanged.
+                // Skip BuildValleyField on terminal-lake rivers so TryTerminalLake's pre-truncation valley floor stays intact.
+                if (!m_RvIntoLake)
+                {
+                    BuildValleyField();
+                }
                 m_Out.m_RiverLineHalfWidth = (float[])m_RvW.Clone();
                 Log($"river network: {m_MajorBranchCount} pre-erosion major branch river(s) carved with confluence widening");
             }
@@ -267,13 +270,17 @@ namespace RandomMap.Generation
         private void WidenTrunkBelowConfluence(int kJoin, float branchHalfW)
         {
             float addW2 = 0.65f * branchHalfW * branchHalfW;
-            float capW = Math.Max(m_P.m_RiverHalfWidth * 1.18f, 36f);
+            float capW = Math.Max(m_P.m_RiverHalfWidth * 1.35f, 40f);
             float sJoin = m_RvS[kJoin];
             for (int k = kJoin; k < m_RvCount; k++)
             {
                 float ramp = SmoothStep(sJoin - 80f, sJoin + 320f, m_RvS[k]);
                 float target = MathF.Sqrt(m_RvW[k] * m_RvW[k] + addW2);
-                m_RvW[k] = Math.Min(capW, m_RvW[k] + (target - m_RvW[k]) * ramp);
+                float widened = Math.Min(capW, m_RvW[k] + (target - m_RvW[k]) * ramp);
+                if (widened > m_RvW[k])
+                {
+                    m_RvW[k] = widened;
+                }
             }
         }
 
@@ -284,8 +291,7 @@ namespace RandomMap.Generation
         /// </summary>
         private void BuildWaterNetwork()
         {
-            bool climateStreams = !m_Req.Flag(Flags.NoClimateStreams);
-            float streamScale = climateStreams ? ClimateStreamScale() : 1f;
+            float streamScale = ClimateStreamScale();
             float density = m_Req.m_Streams * streamScale;
             if (m_Req.m_Tributaries == 0 || density <= 0f)
             {
@@ -319,12 +325,13 @@ namespace RandomMap.Generation
             List<Creek> creeks = m_Creeks;
             int rejected = 0;
 
-            int mains = 0, heads = 0, sides = 0, fromMouths = 0, torrents = 0, headCand = -1, want = 0;
+            bool[] riverMask = hasRiver ? BuildRiverTraceMask() : null;
+            int mains = 0, heads = 0, sides = 0, fromMouths = 0, headCand = -1, want = 0;
             float onMap = 0f;
             if (hasRiver)
             {
-                BuildRiverTributaries(density, streamScale, climateStreams, ref rng, up, used, creeks,
-                    ref rejected, out mains, out heads, out sides, out fromMouths, out torrents, out headCand, out want, out onMap);
+                BuildRiverTributaries(density, streamScale, riverMask, ref rng, up, used, creeks,
+                    ref rejected, out mains, out heads, out sides, out fromMouths, out headCand, out want, out onMap);
             }
 
             // Grade narrow (< 68 m) un-adopted shoreline erosion slots BEFORE discovering preliminary lakes so lake
@@ -332,15 +339,15 @@ namespace RandomMap.Generation
             List<PrelimLake> prelimLakes = null;
             int[] lakeGrid = null;
             bool[] lakeMask14 = null;
-            if (m_P.m_MaxLakes > 0 && density >= 0.3f)
+            if (m_P.m_MaxLakes > 0)
             {
-                GradeShorelineGulliesToLakes();
-                prelimLakes = FindPreliminaryLakes(hasRiver, out lakeGrid, out lakeMask14);
+                GradeShorelineGulliesToLakes(out float[] cachedHy, out float[] cachedFilled, out bool[] cachedIsSea);
+                prelimLakes = FindPreliminaryLakes(hasRiver, cachedHy, cachedFilled, cachedIsSea, out lakeGrid, out lakeMask14);
             }
 
-            int lakeOutflows = PlaceLakeOutflows(density, hasRiver, prelimLakes, lakeGrid, up, used, creeks, ref rejected);
-            int coastal = PlaceCoastalCreeks(density, hasRiver, ref rng, up, used, creeks, ref rejected);
-            int lakeInflows = PlaceLakeCreeks(density, hasRiver, prelimLakes, lakeGrid, ref rng, up, used, creeks, ref rejected);
+            int lakeOutflows = density >= 0.3f ? PlaceLakeOutflows(density, hasRiver, riverMask, prelimLakes, lakeGrid, up, used, creeks, ref rejected) : 0;
+            int coastal = PlaceCoastalCreeks(density, hasRiver, lakeGrid, ref rng, up, used, creeks, ref rejected);
+            int lakeInflows = density >= 0.3f ? PlaceLakeCreeks(density, hasRiver, prelimLakes, lakeGrid, ref rng, up, used, creeks, ref rejected) : 0;
 
             if (creeks.Count == 0)
             {
@@ -362,9 +369,9 @@ namespace RandomMap.Generation
             {
                 Log($"creek head step: {m_HeadStepMoved} springs moved below a step, {m_HeadStepKept} kept (too short to move)");
             }
-            if (m_CkSeaCut + m_CkSeaRefused + m_CkSeaDrained > 0)
+            if (m_CkSeaRefused + m_CkSeaDrained > 0)
             {
-                Log($"creek sea avoidance: {m_CkSeaCut} creeks cut above the sea, {m_CkSeaRefused} refused" + (m_CkSeaDrained > 0 ? $", {m_CkSeaDrained} drained (dry lower stretch kept)" : ""));
+                Log($"creek sea avoidance: 0 creeks cut above the sea, {m_CkSeaRefused} refused" + (m_CkSeaDrained > 0 ? $", {m_CkSeaDrained} drained (dry lower stretch kept)" : ""));
             }
             ProtectCreekCorridors(lakeMask14);
         }
@@ -399,7 +406,7 @@ namespace RandomMap.Generation
         /// natural lakes to the main river, a major branch river, or the sea via a carved spillway outlet stream.
         /// Starts submerged inside the lake so the stream has an unmistakable natural source!
         /// </summary>
-        private int PlaceLakeOutflows(float density, bool hasRiver, List<PrelimLake> lakes, int[] lakeGrid,
+        private int PlaceLakeOutflows(float density, bool hasRiver, bool[] riverMask, List<PrelimLake> lakes, int[] lakeGrid,
             int[] up, bool[] used, List<Creek> creeks, ref int rejected)
         {
             if (lakes == null || lakes.Count == 0 || lakeGrid == null)
@@ -412,7 +419,6 @@ namespace RandomMap.Generation
             float half = GenRequest.kWorldHalf;
             bool many = density >= 1.5f;
             int want = many ? 4 : density >= 0.85f ? 3 : 2;
-            bool[] riverMask = hasRiver ? BuildRiverTraceMask() : null;
 
             int LakeIdAtTrace(int traceCell)
             {
@@ -460,7 +466,6 @@ namespace RandomMap.Generation
                 if (rimCands.Count == 0) continue;
                 rimCands.Sort((a, b) => a.rimH.CompareTo(b.rimH));
 
-                int bestRim = -1, bestInside = -1;
                 List<(float x, float z)> bestEntryPts = null;
                 List<int> bestDown = null;
                 bool hitRiver = false, hitSea = false, hitLake = false;
@@ -603,8 +608,6 @@ namespace RandomMap.Generation
                     if (aborted || (!hr && !hs && !hl)) continue;
                     float rLen = downCells.Count * kTraceCell;
                     if (rLen < 300f || rLen > 6500f) continue;
-                    bestRim = rCell;
-                    bestInside = inCell;
                     bestEntryPts = entryPts;
                     bestDown = downCells;
                     hitRiver = hr; hitSea = hs; hitLake = hl;
@@ -686,35 +689,12 @@ namespace RandomMap.Generation
                     targetSurf = 0f;
                     if (lk.Surf < 3.5f) continue;
                     float sxSea = -half + (hitSeaCell % n + 0.5f) * kTraceCell, szSea = -half + (hitSeaCell / n + 0.5f) * kTraceCell;
-                    float dirX = sxSea - mx, dirZ = szSea - mz;
-                    float dirL = MathF.Sqrt(dirX * dirX + dirZ * dirZ);
-                    if (dirL < 1e-3f) continue;
-                    dirX /= dirL; dirZ /= dirL;
-                    jx = sxSea; jz = szSea;
-                    bool foundSea = false;
-                    float extraSea = 0f;
-                    for (float st = 25f; st <= 350f; st += 25f)
+                    if (!ExtendRayToWater(mx, mz, sxSea - mx, szSea - mz,
+                        (tx, tz, gh) => gh < -0.8f && m_TrIsSea[TraceCell(tz, half) * n + TraceCell(tx, half)],
+                        deepThresh: -2.5f, out jx, out jz))
                     {
-                        float tx = mx + dirX * st, tz = mz + dirZ * st;
-                        if (!InMap(tx, tz, 40f)) break;
-                        float gh = CreekGround(tx, tz);
-                        jx = tx; jz = tz;
-                        int tc = TraceCell(tz, half) * n + TraceCell(tx, half);
-                        if (gh < -0.8f && m_TrIsSea[tc])
-                        {
-                            extraSea += 25f;
-                            if (extraSea >= 75f)
-                            {
-                                foundSea = true;
-                                if (gh < -2.5f || extraSea >= 125f) break;
-                            }
-                        }
-                        else
-                        {
-                            extraSea = 0f;
-                        }
+                        continue;
                     }
-                    if (!foundSea) continue;
                 }
                 else
                 {
@@ -732,45 +712,22 @@ namespace RandomMap.Generation
                     float dir1Z = (eL > 1e-3f ? 0.65f * eZ / eL : 0f) + (dL > 1e-3f ? 0.35f * dZ / dL : 0f);
                     float dir2X = dstLk.DeepX - mx, dir2Z = dstLk.DeepZ - mz;
 
-                    bool TryLakeDir(float vx, float vz, out float outJx, out float outJz)
+                    bool IsDstLake(float tx, float tz, float gh)
                     {
-                        outJx = mx; outJz = mz;
-                        float vl = MathF.Sqrt(vx * vx + vz * vz);
-                        if (vl < 1e-3f) return false;
-                        vx /= vl; vz /= vl;
-                        outJx = mx + vx * 75f; outJz = mz + vz * 75f;
-                        float extraIn = 0f;
-                        for (float st = 25f; st <= 350f; st += 25f)
-                        {
-                            float tx = mx + vx * st, tz = mz + vz * st;
-                            if (!InMap(tx, tz, 40f)) break;
-                            float gh = CreekGround(tx, tz);
-                            outJx = tx; outJz = tz;
-                            int lx = Clamp((int)((tx + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
-                            int lz = Clamp((int)((tz + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
-                            if (lakeGrid[lz * kPlayN + lx] == hitLakeId && gh < targetSurf - 1.5f)
-                            {
-                                extraIn += 25f;
-                                if (extraIn >= 75f && (gh < targetSurf - 2.5f || extraIn >= 125f))
-                                {
-                                    return true;
-                                }
-                            }
-                            else
-                            {
-                                if (extraIn >= 75f) return true;
-                                extraIn = 0f;
-                            }
-                        }
-                        return extraIn >= 75f;
+                        int lx = Clamp((int)((tx + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
+                        int lz = Clamp((int)((tz + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
+                        return lakeGrid[lz * kPlayN + lx] == hitLakeId && gh < targetSurf - 1.5f;
                     }
 
-                    if (!TryLakeDir(dir1X, dir1Z, out jx, out jz) && !TryLakeDir(dir2X, dir2Z, out jx, out jz))
+                    if (!ExtendRayToWater(mx, mz, dir1X, dir1Z, IsDstLake, targetSurf - 2.5f, out jx, out jz)
+                        && !ExtendRayToWater(mx, mz, dir2X, dir2Z, IsDstLake, targetSurf - 2.5f, out jx, out jz))
                     {
                         continue;
                     }
                 }
 
+                float rimX = -half + (downCellsFinal[0] % n + 0.5f) * kTraceCell;
+                float rimZ = -half + (downCellsFinal[0] / n + 0.5f) * kTraceCell;
                 xs.Add(jx);
                 zs.Add(jz);
                 Simplify(xs, zs, 35f);
@@ -807,12 +764,26 @@ namespace RandomMap.Generation
                 px.Add(xs[xs.Count - 1]);
                 pz.Add(zs[zs.Count - 1]);
 
+                // Exact arc-length along the resampled course to the lake rim vertex so curved deep bays never truncate sRim.
+                float rimArcS = 0f, bestRimD2 = float.MaxValue, accS = 0f;
+                for (int k = 0; k < px.Count; k++)
+                {
+                    if (k > 0) accS += Dist(px[k - 1], pz[k - 1], px[k], pz[k]);
+                    float dxR = px[k] - rimX, dzR = pz[k] - rimZ;
+                    float d2 = dxR * dxR + dzR * dzR;
+                    if (d2 < bestRimD2)
+                    {
+                        bestRimD2 = d2;
+                        rimArcS = accS;
+                    }
+                }
+
                 var cellsMouthFirst = new List<int>(downCellsFinal);
                 cellsMouthFirst.Reverse();
 
                 Creek ck = FitCourse(px, pz, targetSurf, jx, jz, jw, cellsMouthFirst, half, 350f,
                     flowsIn: false, reqRelief: 0f, reqUpRise: 0f, up, terminus,
-                    isMajorBranch: false, fromLake: true, lakeStartSurf: lk.Surf);
+                    isMajorBranch: false, fromLake: true, lakeStartSurf: lk.Surf, minRimS: rimArcS);
                 if (ck == null)
                 {
                     rejected++;
@@ -838,21 +809,67 @@ namespace RandomMap.Generation
         }
 
         /// <summary>
+        /// Walks a ray from (mx, mz) along (dirX, dirZ) until >= 75 m consecutive submerged steps satisfy isWater.
+        /// Only updates (jx, jz) on valid water steps and breaks immediately on exit once found so dry-land shoals
+        /// or far shores can never become the creek mouth.
+        /// </summary>
+        private bool ExtendRayToWater(float mx, float mz, float dirX, float dirZ,
+            Func<float, float, float, bool> isWater, float deepThresh, out float jx, out float jz)
+        {
+            jx = mx; jz = mz;
+            float dirL = MathF.Sqrt(dirX * dirX + dirZ * dirZ);
+            if (dirL < 1e-3f) return false;
+            dirX /= dirL; dirZ /= dirL;
+            bool found = false;
+            float extra = 0f;
+            for (float st = 25f; st <= 350f; st += 25f)
+            {
+                float tx = mx + dirX * st, tz = mz + dirZ * st;
+                if (!InMap(tx, tz, 40f)) break;
+                float gh = CreekGround(tx, tz);
+                if (isWater(tx, tz, gh))
+                {
+                    jx = tx; jz = tz;
+                    extra += 25f;
+                    if (extra >= 75f)
+                    {
+                        found = true;
+                        if (gh < deepThresh || extra >= 125f) break;
+                    }
+                }
+                else
+                {
+                    if (found) break;
+                    extra = 0f;
+                }
+            }
+            return found;
+        }
+
+        /// <summary>
         /// Independent mountain-to-sea creeks draining directly into the ocean/fjords, obeying the exact same Real-Earth
         /// border-inflow or 450 m steep-valley-head origin law and >= 900 m minimum length.
         /// </summary>
-        private int PlaceCoastalCreeks(float density, bool hasRiver, ref Rng rng, int[] up, bool[] used, List<Creek> creeks, ref int rejected)
+        private int PlaceCoastalCreeks(float density, bool hasRiver, int[] lakeGrid, ref Rng rng, int[] up, bool[] used, List<Creek> creeks, ref int rejected)
         {
             if (m_TrIsSea == null)
             {
                 return 0;
             }
             int n = kTraceRes;
+            const int kPlayOff = 384;
+            const int kPlayN = 256;
+            int LakeIdAtTrace(int traceCell)
+            {
+                if (lakeGrid == null) return -1;
+                int lx = (traceCell % n) - kPlayOff;
+                int lz = (traceCell / n) - kPlayOff;
+                if (lx < 0 || lz < 0 || lx >= kPlayN || lz >= kPlayN) return -1;
+                return lakeGrid[lz * kPlayN + lx];
+            }
             float half = GenRequest.kWorldHalf;
             bool many = density >= 1.5f;
 
-            const int kPlayOff = 384;
-            const int kPlayN = 256;
             bool anySea = false;
             var mouths = new List<int>();
             for (int lz = 4; lz < kPlayN - 4; lz++)
@@ -938,7 +955,7 @@ namespace RandomMap.Generation
                 int cur = mouth;
                 int inMapCells = 0, outCells = 0;
                 bool flowsIn = false;
-                while (cur >= 0 && m_TrAcc[cur] >= minAcc && !used[cur] && !m_TrIsSea[cur])
+                while (cur >= 0 && m_TrAcc[cur] >= minAcc && !used[cur] && !m_TrIsSea[cur] && LakeIdAtTrace(cur) < 0)
                 {
                     float x = -half + (cur % n + 0.5f) * kTraceCell, z = -half + (cur / n + 0.5f) * kTraceCell;
                     bool inPlayable = InMap(x, z, 0f);
@@ -953,6 +970,7 @@ namespace RandomMap.Generation
                             cur = up[cur];
                             continue;
                         }
+                        if (Built(x, z)) break;
                         if (hasRiver)
                         {
                             RiverSample rv = SampleRiver(x, z);
@@ -999,36 +1017,12 @@ namespace RandomMap.Generation
 
                 int seaCell = m_TrParent[mouth];
                 float sxSea = -half + (seaCell % n + 0.5f) * kTraceCell, szSea = -half + (seaCell / n + 0.5f) * kTraceCell;
-                float dirX = sxSea - mx, dirZ = szSea - mz;
-                float dirL = MathF.Sqrt(dirX * dirX + dirZ * dirZ);
-                if (dirL < 1e-3f) { rejected++; continue; }
-                dirX /= dirL; dirZ /= dirL;
-
-                float jx = sxSea, jz = szSea;
-                bool foundSeaWater = false;
-                float extraAfterSea = 0f;
-                for (float step = 25f; step <= 350f; step += 25f)
+                if (!ExtendRayToWater(mx, mz, sxSea - mx, szSea - mz,
+                    (tx, tz, gh) => gh < -0.8f && m_TrIsSea[TraceCell(tz, half) * n + TraceCell(tx, half)],
+                    deepThresh: -2.5f, out float jx, out float jz))
                 {
-                    float tx = mx + dirX * step, tz = mz + dirZ * step;
-                    if (!InMap(tx, tz, 40f)) break;
-                    float gh = CreekGround(tx, tz);
-                    jx = tx; jz = tz;
-                    int tc = TraceCell(tz, half) * n + TraceCell(tx, half);
-                    if (gh < -0.8f && m_TrIsSea[tc])
-                    {
-                        extraAfterSea += 25f;
-                        if (extraAfterSea >= 75f)
-                        {
-                            foundSeaWater = true;
-                            if (gh < -2.5f || extraAfterSea >= 125f) break;
-                        }
-                    }
-                    else
-                    {
-                        extraAfterSea = 0f;
-                    }
+                    rejected++; m_CkWhy[kWhyFarFromLine]++; continue;
                 }
-                if (!foundSeaWater) { rejected++; m_CkWhy[kWhyFarFromLine]++; continue; }
 
                 Creek ck = MakeIndependentCreek(cells, half, jx, jz, targetSurf: 0f, mouthW: 24f, minLen, flowsIn, reqRelief, reqUpRise, up, WaterTerminus.Sea);
                 if (ck == null) { rejected++; continue; }
@@ -1157,6 +1151,7 @@ namespace RandomMap.Generation
                             cur = up[cur];
                             continue;
                         }
+                        if (Built(x, z)) break;
                         if (hasRiver)
                         {
                             RiverSample rv = SampleRiver(x, z);
@@ -1205,40 +1200,20 @@ namespace RandomMap.Generation
                 float lx0 = -half + (lkCell % n + 0.5f) * kTraceCell, lz0 = -half + (lkCell / n + 0.5f) * kTraceCell;
                 float dirX = (lk.DeepX - lx0) * 0.35f + (lx0 - mx) * 0.65f;
                 float dirZ = (lk.DeepZ - lz0) * 0.35f + (lz0 - mz) * 0.65f;
-                float dirL = MathF.Sqrt(dirX * dirX + dirZ * dirZ);
-                if (dirL < 1e-3f)
+                if (dirX * dirX + dirZ * dirZ < 1e-6f)
                 {
                     dirX = lx0 - mx; dirZ = lz0 - mz;
-                    dirL = Math.Max(1e-3f, MathF.Sqrt(dirX * dirX + dirZ * dirZ));
                 }
-                dirX /= dirL; dirZ /= dirL;
-
-                float jx = lx0, jz = lz0;
-                bool foundLakeWater = false;
-                float extraInLake = 0f;
-                for (float step = 25f; step <= 350f; step += 25f)
+                bool IsTargetLake(float tx, float tz, float gh)
                 {
-                    float tx = mx + dirX * step, tz = mz + dirZ * step;
-                    if (!InMap(tx, tz, 40f)) break;
-                    float gh = CreekGround(tx, tz);
-                    jx = tx; jz = tz;
                     int lx = Clamp((int)((tx + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
                     int lz = Clamp((int)((tz + kHalf) / (2f * kHalf / kPlayN)), 0, kPlayN - 1);
-                    if (lakeGrid[lz * kPlayN + lx] == cand.lakeIdx && gh < lk.Surf - 1.5f)
-                    {
-                        extraInLake += 25f;
-                        if (extraInLake >= 75f)
-                        {
-                            foundLakeWater = true;
-                            if (gh < lk.Surf - 2.5f || extraInLake >= 125f) break;
-                        }
-                    }
-                    else
-                    {
-                        extraInLake = 0f;
-                    }
+                    return lakeGrid[lz * kPlayN + lx] == cand.lakeIdx && gh < lk.Surf - 1.5f;
                 }
-                if (!foundLakeWater) { rejected++; m_CkWhy[kWhyFarFromLine]++; continue; }
+                if (!ExtendRayToWater(mx, mz, dirX, dirZ, IsTargetLake, lk.Surf - 2.5f, out float jx, out float jz))
+                {
+                    rejected++; m_CkWhy[kWhyFarFromLine]++; continue;
+                }
 
                 Creek ck = MakeIndependentCreek(cells, half, jx, jz, targetSurf: lk.Surf, mouthW: 20f, minLen, flowsIn, reqRelief, reqUpRise, up, WaterTerminus.Lake);
                 if (ck == null) { rejected++; continue; }
@@ -1263,89 +1238,101 @@ namespace RandomMap.Generation
         /// substantial natural lake basins (>= 20 ha, >= 4.0 m deep, >= 4.5 m above sea) for lake outflows and inflows,
         /// projected onto the 256×256 (56 m) trace-aligned lakeGrid.
         /// </summary>
-        private List<PrelimLake> FindPreliminaryLakes(bool hasRiver, out int[] lakeGrid, out bool[] lakeMask14)
+        private List<PrelimLake> FindPreliminaryLakes(bool hasRiver, float[] cachedHy, float[] cachedFilled, bool[] cachedIsSea,
+            out int[] lakeGrid, out bool[] lakeMask14)
         {
             const int kN = 256;
             const int kH = kCtrlRes; // 1024 (14 m)
             const float kHCell = kCtrlCell;
             const float kHCellArea = kHCell * kHCell;
             lakeMask14 = new bool[kH * kH];
-            var hy = new float[kH * kH];
-            if (m_EroBaseG != null)
+            float[] hy, filled;
+            bool[] isSea;
+            var q = new Queue<int>();
+            if (cachedHy != null && cachedFilled != null && cachedIsSea != null)
             {
-                int eN = kEroRes;
-                Parallel.For(0, kH, cz =>
-                {
-                    int erow = (cz + kEroPad) * eN + kEroPad;
-                    int prow = cz * kH;
-                    for (int cx = 0; cx < kH; cx++)
-                    {
-                        int ei = erow + cx;
-                        hy[prow + cx] = m_EroBaseG[ei]
-                            + (m_Sediment != null ? m_Sediment[ei] : 0f)
-                            - (m_Erosion != null ? m_Erosion[ei] : 0f);
-                    }
-                });
+                hy = cachedHy;
+                filled = cachedFilled;
+                isSea = cachedIsSea;
             }
             else
             {
-                const float cCell = 2f * kHalf / kN;
-                Parallel.For(0, kN, iz =>
+                hy = new float[kH * kH];
+                if (m_EroBaseG != null)
                 {
-                    float z = -kHalf + (iz + 0.5f) * cCell;
-                    for (int ix = 0; ix < kN; ix++)
+                    int eN = kEroRes;
+                    Parallel.For(0, kH, cz =>
                     {
-                        float hv = NaturalCarvedHeight(-kHalf + (ix + 0.5f) * cCell, z);
-                        for (int dz = 0; dz < 4; dz++)
+                        int erow = (cz + kEroPad) * eN + kEroPad;
+                        int prow = cz * kH;
+                        for (int cx = 0; cx < kH; cx++)
                         {
-                            int row = (iz * 4 + dz) * kH + ix * 4;
-                            hy[row] = hy[row + 1] = hy[row + 2] = hy[row + 3] = hv;
+                            int ei = erow + cx;
+                            hy[prow + cx] = m_EroBaseG[ei]
+                                + (m_Sediment != null ? m_Sediment[ei] : 0f)
+                                - (m_Erosion != null ? m_Erosion[ei] : 0f);
                         }
-                    }
-                });
-            }
+                    });
+                }
+                else
+                {
+                    const float cCell = 2f * kHalf / kN;
+                    Parallel.For(0, kN, iz =>
+                    {
+                        float z = -kHalf + (iz + 0.5f) * cCell;
+                        for (int ix = 0; ix < kN; ix++)
+                        {
+                            float hv = NaturalCarvedHeight(-kHalf + (ix + 0.5f) * cCell, z);
+                            for (int dz = 0; dz < 4; dz++)
+                            {
+                                int row = (iz * 4 + dz) * kH + ix * 4;
+                                hy[row] = hy[row + 1] = hy[row + 2] = hy[row + 3] = hv;
+                            }
+                        }
+                    });
+                }
 
-            var filled = new float[kH * kH];
-            var done = new bool[kH * kH];
-            var isSea = new bool[kH * kH];
-            var q = new Queue<int>();
-            void TrySea(int x, int z)
-            {
-                int i = z * kH + x;
-                if (!isSea[i] && hy[i] < 0f)
+                filled = new float[kH * kH];
+                var done = new bool[kH * kH];
+                isSea = new bool[kH * kH];
+                void TrySea(int x, int z)
                 {
-                    isSea[i] = true;
-                    q.Enqueue(i);
+                    int i = z * kH + x;
+                    if (!isSea[i] && hy[i] < 0f)
+                    {
+                        isSea[i] = true;
+                        q.Enqueue(i);
+                    }
                 }
-            }
-            for (int i = 0; i < kH; i++)
-            {
-                TrySea(i, 0); TrySea(i, kH - 1); TrySea(0, i); TrySea(kH - 1, i);
-            }
-            while (q.Count > 0)
-            {
-                int c = q.Dequeue();
-                int cx = c % kH, cz = c / kH;
-                if (cx > 0) TrySea(cx - 1, cz);
-                if (cx < kH - 1) TrySea(cx + 1, cz);
-                if (cz > 0) TrySea(cx, cz - 1);
-                if (cz < kH - 1) TrySea(cx, cz + 1);
-            }
-            for (int i = 0; i < kH * kH; i++)
-            {
-                int x = i % kH, z = i / kH;
-                if (isSea[i])
+                for (int i = 0; i < kH; i++)
                 {
-                    filled[i] = 0f;
-                    done[i] = true;
+                    TrySea(i, 0); TrySea(i, kH - 1); TrySea(0, i); TrySea(kH - 1, i);
                 }
-                else if (x == 0 || z == 0 || x == kH - 1 || z == kH - 1)
+                while (q.Count > 0)
                 {
-                    filled[i] = hy[i];
-                    done[i] = true;
+                    int c = q.Dequeue();
+                    int cx = c % kH, cz = c / kH;
+                    if (cx > 0) TrySea(cx - 1, cz);
+                    if (cx < kH - 1) TrySea(cx + 1, cz);
+                    if (cz > 0) TrySea(cx, cz - 1);
+                    if (cz < kH - 1) TrySea(cx, cz + 1);
                 }
+                for (int i = 0; i < kH * kH; i++)
+                {
+                    int x = i % kH, z = i / kH;
+                    if (isSea[i])
+                    {
+                        filled[i] = 0f;
+                        done[i] = true;
+                    }
+                    else if (x == 0 || z == 0 || x == kH - 1 || z == kH - 1)
+                    {
+                        filled[i] = hy[i];
+                        done[i] = true;
+                    }
+                }
+                FillFlood(hy, filled, done, kH, kH);
             }
-            FillFlood(hy, filled, done, kH, kH);
 
             lakeGrid = new int[kN * kN];
             for (int i = 0; i < lakeGrid.Length; i++) lakeGrid[i] = -1;
@@ -1374,11 +1361,18 @@ namespace RandomMap.Generation
                     if (filled[c] > spill) spill = filled[c];
                     if (hy[c] < minH) { minH = hy[c]; deepCell = c; }
                     int cx = c % kH, cz = c / kH;
-                    if (hasRiver && !touchesRiver && ((cx | cz) & 1) == 0)
+                    if (!touchesRiver && ((cx | cz) & 1) == 0)
                     {
                         float wx = -kHalf + (cx + 0.5f) * kHCell, wz = -kHalf + (cz + 0.5f) * kHCell;
-                        RiverSample rv = SampleRiver(wx, wz);
-                        if (rv.m_Has && rv.m_D < rv.m_W + 110f) touchesRiver = true;
+                        if (hasRiver)
+                        {
+                            RiverSample rv = SampleRiver(wx, wz);
+                            if (rv.m_Has && rv.m_D < rv.m_W + 110f) touchesRiver = true;
+                        }
+                        if (!touchesRiver && m_CkGrid != null && !float.IsNaN(CreekSurfaceAt(wx, wz, 85f)))
+                        {
+                            touchesRiver = true;
+                        }
                     }
                     for (int k = 0; k < 8; k++)
                     {
@@ -1494,6 +1488,7 @@ namespace RandomMap.Generation
             px.Add(xs[xs.Count - 1]);
             pz.Add(zs[zs.Count - 1]);
 
+            int preTrimPts = 0;
             if (!flowsIn)
             {
                 int cnt = px.Count;
@@ -1512,10 +1507,11 @@ namespace RandomMap.Generation
                 {
                     px.RemoveRange(0, first);
                     pz.RemoveRange(0, first);
+                    preTrimPts = first;
                 }
             }
 
-            Creek ck = FitCourse(px, pz, targetSurf, jx, jz, mouthW, cells, half, minLen, flowsIn, reqRelief, reqUpRise, up, terminus);
+            Creek ck = FitCourse(px, pz, targetSurf, jx, jz, mouthW, cells, half, minLen, flowsIn, reqRelief, reqUpRise, up, terminus, preTrimPts: preTrimPts);
             if (ck != null)
             {
                 ck.ParentX = jx;

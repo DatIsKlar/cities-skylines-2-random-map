@@ -228,7 +228,6 @@ namespace RandomMap.Generation
             {
                 return null;
             }
-            bool hardEro = !m_Req.Flag(Flags.NoHardnessErosion);
             float cell = 2f * halfSpan / n;
             float playRatio = (float)playableRes / (2f * kHalf);
             int total = n * n;
@@ -253,23 +252,39 @@ namespace RandomMap.Generation
                     {
                         g[i] = AverageBlock(playableHeights, playableRes, (wx - cell * 0.5f + kHalf) * playRatio,
                             (wz - cell * 0.5f + kHalf) * playRatio, cell * playRatio) - sea;
-                        hardGrid[i] = hardEro ? HardnessAt(wx, wz) : 0.5f;
+                        hardGrid[i] = HardnessAt(wx, wz);
                         keep[i] = 0f;
                     }
                     else
                     {
                         LayerPixel(b.Row, -GenRequest.kWorldHalf, wcell, wx, b.L);
                         RiverSample rv = SampleRiver(wx, wz);
+                        float outside = Math.Max(Math.Abs(wx) - kHalf, Math.Abs(wz) - kHalf);
+                        if (rv.m_Has)
+                        {
+                            float widen = SmoothStep(120f, 450f, outside);
+                            if (widen > 0f && rv.m_W < Cs2Contract.kMinBackdropHalfWidth)
+                            {
+                                rv.m_W += (Cs2Contract.kMinBackdropHalfWidth - rv.m_W) * widen;
+                            }
+                        }
                         float h = RiverCarve(ShapeWith(wx, wz, lod: false, bowls: true, b.L), rv);
+                        if (m_Creeks != null)
+                        {
+                            h = CreekBackdropCarve(wx, wz, h);
+                        }
                         g[i] = h;
-                        hardGrid[i] = m_FNeedHardLayer ? Clamp(b.L[kLHard], 0f, 1f) : (hardEro ? HardnessAt(wx, wz) : 0.5f);
+                        hardGrid[i] = Clamp(b.L[kLHard], 0f, 1f);
 
                         float k = SmoothStep(4f, 15f, h);
                         if (rv.m_Has)
                         {
                             k *= SmoothStep(rv.m_W + kBankFade, rv.m_W + kBankReach, rv.m_D);
                         }
-                        float outside = Math.Max(Math.Abs(wx) - kHalf, Math.Abs(wz) - kHalf);
+                        if (m_Creeks != null && !float.IsNaN(CreekBackdropSurfaceAt(wx, wz, 140f)))
+                        {
+                            k *= float.IsNaN(CreekBackdropSurfaceAt(wx, wz, 35f)) ? 0.45f : 0f;
+                        }
                         k *= SmoothStep(-cell, 140f, outside);
                         float outerEdge = halfSpan - Math.Max(Math.Abs(wx), Math.Abs(wz));
                         k *= SmoothStep(cell, 4f * cell, outerEdge);
@@ -278,7 +293,7 @@ namespace RandomMap.Generation
                 }
             });
 
-            RunErosionCore(g, hardGrid, keep, n, cell, strength, hardEro, rounds: doClimate ? 2 : 1, minBreachAcc: 3,
+            RunErosionCore(g, hardGrid, keep, n, cell, strength, rounds: doClimate ? 2 : 1, minBreachAcc: 3,
                 out float[] cut, out _, out int[] p0, out int[] acc0);
 
             // Build signed delta (negative = eroded valleys/troughs, positive = scree aprons).
@@ -290,14 +305,8 @@ namespace RandomMap.Generation
 
             if (doClimate)
             {
-                if (!m_Req.Flag(Flags.NoClimateGlacial))
-                {
-                    ApplyWorldGlacialTroughs(hCur, hardGrid, keep, p0, acc0, n, cell);
-                }
-                if (!m_Req.Flag(Flags.NoTalusScree))
-                {
-                    ApplyWorldTalusScree(hCur, hardGrid, keep, n, cell);
-                }
+                ApplyWorldGlacialTroughs(hCur, hardGrid, keep, p0, acc0, n, cell);
+                ApplyWorldTalusScree(hCur, hardGrid, keep, n, cell);
             }
 
             var delta = new float[total];
@@ -308,7 +317,10 @@ namespace RandomMap.Generation
             return delta;
         }
 
-        /// <summary>Copies final Stage-B playable heights into the inner ±7168 m square of m_WorldHeights.</summary>
+        /// <summary>
+        /// Copies final Stage-B playable heights into the inner ±7168 m square of m_WorldHeights and decays any
+        /// Stage-B outside-connection border delta out over kWorldDeltaBlend (380 m) so border exits never leave a step seam.
+        /// </summary>
         private void SyncPlayableIntoWorld(float[] heights, int res)
         {
             float[] world = m_Out.m_WorldHeights;
@@ -319,9 +331,49 @@ namespace RandomMap.Generation
             }
             float wstep = 2f * GenRequest.kWorldHalf / wres;
             float ratio = (float)res / (2f * kHalf);
+            float lo = m_Req.m_MinHeight + 0.5f;
+            float hi = m_Req.m_MaxHeight - 0.5f;
             int z0 = Math.Max(0, (int)((-kHalf + GenRequest.kWorldHalf) / wstep));
             int z1 = Math.Min(wres - 1, (int)((kHalf + GenRequest.kWorldHalf) / wstep));
             int x0 = z0, x1 = z1;
+
+            // Record Stage-B height delta along the 4 playable sides before overwriting inner world cells.
+            var dWest = new float[kBorderStripSamples];
+            var dEast = new float[kBorderStripSamples];
+            var dSouth = new float[kBorderStripSamples];
+            var dNorth = new float[kBorderStripSamples];
+            float inset = wstep * 0.5f;
+            float xW = -kHalf + inset, xE = kHalf - inset;
+            float zS = -kHalf + inset, zN = kHalf - inset;
+            int xiW = Clamp((int)((xW + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+            int xiE = Clamp((int)((xE + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+            int ziS = Clamp((int)((zS + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+            int ziN = Clamp((int)((zN + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+            bool anyBorderDelta = false;
+            for (int i = 0; i < kBorderStripSamples; i++)
+            {
+                float t = (i + 0.5f) / kBorderStripSamples;
+                float coord = -kHalf + t * (2f * kHalf);
+                float zc = Clamp(coord, zS, zN);
+                float xc = Clamp(coord, xW, xE);
+                int zi = Clamp((int)((zc + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+                int xi = Clamp((int)((xc + GenRequest.kWorldHalf) / wstep), 0, wres - 1);
+
+                float pW = AverageBlock(heights, res, (xW - inset + kHalf) * ratio, (zc - inset + kHalf) * ratio, wstep * ratio);
+                float pE = AverageBlock(heights, res, (xE - inset + kHalf) * ratio, (zc - inset + kHalf) * ratio, wstep * ratio);
+                float pS = AverageBlock(heights, res, (xc - inset + kHalf) * ratio, (zS - inset + kHalf) * ratio, wstep * ratio);
+                float pN = AverageBlock(heights, res, (xc - inset + kHalf) * ratio, (zN - inset + kHalf) * ratio, wstep * ratio);
+
+                dWest[i] = pW - world[zi * wres + xiW];
+                dEast[i] = pE - world[zi * wres + xiE];
+                dSouth[i] = pS - world[ziS * wres + xi];
+                dNorth[i] = pN - world[ziN * wres + xi];
+                if (Math.Abs(dWest[i]) > 0.01f || Math.Abs(dEast[i]) > 0.01f || Math.Abs(dSouth[i]) > 0.01f || Math.Abs(dNorth[i]) > 0.01f)
+                {
+                    anyBorderDelta = true;
+                }
+            }
+
             Parallel.For(z0, z1 + 1, zi =>
             {
                 float z = -GenRequest.kWorldHalf + (zi + 0.5f) * wstep;
@@ -334,6 +386,28 @@ namespace RandomMap.Generation
                     world[row + xi] = AverageBlock(heights, res, (x - wstep * 0.5f + kHalf) * ratio, (z - wstep * 0.5f + kHalf) * ratio, wstep * ratio);
                 }
             });
+
+            if (anyBorderDelta)
+            {
+                int pad = (int)Math.Ceiling(kWorldDeltaBlend / wstep) + 1;
+                int bz0 = Math.Max(0, z0 - pad), bz1 = Math.Min(wres - 1, z1 + pad);
+                int bx0 = Math.Max(0, x0 - pad), bx1 = Math.Min(wres - 1, x1 + pad);
+                Parallel.For(bz0, bz1 + 1, zi =>
+                {
+                    float z = -GenRequest.kWorldHalf + (zi + 0.5f) * wstep;
+                    int row = zi * wres;
+                    for (int xi = bx0; xi <= bx1; xi++)
+                    {
+                        float x = -GenRequest.kWorldHalf + (xi + 0.5f) * wstep;
+                        float outside = Math.Max(Math.Abs(x) - kHalf, Math.Abs(z) - kHalf);
+                        if (outside <= 0f || outside >= kWorldDeltaBlend) continue;
+                        float delta = SampleBorderDelta(x, z, dWest, dEast, dSouth, dNorth);
+                        if (Math.Abs(delta) < 1e-3f) continue;
+                        float h = world[row + xi] + delta * (1f - SmoothStep(0f, kWorldDeltaBlend, outside));
+                        world[row + xi] = h < lo ? lo : (h > hi ? hi : h);
+                    }
+                });
+            }
         }
 
         /// <summary>Scale-aware glacial U-trough widening for the 28 m inner world backdrop (mirrors ClimateWater.cs).</summary>

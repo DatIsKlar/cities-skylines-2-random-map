@@ -23,7 +23,7 @@ namespace RandomMap.Generation
         private static int BowlCached(bool lod) => lod ? 2 : 4;
         private static readonly float kNorm4 = Noise.FbmNorm(4), kNorm6 = Noise.FbmNorm(6);
 
-        // One ~67 MB array (1027 x 1027 x 16 floats), filled for the playable pass, again for the world map, then dropped.
+        // One ~71.7 MB array (1027 x 1027 x 17 floats), filled for the playable pass, again for the world map, then dropped after Stage A.
         private float[] m_Layers;
 
         private sealed class LayerBuffers
@@ -62,9 +62,6 @@ namespace RandomMap.Generation
                     for (int k = kLCont; k < kLayers; k++)
                     {
                         cache[o + k] = (k == kLBowl && !m_P.m_Bowls)
-                            || (k == kLHard && !m_FNeedHardLayer)
-                            || (k == kLStructBelt && !m_FReliefStructure)
-                            || (k == kLStructEscarp && !m_FReliefEscarpments)
                             || (k == kLCoastDetail && !m_FNeedCoastDetail)
                             ? 0f : Layer(k, px, pz, qx, qz, lod);
                     }

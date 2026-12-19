@@ -58,22 +58,14 @@ namespace RandomMap.Systems
 
         private const float kHalf = GenRequest.kPlayableHalf;
 
-        // Sea level when the base map has none: with its roads known, just above the water floor (5 m over the
-        // lowest height, or 12 m under the lowest ground a net sits on, whichever is higher); otherwise a default
-        // 40 m above the lowest height. The UI preview uses the same default.
-        private const float kSeaFallbackAboveMin = 5f;
-        private const float kSeaFallbackBelowGround = 12f;
+        // Sea level fallback when the base map has none (40 m above lowest height). The UI preview uses the same default.
         internal const float kDefaultSeaAboveMin = 40f;
 
         // The forest target follows the base map's tree count, kept inside these bounds.
         private const int kTreeTargetMin = 80000;
         private const int kTreeTargetMax = 250000;
 
-        // Net survey: fallback half width of a net without geometry data, its floor, the sampling step along a
-        // curve, and the elevation (+/-, symmetric) above which a piece counts as elevated or as a tunnel.
-        private const float kDefaultNetHalfWidth = 6f;
-        private const float kMinNetHalfWidth = 2f;
-        private const float kNetSampleStep = 40f;
+        // Elevation threshold (+/-) above which a kept base-map net piece counts as elevated or as a tunnel.
         private const float kElevatedMargin = 1.5f;
 
         protected override void OnCreate()
@@ -180,8 +172,6 @@ namespace RandomMap.Systems
             float sea;
             GenResult res = null;
             double tFert, tOre, tOil, tGround;
-            HashSet<Entity> elevated;
-            bool own;
             var failedStages = new List<string>();
             var skippedStages = new List<string>();
             // needs: the stage this one builds on; why: what it takes from it, for the log.
@@ -265,14 +255,14 @@ namespace RandomMap.Systems
                 // Dev builds: experimental flags from the options field plus the self-test line's flag.<name>=1 tokens.
                 var known = new List<string>();
                 var unknown = new List<string>();
-                RandomMapState.ParseFlags(settings?.ExperimentalFlags, known, unknown);
+                Flags.ParseList(settings?.ExperimentalFlags, known, unknown);
                 foreach (string f in RandomMapState.AutoTestFlags)
                 {
                     if (!known.Contains(f)) { known.Add(f); }
                 }
                 foreach (string f in known)
                 {
-                    if (Flags.LegacyNoOp(f)) { Mod.Log.Info($"  flags: '{f}' is the default behaviour now, ignored (use no-{f} to switch it off)"); }
+                    if (Flags.LegacyNoOp(f)) { Mod.Log.Info($"  flags: '{f}' is retired and ignored"); }
                     req.SetFlag(f);
                 }
                 if (unknown.Count > 0)
@@ -284,14 +274,7 @@ namespace RandomMap.Systems
 #else
             Mod.Log.Info("  flags: (none)");
 #endif
-            elevated = new HashSet<Entity>();
-            CollectConstraints(req, elevated, out int roadEdges, out int trackEdges, out int shipEdges, out float lowestGround);
             CollectStartTiles(req);
-            int surveyedSegments = req.m_Constraints.Count; // before own connections drop them below
-            own = true;
-            // Always replace the base map's nets so Nature generates first and connections route for the new terrain.
-            req.m_Constraints.Clear();
-            req.m_OwnConnections = true;
             req.m_ChooseStart = true;
             req.m_StartTileCount = Math.Max(1, req.m_StartAreas.Count);
 
@@ -304,8 +287,7 @@ namespace RandomMap.Systems
             req.m_SeaLevel = sea;
             Mod.Log.Info($"  base map: height scale {hso.x:F0} offset {hso.y:F0}, sea level {m_WaterSystem.SeaLevel:F1}" +
                          (hadSea ? "" : $" (no sea; using {sea:F1})") +
-                         $", {roadEdges} road / {trackEdges} track / {shipEdges} ship-lane edges -> {surveyedSegments} segments{(own ? " (not used: own connections)" : "")}, " +
-                         $"{req.m_StartAreas.Count} starting tiles");
+                         $", {req.m_StartAreas.Count} starting tiles");
 
             ReadResourceTotals(out tFert, out tOre, out tOil, out tGround);
             float amountSetting = settings?.ResourceAmount ?? 1f;
@@ -314,7 +296,9 @@ namespace RandomMap.Systems
             req.m_FertileCells = (float)(ResourceTarget(tFert, amountSetting) / kMaxResourceCell);
             req.m_GroundWaterCells = (float)(ResourceTarget(tGround, amountSetting) / kMaxResourceCell);
             Mod.Log.Info($"  base map resources (raw): fertile {tFert:E2}, ore {tOre:E2}, oil {tOil:E2}, groundwater {tGround:E2}");
+#if DEV_BUILD
             DumpRequest(req, pending);
+#endif
 
             // ---- generate
             s_ApplyStage = "generate";
@@ -333,7 +317,7 @@ namespace RandomMap.Systems
             DumpCatalog();
             // What the base map has before anything changes, so the self-test can count what survived.
             s_Safety = SnapshotBaseMap(failedStages, skippedStages);
-            s_Safety.m_ReplacesNets = own || RandomMapState.ExperimentRebuildConnections;
+            s_Safety.m_ReplacesNets = true;
 #endif
             Step("heightmaps", () =>
             {
@@ -419,27 +403,20 @@ namespace RandomMap.Systems
                 }
                 m_TerrainSystem.OnAreaChanged(new Bounds2(new float2(-kHalf - 100f), new float2(kHalf + 100f)));
                 EntityManager.AddComponent<Updated>(m_MapFeatureQuery);
-                if (own)
+                // Build connections before moving starting tiles/camera so a fallback keeping base nets leaves the base start intact.
+                if (BuildPlannedConnections(res))
                 {
-                    // Build connections before moving starting tiles/camera so a net failure leaves the base start intact.
-                    if (BuildPlannedConnections(res)) MarkElevatedNets(elevated);
-                    MoveStartingTiles(res);
+                    MarkElevatedNets();
                 }
-#if DEV_BUILD
-                else if (RandomMapState.ExperimentRebuildConnections)
-                {
-                    RebuildBaseConnectionsExperiment();
-                }
-#endif
                 else
                 {
-                    MarkElevatedNets(elevated);
+                    MoveStartingTiles(res);
                 }
             }, needs: "heightmaps", why: "the starting tiles and connections are planned on the new terrain");
 
+#if DEV_BUILD
             Step("checkpoints", () =>
             {
-#if DEV_BUILD
                 // What the self-test checks in the running city.
                 RecordCheckPoints(req, res, sea);
                 RandomMapState.LastRiverInflow = res.m_RiverInflow;
@@ -470,7 +447,7 @@ namespace RandomMap.Systems
                     }
                 }
                 RandomMapState.LastRailCrossing = res.m_RailCrossing;
-                RandomMapState.LastStartCentre = own ? res.m_StartCentre : null;
+                RandomMapState.LastStartCentre = res.m_StartCentre;
                 RandomMapState.LastRegion = res.m_Region;
                 RandomMapState.LastConfluenceShot = null;
                 RandomMapState.LastBorderRiverShot = null;
@@ -533,8 +510,8 @@ namespace RandomMap.Systems
                         }
                     }
                 }
-#endif
             });
+#endif
             bool heightmapsFailed = failedStages.Contains("heightmaps");
             if (!heightmapsFailed)
             {
@@ -638,97 +615,6 @@ namespace RandomMap.Systems
 
         // ------------------------------------------------------------------ survey
 
-        private void CollectConstraints(GenRequest req, HashSet<Entity> elevated, out int roads, out int tracks, out int ships, out float lowestGround)
-        {
-            roads = tracks = ships = 0;
-            lowestGround = float.MaxValue;
-            using (NativeArray<Entity> edges = m_EdgeQuery.ToEntityArray(Allocator.Temp))
-            {
-                foreach (Entity e in edges)
-                {
-                    Entity prefab = EntityManager.GetComponentData<PrefabRef>(e).m_Prefab;
-                    bool road = EntityManager.HasComponent<RoadData>(prefab);
-                    bool track = EntityManager.HasComponent<TrackData>(prefab);
-                    bool waterway = EntityManager.HasComponent<WaterwayData>(prefab);
-                    if (!road && !track && !waterway)
-                    {
-                        continue;
-                    }
-                    float halfWidth = kDefaultNetHalfWidth;
-                    bool onWater = waterway;
-                    if (EntityManager.HasComponent<NetGeometryData>(prefab))
-                    {
-                        NetGeometryData geo = EntityManager.GetComponentData<NetGeometryData>(prefab);
-                        if ((geo.m_Flags & Game.Net.GeometryFlags.Marker) != 0)
-                        {
-                            continue;
-                        }
-                        halfWidth = Math.Max(kMinNetHalfWidth, geo.m_DefaultWidth * 0.5f);
-                        onWater |= (geo.m_Flags & Game.Net.GeometryFlags.OnWater) != 0;
-                    }
-                    if (onWater) ships++;
-                    else if (road) roads++;
-                    else tracks++;
-
-                    Curve curve = EntityManager.GetComponentData<Curve>(e);
-                    Edge edge = EntityManager.GetComponentData<Edge>(e);
-                    float eStart = ElevationOf(edge.m_Start);
-                    float eEnd = ElevationOf(edge.m_End);
-                    float eMid = ElevationOf(e);
-                    int steps = Math.Max(1, (int)Math.Ceiling(curve.m_Length / kNetSampleStep));
-                    bool raised = false;
-                    for (int s = 0; s < steps; s++)
-                    {
-                        float t0 = s / (float)steps;
-                        float t1 = (s + 1) / (float)steps;
-                        float3 p0 = MathUtils.Position(curve.m_Bezier, t0);
-                        float3 p1 = MathUtils.Position(curve.m_Bezier, t1);
-                        if (Outside(p0) && Outside(p1))
-                        {
-                            continue;
-                        }
-                        float e0 = Elev(t0, eStart, eMid, eEnd);
-                        float e1 = Elev(t1, eStart, eMid, eEnd);
-                        float em = 0.5f * (e0 + e1);
-                        ConstraintKind kind = onWater ? ConstraintKind.Water
-                            : em > kElevatedMargin ? ConstraintKind.Elevated
-                            : em < -kElevatedMargin ? ConstraintKind.Tunnel
-                            : ConstraintKind.Ground;
-                        float y0 = p0.y, y1 = p1.y;
-                        if (kind == ConstraintKind.Ground)
-                        {
-                            // The ground the net was built on.
-                            y0 -= e0;
-                            y1 -= e1;
-                            lowestGround = Math.Min(lowestGround, Math.Min(y0, y1));
-                        }
-                        else if (kind != ConstraintKind.Water)
-                        {
-                            raised = true;
-                        }
-                        req.m_Constraints.Add(new Constraint
-                        {
-                            m_Kind = kind,
-                            m_X0 = p0.x, m_Z0 = p0.z, m_Y0 = y0,
-                            m_X1 = p1.x, m_Z1 = p1.z, m_Y1 = y1,
-                            m_HalfWidth = halfWidth,
-                        });
-                    }
-                    if (raised)
-                    {
-                        elevated.Add(e);
-                        elevated.Add(edge.m_Start);
-                        elevated.Add(edge.m_End);
-                    }
-                }
-            }
-        }
-
-        private static bool Outside(float3 p) => Math.Abs(p.x) > kHalf || Math.Abs(p.z) > kHalf;
-
-        private static float Elev(float t, float start, float mid, float end)
-            => t < 0.5f ? math.lerp(start, mid, t * 2f) : math.lerp(mid, end, t * 2f - 1f);
-
         private float ElevationOf(Entity e)
         {
             if (EntityManager.HasComponent<Game.Net.Elevation>(e))
@@ -788,9 +674,17 @@ namespace RandomMap.Systems
         {
             if (res.m_WorldHeights != null)
             {
-                // Game mode keeps this texture as the world map, so it is not destroyed here.
+                // Game mode keeps this texture as the world map, so destroy it only if ReplaceWorldHeightmap throws.
                 Texture2D world = MakeHeightTexture(res.m_WorldHeights, res.m_WorldResolution, hso, "RandomMapWorld", keepReadable: false);
-                m_TerrainSystem.ReplaceWorldHeightmap(world);
+                try
+                {
+                    m_TerrainSystem.ReplaceWorldHeightmap(world);
+                }
+                catch
+                {
+                    UnityEngine.Object.Destroy(world);
+                    throw;
+                }
             }
             Texture2D playable = MakeHeightTexture(res.m_Heights, res.m_Resolution, hso, "RandomMapHeights", keepReadable: true);
             try
@@ -860,20 +754,28 @@ namespace RandomMap.Systems
                 filterMode = FilterMode.Bilinear,
                 wrapMode = TextureWrapMode.Clamp,
             };
-            NativeArray<ushort> pixels = tex.GetRawTextureData<ushort>();
-            for (int i = 0; i < raw.Length; i++)
+            try
             {
-                pixels[i] = raw[i];
+                NativeArray<ushort> pixels = tex.GetRawTextureData<ushort>();
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    pixels[i] = raw[i];
+                }
+                tex.Apply(updateMipmaps: false, makeNoLongerReadable: !keepReadable);
+                return tex;
             }
-            tex.Apply(updateMipmaps: false, makeNoLongerReadable: !keepReadable);
-            return tex;
+            catch
+            {
+                UnityEngine.Object.Destroy(tex);
+                throw;
+            }
         }
 
         private void WriteResources(GenResult res, float amount, double tFert, double tOre, double tOil, double tGround)
         {
             ushort[] fert = Calibrate(res.m_Fertility, ResourceTarget(tFert, amount) * res.m_FertilityScale, "fertile");
-            ushort[] ore = Calibrate(res.m_Ore, ResourceTarget(tOre, amount), "ore");
-            ushort[] oil = Calibrate(res.m_Oil, ResourceTarget(tOil, amount), "oil");
+            ushort[] ore = Calibrate(res.m_Ore, ResourceTarget(tOre, amount) * res.m_OreScale, "ore");
+            ushort[] oil = Calibrate(res.m_Oil, ResourceTarget(tOil, amount) * res.m_OilScale, "oil");
             ushort[] ground = Calibrate(res.m_GroundWater, ResourceTarget(tGround, amount) * res.m_GroundWaterScale, "groundwater");
 
             NativeArray<NaturalResourceCell> map = m_NaturalResourceSystem.GetMap(readOnly: false, out JobHandle deps);
@@ -1314,11 +1216,32 @@ namespace RandomMap.Systems
             }
         }
 
-        /// <summary>Bridges and tunnels rebuild their pillars and portals against the new ground.</summary>
-        private void MarkElevatedNets(HashSet<Entity> entities)
+        /// <summary>Fallback when planned connections could not be built: mark kept base bridges/tunnels to rebuild against new ground.</summary>
+        private void MarkElevatedNets()
         {
+            var elevated = new HashSet<Entity>();
+            using (NativeArray<Entity> edges = m_EdgeQuery.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity e in edges)
+                {
+                    Entity prefab = EntityManager.GetComponentData<PrefabRef>(e).m_Prefab;
+                    if (!EntityManager.HasComponent<RoadData>(prefab) && !EntityManager.HasComponent<TrackData>(prefab))
+                    {
+                        continue;
+                    }
+                    Edge edge = EntityManager.GetComponentData<Edge>(e);
+                    if (Math.Abs(ElevationOf(e)) > kElevatedMargin
+                        || Math.Abs(ElevationOf(edge.m_Start)) > kElevatedMargin
+                        || Math.Abs(ElevationOf(edge.m_End)) > kElevatedMargin)
+                    {
+                        elevated.Add(e);
+                        elevated.Add(edge.m_Start);
+                        elevated.Add(edge.m_End);
+                    }
+                }
+            }
             int count = 0;
-            foreach (Entity e in entities)
+            foreach (Entity e in elevated)
             {
                 if (e != Entity.Null && EntityManager.Exists(e) && !EntityManager.HasComponent<Updated>(e))
                 {
@@ -1421,6 +1344,7 @@ namespace RandomMap.Systems
 
         private static ulong HashFloats(float[] a) => FnvHash.HashFloats(a);
 
+#if DEV_BUILD
         /// <summary>Writes the generator input next to the logs, so the Preview tool can replay this base map offline.</summary>
         private static void DumpRequest(GenRequest req, PendingMap pending)
         {
@@ -1459,5 +1383,6 @@ namespace RandomMap.Systems
                 Mod.Log.Warn(e, "  could not write the request dump.");
             }
         }
+#endif
     }
 }

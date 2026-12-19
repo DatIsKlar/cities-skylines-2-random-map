@@ -4,12 +4,12 @@ using System.Threading.Tasks;
 namespace RandomMap.Generation
 {
     /// <summary>
-    /// Track 3: In-Game Ground &amp; Nature Detail.
-    /// - Track 3a (<see cref="Flags.ProceduralRocks"/>): scatters geology-driven boulders and rock outcrops on
-    ///   hard-rock ridges, talus scree aprons, rocky headlands/coasts, and mountain riverbanks while keeping
-    ///   starting tiles, roads, sandy beaches, and flat buildable plains clean.
-    /// - Track 3b (<see cref="Flags.PaintedSurfaces"/>): computes CS2's 4 Extra terrain surface channels on
-    ///   1024x1024 playable and 1024x1024 world grids:
+    /// In-Game Ground &amp; Nature Detail:
+    /// - Procedural rocks (opt-out via <see cref="Flags.NoProceduralRocks"/>): scatters geology-driven boulders and
+    ///   rock outcrops on hard-rock ridges, talus scree aprons, rocky headlands/coasts, and mountain riverbanks while
+    ///   keeping starting tiles, roads, sandy beaches, and flat buildable plains clean.
+    /// - Painted surfaces (opt-out via <see cref="Flags.NoPaintedSurfaces"/>): computes CS2's 4 Extra terrain surface
+    ///   channels on 1024x1024 playable and 1024x1024 world grids:
     ///     Extra1 (R low nibble):  dry / alpine tundra / sunny upland grass
     ///     Extra2 (R high nibble): forest floor / lush arid &amp; mediterranean river oasis
     ///     Extra3 (G low nibble):  alpine gravel / talus scree / alluvial dirt &amp; desert washes
@@ -85,6 +85,10 @@ namespace RandomMap.Generation
                     float slope = (float)Math.Sqrt(gx * gx + gz * gz);
 
                     float wx = -kHalf + (x + 0.5f) * kCtrlCell;
+                    if (m_CkGrid != null && !float.IsNaN(CreekSurfaceAt(wx, wz, 6f)))
+                    {
+                        continue;
+                    }
                     float px = wx / kHalf, pz = wz / kHalf;
                     // Organic outcrop clustering: boulders group into realistic scree fans & crag bands, never uniform confetti.
                     float clBig = SmoothStep(-0.18f, 0.38f, rockCluster.Fbm(px * 9.5f + 4.1f, pz * 9.5f - 7.3f, 3));
@@ -92,7 +96,7 @@ namespace RandomMap.Generation
                     float cluster = 0.20f + 0.80f * clBig * (0.45f + 0.55f * clSmall);
 
                     float hard = hardGrid[i];
-                    float ero = m_Erosion != null ? m_Erosion[i] : 0f;
+                    float ero = ErosionAtCtrl(x, z);
                     float screeDep = Math.Max(0f, -ero); // negative m_Erosion after BakeSedimentIntoErosion = scree/fans!
 
                     // 1. Hard-rock ridges & mountain crags (steep rocky ground, avoids flat plains).
@@ -155,7 +159,8 @@ namespace RandomMap.Generation
             const float kRockStep = 22f; // jittered 22 m grid
             float cellArea = kCtrlCell * kCtrlCell;
             // prob[] already includes biomeScale, so sumP * 0.16 scales linearly with biomeScale (matching the floor).
-            float target = Clamp((float)(sumP * 0.16), 3500f * biomeScale, kMaxProceduralRocks);
+            // Leave ~6% headroom under kMaxProceduralRocks so RNG variance never truncates the north edge.
+            float target = Clamp((float)(sumP * 0.16), 3500f * biomeScale, kMaxProceduralRocks * 0.94f);
             float expected = (float)(sumP * cellArea / (kRockStep * kRockStep));
             float keepFactor = expected > 1f ? Math.Min(1f, target / expected) : 1f;
 
@@ -240,7 +245,7 @@ namespace RandomMap.Generation
                     float nFine = surfNoise.Fbm(px * 19f - 6.1f, pz * 19f + 2.8f, 2);
                     float mottle = 0.5f + 0.5f * (0.65f * nBig + 0.35f * nFine);
                     float hard = hardGrid[i];
-                    float ero = m_Erosion != null ? m_Erosion[i] : 0f;
+                    float ero = ErosionAtCtrl(x, z);
                     float screeDep = Math.Max(0f, -ero);
                     float gullyCut = Math.Max(0f, ero);
                     float fv = forest != null ? forest[i] : 0f;
@@ -255,8 +260,8 @@ namespace RandomMap.Generation
                     float beachGentle = 1f - SmoothStep(0.08f, 0.24f, slope);
                     float beachSoftRock = 1f - 0.65f * SmoothStep(0.52f, 0.80f, hard);
                     float beach = beachNear * beachAlt * beachGentle * beachSoftRock * (0.55f + 0.45f * mottle);
-                    // River-mouth estuarine sandbars / bay-head beaches (Phase 8a)
-                    if (m_HasSeaMouth && m_FCoastMouths)
+                    // River-mouth estuarine sandbars / bay-head beaches
+                    if (m_HasSeaMouth)
                     {
                         float dm = Dist(wx, wz, m_MouthX, m_MouthZ);
                         float mouthW = (1f - SmoothStep(180f, 760f, dm)) * (1f - SmoothStep(0.06f, 0.20f, slope))
@@ -345,10 +350,11 @@ namespace RandomMap.Generation
                         e1 = dryGrass;
                     }
 
-                    // Keep underwater seabed clean except submerged beach ramp right at the shoreline.
-                    if (a < -0.2f)
+                    // Keep underwater seabed and submerged river/lake beds clean except shallow shoreline ramps.
+                    float waterDepth = m_Surface[i] > h + 0.15f ? m_Surface[i] - h : (a < -0.2f ? -a : 0f);
+                    if (waterDepth > 0f)
                     {
-                        float sub = SmoothStep(-4.5f, -0.2f, a);
+                        float sub = 1f - SmoothStep(0.15f, 4.5f, waterDepth);
                         e1 = 0f; e2 = 0f; e3 *= sub * 0.4f; e4 *= sub;
                     }
 
@@ -393,6 +399,7 @@ namespace RandomMap.Generation
             Biome b = m_Out.m_Biome;
             ClassifyRegion(reg, out bool arid, out bool desert, out bool alpine, out bool med, out bool trop);
             float treeLine = b != null ? b.m_TreeLine : 550f;
+            bool hasSea = m_P.m_Sea != SeaMode.None;
 
             var surfNoise = new Noise(m_Req.m_Seed ^ 0x5F1A7);
             var packed = new byte[wn * wn * 2];
@@ -436,9 +443,21 @@ namespace RandomMap.Generation
 
                         if (a >= -2f)
                         {
-                            // Coastal sand band outside the playable edge
-                            e4 = SmoothStep(-2.5f, 0f, a) * (1f - SmoothStep(2.5f, trop || med ? 8f : 5f, a))
-                                 * (1f - SmoothStep(0.08f, 0.22f, slope)) * (0.55f + 0.45f * mottle);
+                            // Coastal sand band outside the playable edge (only on maps with sea, near actual sea water).
+                            if (hasSea && a < (trop || med ? 8.5f : 5.5f))
+                            {
+                                int rad = Math.Max(2, wres / 256);
+                                bool nearSea = a <= 0.3f
+                                    || wh[hz * wres + Math.Max(0, hx - rad)] < sea + 0.3f
+                                    || wh[hz * wres + Math.Min(wres - 1, hx + rad)] < sea + 0.3f
+                                    || wh[Math.Max(0, hz - rad) * wres + hx] < sea + 0.3f
+                                    || wh[Math.Min(wres - 1, hz + rad) * wres + hx] < sea + 0.3f;
+                                if (nearSea)
+                                {
+                                    e4 = SmoothStep(-2.5f, 0f, a) * (1f - SmoothStep(2.5f, trop || med ? 8f : 5f, a))
+                                         * (1f - SmoothStep(0.08f, 0.22f, slope)) * (0.55f + 0.45f * mottle);
+                                }
+                            }
                             if (arid)
                             {
                                 e4 = Math.Max(e4, (1f - SmoothStep(0.025f, 0.11f, slope)) * SmoothStep(2f, 18f, a)

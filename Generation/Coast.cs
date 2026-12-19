@@ -33,18 +33,10 @@ namespace RandomMap.Generation
             return (float)(Math.Log(q / (1.0 - q)) / 1.702);
         }
 
-        /// <summary>How much of a cliff and of a marsh the shore is near (px, pz) (half-width units); 0..1 each.</summary>
-        private void CoastKind(float px, float pz, out float cliff, out float marsh)
-        {
-            float v = m_NCoast.Fbm(px * 1.6f + 31f, pz * 1.6f - 57f, 2);
-            cliff = SmoothStep(m_CliffT - 0.06f, m_CliffT + 0.06f, v);
-            marsh = SmoothStep(-m_MarshT - 0.06f, -m_MarshT + 0.06f, -v);
-        }
-
         /// <summary>Shares of the shoreline (land cells beside the sea) that came out as cliffs, beach and marsh.</summary>
         private void LogCoasts()
         {
-            if (m_NCoast == null || m_Surface == null)
+            if (m_P.m_Sea == SeaMode.None || m_Surface == null)
             {
                 return;
             }
@@ -72,8 +64,13 @@ namespace RandomMap.Generation
                         continue;
                     }
                     shore++;
-                    float px = (-kHalf + (x + 0.5f) * kCtrlCell) / kHalf, pz = (-kHalf + (z + 0.5f) * kCtrlCell) / kHalf;
-                    CoastKind(px, pz, out float c, out float m);
+                    float wx = -kHalf + (x + 0.5f) * kCtrlCell, wz = -kHalf + (z + 0.5f) * kCtrlCell;
+                    float px = wx / kHalf, pz = wz / kHalf;
+                    float qx = Layer(kLWarpX, px, pz, 0f, 0f, false);
+                    float qz = Layer(kLWarpZ, px, pz, 0f, 0f, false);
+                    float rock = Clamp(HardnessAt(wx, wz), 0f, 1f);
+                    float detail = CoastDetailLayer(px, pz, qx, qz, false);
+                    CoastKindFromGeology(wx, wz, rock, detail, out float c, out float m);
                     cl += c;
                     ma += m;
                 }

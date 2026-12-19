@@ -70,7 +70,8 @@ namespace RandomMap.Generation
                     float gx = (h[py * size + x1] - h[py * size + x0]) * 0.045f;
                     float gy = (h[y1 * size + px] - h[y0 * size + px]) * 0.045f;
                     float inv = 1f / (float)Math.Sqrt(gx * gx + gy * gy + 1f);
-                    float shade = 0.50f + 0.65f * Clamp((-gx * -0.58f - gy * 0.58f + 0.57f) * inv, 0f, 1f);
+                    // Northwest (top-left) illumination: py grows downward, so L = (-0.58, -0.58, +0.57) => +gy * 0.58.
+                    float shade = 0.50f + 0.65f * Clamp((-gx * -0.58f + gy * 0.58f + 0.57f) * inv, 0f, 1f);
 
                     float t = Math.Min(1f, v / 280f);
                     float r, g, b;
@@ -186,7 +187,8 @@ namespace RandomMap.Generation
                     float gx = (elev[py * size + x1] - elev[py * size + x0]) / ((x1 - x0) * cell) * 2.4f;
                     float gy = (elev[y1 * size + px] - elev[y0 * size + px]) / ((y1 - y0) * cell) * 2.4f;
                     float inv = 1f / (float)Math.Sqrt(gx * gx + gy * gy + 1f);
-                    float ndotl = Clamp((-gx * -0.58f - gy * 0.58f + 0.57f) * inv, 0f, 1f);
+                    // Northwest (top-left) illumination: py grows southward, matching Preview/Program.cs.
+                    float ndotl = Clamp((-gx * -0.58f + gy * 0.58f + 0.57f) * inv, 0f, 1f);
                     float shade = 0.42f + 0.78f * ndotl;
 
                     float a = Math.Max(0f, elev[idx]);
@@ -242,32 +244,29 @@ namespace RandomMap.Generation
                 }
             }
 
-            // Draw starting tiles bounding outline in crisp coral-red so the player immediately sees where the city begins.
+            // Draw starting tiles perimeter in crisp coral-red (handles both 3x3 blocks and non-rectangular island clusters).
             if (res.m_StartTiles != null && res.m_StartTiles.Length > 0)
             {
                 const int grid = TerrainGenerator.kMapTiles;
-                int minTx = grid, maxTx = -1, minTz = grid, maxTz = -1;
-                foreach (int idx in res.m_StartTiles)
+                var occupied = new System.Collections.Generic.HashSet<int>(res.m_StartTiles);
+                float tile = 2f * GenRequest.kPlayableHalf / grid;
+                foreach (int idx in occupied)
                 {
                     int tx = idx % grid, tz = idx / grid;
-                    if (tx < minTx) minTx = tx;
-                    if (tx > maxTx) maxTx = tx;
-                    if (tz < minTz) minTz = tz;
-                    if (tz > maxTz) maxTz = tz;
-                }
-                if (maxTx >= minTx)
-                {
-                    float tile = 2f * GenRequest.kPlayableHalf / grid;
-                    float wx0 = -GenRequest.kPlayableHalf + minTx * tile;
-                    float wx1 = -GenRequest.kPlayableHalf + (maxTx + 1) * tile;
-                    float wz0 = -GenRequest.kPlayableHalf + minTz * tile;
-                    float wz1 = -GenRequest.kPlayableHalf + (maxTz + 1) * tile;
+                    float wx0 = -GenRequest.kPlayableHalf + tx * tile;
+                    float wx1 = wx0 + tile;
+                    float wz0 = -GenRequest.kPlayableHalf + tz * tile;
+                    float wz1 = wz0 + tile;
                     WorldToPx(wx0, wz1, size, out int px0, out int py0);
                     WorldToPx(wx1, wz0, size, out int px1, out int py1);
-                    DrawLine(rgb, size, px0, py0, px1, py0, 236, 78, 72, 1);
-                    DrawLine(rgb, size, px1, py0, px1, py1, 236, 78, 72, 1);
-                    DrawLine(rgb, size, px1, py1, px0, py1, 236, 78, 72, 1);
-                    DrawLine(rgb, size, px0, py1, px0, py0, 236, 78, 72, 1);
+                    if (tz + 1 >= grid || !occupied.Contains((tz + 1) * grid + tx))
+                        DrawLine(rgb, size, px0, py0, px1, py0, 236, 78, 72, 1);
+                    if (tz - 1 < 0 || !occupied.Contains((tz - 1) * grid + tx))
+                        DrawLine(rgb, size, px0, py1, px1, py1, 236, 78, 72, 1);
+                    if (tx - 1 < 0 || !occupied.Contains(tz * grid + (tx - 1)))
+                        DrawLine(rgb, size, px0, py0, px0, py1, 236, 78, 72, 1);
+                    if (tx + 1 >= grid || !occupied.Contains(tz * grid + (tx + 1)))
+                        DrawLine(rgb, size, px1, py0, px1, py1, 236, 78, 72, 1);
                 }
             }
 

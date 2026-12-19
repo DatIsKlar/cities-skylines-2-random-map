@@ -308,6 +308,7 @@ internal static partial class Sweep
                 float ll = (float)Math.Sqrt(lx * lx + lz * lz) * (float)Math.Sqrt(rx * rx + rz * rz);
                 if (ll > 1e-3f) { cosSum += Math.Abs(lx * rx + lz * rz) / ll * w; cosM += w; }
             }
+            int wetRad = Math.Max(1, (int)Math.Round(112f / (2f * kDiagHalf / d.m_N)));
             if (seaFinal) finSea += w; else if (riverFinal) finRiver += w; else finLake += w;
             bool known = true;
             if (d.m_H[rc] < 0.5f) kSea += w;
@@ -320,7 +321,7 @@ internal static partial class Sweep
                 {
                     rvNone += w;
                     if (hps[s] <= wsRel) rvNonePlan += w; else rvNoneLow += w;
-                    if (RouteNear(d, d.m_Wet, xs[s], zs[s], 2)) rvNoneNear += w;
+                    if (RouteNear(d, d.m_Wet, xs[s], zs[s], wetRad)) rvNoneNear += w;
                 }
             }
             else if (d.m_Lake[rc]) kLake += w;
@@ -330,7 +331,7 @@ internal static partial class Sweep
                 known = false;
                 kNone += w;
                 bool planHollow = hps[s] <= wsRel;
-                bool near = RouteNear(d, d.m_Wet, xs[s], zs[s], 2);
+                bool near = RouteNear(d, d.m_Wet, xs[s], zs[s], wetRad);
                 if (planHollow) nonePlanHollow += w; else noneLowered += w;
                 if (near) noneNear += w;
                 lowMax = Math.Max(lowMax, hps[s] - (g - sea));
@@ -342,7 +343,7 @@ internal static partial class Sweep
                 {
                     lakeUnknown += w;
                     if (hps[s] <= wsRel) lakeUnkPlanHollow += w; else lakeUnkLowered += w;
-                    if (RouteNear(d, d.m_Wet, xs[s], zs[s], 2)) lakeUnkNear += w;
+                    if (RouteNear(d, d.m_Wet, xs[s], zs[s], wetRad)) lakeUnkNear += w;
                 }
             }
         }

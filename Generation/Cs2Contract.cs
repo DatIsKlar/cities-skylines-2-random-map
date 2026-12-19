@@ -18,9 +18,6 @@ namespace RandomMap.Generation
         /// <summary>Relative elevation &lt;= -3 * m_ElevationLimit activates General.Tunnel (covered bore).</summary>
         public const float kTunnelThreshold = -3f * kElevationLimit;
 
-        /// <summary>Planning threshold (m) where tunnel pricing and tunnel cover engage so segments clear -12 m cleanly.</summary>
-        public const float kTunnelPlanSafe = -11.5f;
-
         /// <summary>Minimum existing natural rock cover (m) above grade required for a land tunnel with zero roof lifting.</summary>
         public const float kMinRockCover = 13.5f;
 

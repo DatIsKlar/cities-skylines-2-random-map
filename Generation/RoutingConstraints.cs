@@ -175,7 +175,7 @@ namespace RandomMap.Generation
                 {
                     // Pillar-fallback: no slide clears the avenue (70 % of the gap), so drop the point and let the span between its
                     // neighbours carry the deck, if that span still clears the avenue vertically.
-                    if (m_FPillarFallback && SpanClearsRoad(rail, road, i - 1, i + 1))
+                    if (SpanClearsRoad(rail, road, i - 1, i + 1))
                     {
                         rail.m_X.RemoveAt(i);
                         rail.m_Z.RemoveAt(i);
@@ -184,6 +184,10 @@ namespace RandomMap.Generation
                         rail.m_Mode.RemoveAt(i);
                         rail.m_UnderSea.RemoveAt(i);
                         rail.m_OverRiver.RemoveAt(i);
+                        if (rail.m_NaturalGround != null && i < rail.m_NaturalGround.Count)
+                        {
+                            rail.m_NaturalGround.RemoveAt(i);
+                        }
                         count--;
                         i--;
                         dropped++;
@@ -201,6 +205,10 @@ namespace RandomMap.Generation
                     rail.m_Y[i] += (rail.m_Y[i - 1] - rail.m_Y[i]) * Math.Min(1f, -best / segBack);
                 }
                 rail.m_Elevation[i] = rail.m_Y[i] - m_Req.m_SeaLevel - PlanGround(rail.m_X[i], rail.m_Z[i]);
+                if (rail.m_NaturalGround != null && i < rail.m_NaturalGround.Count)
+                {
+                    rail.m_NaturalGround[i] = NaturalCtrlHeight(rail.m_X[i], rail.m_Z[i]) + m_Req.m_SeaLevel;
+                }
                 moved++;
             }
             if (moved > 0)
@@ -299,12 +307,29 @@ namespace RandomMap.Generation
                             int prev = Math.Max(0, i - 1);
                             float dx = power.m_X[next] - power.m_X[prev], dz = power.m_Z[next] - power.m_Z[prev];
                             float l = Math.Max(1f, (float)Math.Sqrt(dx * dx + dz * dz));
-                            power.m_X[i] += dx / l * 40f;
-                            power.m_Z[i] += dz / l * 40f;
+                            float ux = dx / l * 40f, uz = dz / l * 40f;
+                            float px1 = Clamp(power.m_X[i] + ux, -kHalf + 60f, kHalf - 60f);
+                            float pz1 = Clamp(power.m_Z[i] + uz, -kHalf + 60f, kHalf - 60f);
+                            float px2 = Clamp(power.m_X[i] - ux, -kHalf + 60f, kHalf - 60f);
+                            float pz2 = Clamp(power.m_Z[i] - uz, -kHalf + 60f, kHalf - 60f);
+                            if (DistanceTo(other, px1, pz1, out _) >= DistanceTo(other, px2, pz2, out _))
+                            {
+                                power.m_X[i] = px1;
+                                power.m_Z[i] = pz1;
+                            }
+                            else
+                            {
+                                power.m_X[i] = px2;
+                                power.m_Z[i] = pz2;
+                            }
                         }
                         float g = NaturalCtrlHeight(power.m_X[i], power.m_Z[i]);
                         power.m_Y[i] = g + m_Req.m_SeaLevel;
                         power.m_Elevation[i] = 0f;
+                        if (i < power.m_NaturalGround.Count)
+                        {
+                            power.m_NaturalGround[i] = g + m_Req.m_SeaLevel;
+                        }
                         moved++;
                     }
                 }

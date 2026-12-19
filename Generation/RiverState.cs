@@ -57,7 +57,8 @@ namespace RandomMap.Generation
             {
                 foreach (var f in owner.GetType().GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
                 {
-                    if (f.Name != nameof(GenResult.m_Log) && f.Name != nameof(GenResult.m_RetryRestoreDiff) && f.Name != nameof(m_LapAt))
+                    if (f.Name != nameof(GenResult.m_Log) && f.Name != nameof(GenResult.m_RetryRestoreDiff) && f.Name != nameof(m_LapAt)
+                        && f.Name != nameof(m_TrParent) && f.Name != nameof(m_TrAcc) && f.Name != nameof(m_TrH) && f.Name != nameof(m_TrIsSea))
                     {
                         yield return (owner, f);
                     }
@@ -279,8 +280,6 @@ namespace RandomMap.Generation
             var exactRw = new float[n * n];
             var exactRwl = new float[n * n];
             var nearChannel = new bool[n * n];
-            bool hardGorge = !m_Req.Flag(Flags.NoHardnessGorge);
-            bool valleyCatch = !m_Req.Flag(Flags.NoValleyCatchment);
             float catchStyleScale = Clamp(m_P.m_ValleyWidth / 0.25f, 0.65f, 1.35f);
             Parallel.For(0, n, z =>
             {
@@ -301,7 +300,6 @@ namespace RandomMap.Generation
                     float v = SmoothStep(0f, r.m_ValleyW, r.m_D);
                     float fpSpan = kVfFloodSpan * (0.5f + 0.5f * r.m_Narrow);
                     float terraceRaise = 0f;
-                    if (valleyCatch)
                     {
                         float rock = HardnessAt(wx, wz);
                         float soft = 1f - rock;
@@ -319,12 +317,6 @@ namespace RandomMap.Generation
                             terraceRaise = th * gate * SmoothStep(fpOuter, fpOuter + 110f, r.m_D) * lakeFade * (1f - r.m_Gorge);
                         }
                     }
-                    else if (hardGorge)
-                    {
-                        float rock = HardnessAt(wx, wz);
-                        float lakeFade = 1f - SmoothStep(0.3f, 1.5f, r.m_Fill);
-                        fpSpan *= 1f + ((1.08f - 0.78f * rock) - 1f) * lakeFade;
-                    }
                     float keep = (0.1f + 0.9f * v) * SmoothStep(r.m_W + kVfBankOffset, r.m_W + kVfBankOffset + fpSpan, r.m_D);
                     // Near a spring the valley is young: a fifth of the flattening at the spring, all of it ~2.5 km
                     // below (m_Narrow kVfYoungFrom -> kVfYoungTo). Full flattening sank the hills over a spring.
@@ -341,7 +333,7 @@ namespace RandomMap.Generation
                     swh[i] = exactSwh[i] = r.m_Head;
                     swg[i] = exactSwg[i] = r.m_Gorge;
                     nearChannel[i] = r.m_D < r.m_W + kVfNearChannel;
-                    fixedCell[i] = r.m_D < r.m_W + (valleyCatch ? Math.Max(kVfFixedSpan, fpSpan + 90f) : kVfFixedSpan);
+                    fixedCell[i] = r.m_D < r.m_W + Math.Max(kVfFixedSpan, fpSpan + 90f);
                 }
             });
             // The level field: blurred everywhere but within 100 m of the channel.

@@ -25,12 +25,25 @@ namespace RandomMap
         /// </summary>
         public const string kGeneratorId = kIdPrefix + "Generator";
 
-        private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<List<MapInfo>>> s_MapsBinding =
-            AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<List<MapInfo>>>("m_MapsBinding");
-        private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<HashSet<int>>> s_AvailableFilters =
-            AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<HashSet<int>>>("m_AvailableMapFilters");
-        private static readonly AccessTools.FieldRef<MenuUISystem, ValueBinding<int>> s_SelectedFilter =
-            AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<int>>("m_SelectedMapFilter");
+        private static bool s_FieldsResolved;
+        private static AccessTools.FieldRef<MenuUISystem, ValueBinding<List<MapInfo>>> s_MapsBinding;
+        private static AccessTools.FieldRef<MenuUISystem, ValueBinding<HashSet<int>>> s_AvailableFilters;
+        private static AccessTools.FieldRef<MenuUISystem, ValueBinding<int>> s_SelectedFilter;
+
+        private static void EnsureMenuFields()
+        {
+            if (s_FieldsResolved)
+            {
+                return;
+            }
+            s_FieldsResolved = true;
+            try { s_MapsBinding = AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<List<MapInfo>>>("m_MapsBinding"); }
+            catch (Exception e) { Mod.Log.Warn(e, "MenuUISystem.m_MapsBinding not found; random map entry disabled."); }
+            try { s_AvailableFilters = AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<HashSet<int>>>("m_AvailableMapFilters"); }
+            catch (Exception e) { Mod.Log.Warn(e, "MenuUISystem.m_AvailableMapFilters not found."); }
+            try { s_SelectedFilter = AccessTools.FieldRefAccess<MenuUISystem, ValueBinding<int>>("m_SelectedMapFilter"); }
+            catch (Exception e) { Mod.Log.Warn(e, "MenuUISystem.m_SelectedMapFilter not found."); }
+        }
 
         public static string StyleName(MapStyle style)
         {
@@ -92,13 +105,14 @@ namespace RandomMap
         /// <summary>Postfix of MenuUISystem.UpdateMaps(): append the random entries to the default tab.</summary>
         public static void AppendEntries(MenuUISystem menu)
         {
-            ValueBinding<List<MapInfo>> binding = s_MapsBinding(menu);
+            EnsureMenuFields();
+            ValueBinding<List<MapInfo>> binding = s_MapsBinding?.Invoke(menu);
             if (binding?.value == null)
             {
                 return;
             }
-            HashSet<int> filters = s_AvailableFilters(menu)?.value;
-            int selected = s_SelectedFilter(menu)?.value ?? 0;
+            HashSet<int> filters = s_AvailableFilters?.Invoke(menu)?.value;
+            int selected = s_SelectedFilter?.Invoke(menu)?.value ?? 0;
             // The vanilla map list has filter tabs when more than one is available; filter 1 is not the default tab
             // (the one the entries belong on), so nothing is added while it is selected.
             if (filters != null && filters.Count > kMinFiltersForTabs && selected == kNonDefaultMapFilter)
@@ -181,20 +195,14 @@ namespace RandomMap
         public static void OnNewGame(MenuUISystem menu, MenuUISystem.NewGameArgs args)
         {
             RandomMapState.Pending = null;
-            if (args.mapId == null || !args.mapId.StartsWith(kIdPrefix, StringComparison.Ordinal))
+            if (args.mapId != kGeneratorId)
             {
                 return;
             }
-            MapStyle style;
-            if (args.mapId == kGeneratorId)
-            {
-                style = Mod.Settings?.Preset ?? MapStyle.Surprise;
-            }
-            else if (!Enum.TryParse(args.mapId.Substring(kIdPrefix.Length), out style))
-            {
-                return;
-            }
-            List<MapInfo> maps = s_MapsBinding(menu)?.value;
+            EnsureMenuFields();
+            Systems.RandomMapUISystem.CancelPendingPreview();
+            MapStyle style = Mod.Settings?.Preset ?? MapStyle.Surprise;
+            List<MapInfo> maps = s_MapsBinding?.Invoke(menu)?.value;
             MapInfo entry = maps?.Find(m => m.id == args.mapId);
             if (entry == null)
             {
@@ -230,6 +238,9 @@ namespace RandomMap
             entry.prefabReferences = chosen.prefabReferences;
             entry.contentPrerequisites = chosen.contentPrerequisites;
             entry.startingYear = chosen.startingYear;
+            entry.sessionGuid = chosen.sessionGuid;
+            entry.localeAssets = chosen.localeAssets;
+            entry.theme = chosen.theme;
             RegionChoice region = Biomes.Resolve(Mod.Settings?.Region ?? RegionChoice.BaseMap, seed);
             entry.displayName = string.Format(CultureInfo.InvariantCulture, "Random {0} #{1}", StyleName(style), seed)
                                 + (region != RegionChoice.BaseMap ? " (" + Biomes.DisplayName(region) + ")" : "");

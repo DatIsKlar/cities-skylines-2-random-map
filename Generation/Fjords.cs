@@ -26,17 +26,17 @@ namespace RandomMap.Generation
         private const float kShoreRise = 1.1f / kHalf;
 
         /// <summary>
-        /// Fjords region with sea: drowned glacial valleys. From points on the shore a line walks inland, 150 m a step,
+        /// Fjords and rias: drowned coastal valleys. From points on the shore a line walks inland, 150 m a step,
         /// always into the lowest ground ahead (so it follows a valley), for 2-6 km; the sea then fills a trench 300-600 m
-        /// wide along it, narrowing to the head (InletLand). Kept 1.2 km off the map edge, clear of roads, rail and the
-        /// starting area, and 1.5 km apart. Laid out before the river, so the river may end at an inlet's head.
+        /// wide along it, narrowing to the head (InletLand). Kept 1.2 km off the map edge and 1.5 km apart. Laid out
+        /// in Stage A before the river, so the river may end at an inlet's head.
         /// </summary>
         private void BuildInlets()
         {
             m_Inlets = null;
             m_InletsAreRias = false;
             bool isFjord = m_P.m_Sea != SeaMode.None && m_Out.m_Region == RegionChoice.Fjords;
-            bool isRia = !isFjord && m_FCoastRias && m_P.m_Sea != SeaMode.None && !m_P.m_Archipelago && m_P.m_HillAmp >= 50f;
+            bool isRia = !isFjord && m_P.m_Sea != SeaMode.None && !m_P.m_Archipelago && m_P.m_HillAmp >= 50f;
             if (!isFjord && !isRia)
             {
                 return;
@@ -227,16 +227,6 @@ namespace RandomMap.Generation
             {
                 float d = Dist(x, z, m_P.m_StartX * kHalf, m_P.m_StartZ * kHalf);
                 if (d < m_P.m_StartRadius * kHalf + 1500f)
-                {
-                    return true;
-                }
-            }
-            foreach (Constraint c in m_Req.m_Constraints)
-            {
-                float ex = c.m_X1 - c.m_X0, ez = c.m_Z1 - c.m_Z0;
-                float l2 = ex * ex + ez * ez;
-                float u = l2 > 0f ? Clamp(((x - c.m_X0) * ex + (z - c.m_Z0) * ez) / l2, 0f, 1f) : 0f;
-                if (Dist(x, z, c.m_X0 + ex * u, c.m_Z0 + ez * u) < road + c.m_HalfWidth)
                 {
                     return true;
                 }

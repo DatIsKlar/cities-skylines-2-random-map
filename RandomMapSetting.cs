@@ -58,7 +58,6 @@ namespace RandomMap
         public LandChoice Land { get; set; } = LandChoice.Random;
 
         [SettingsUISection(kSection, kGeneratorGroup)]
-        [SettingsUIDisableByCondition(typeof(RandomMapSetting), nameof(IsNotCustom))]
         public RiverChoice River { get; set; } = RiverChoice.Random;
 
         [SettingsUISection(kSection, kGeneratorGroup)]

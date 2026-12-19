@@ -23,7 +23,6 @@ namespace RandomMap.Generation
             public float WaterAmount;
             public float ResourceAmount;
             public float ForestAmount;
-            public bool OwnConnections;
             public int Seed;
             /// <summary>Null or "*" means Any (random) base map.</summary>
             public string BaseMap;
@@ -123,8 +122,6 @@ namespace RandomMap.Generation
                 WaterAmount = w / 10f,
                 ResourceAmount = r / 10f,
                 ForestAmount = f / 10f,
-                // Legacy slot 5 ("0" or "1") accepted for backwards compatibility; RandomMap always routes its own connections.
-                OwnConnections = true,
                 Seed = seed,
                 BaseMap = baseMap,
             };

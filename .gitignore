@@ -9,6 +9,7 @@ dem-yardstick/
 issues screenshiot/
 Preview/probe-none/
 Preview/sweep.tsv
+*.zip
 # Sweep results and A/B checkouts
 Preview/runs/
 Preview/.ab/
@@ -16,5 +17,3 @@ test-artifacts/
 __pycache__/
 # Machine-local build settings (GameDir)
 Local.props
-# Stray debug log
-Preview/1

@@ -5,24 +5,18 @@ using System.Threading.Tasks;
 namespace RandomMap.Generation
 {
     /// <summary>
-    /// Phase 9 (Climate drives water): region-driven tributary stream density (<see cref="Flags.NoClimateStreams"/>),
-    /// arid dry washes / arroyos and flat salt-pan playas (<see cref="Flags.NoClimateDesert"/>), ice-fed parabolic
-    /// U-shaped glacial valley troughs and cirques from above the snow line (<see cref="Flags.NoClimateGlacial"/>), and
-    /// width-scaled Kinoshita meandering restricted to Phase 6b low-gradient alluvial floodplains
-    /// (<see cref="Flags.NoFloodplainMeanders"/>). All four default ON since 2026-12-15.
+    /// Climate-driven water and landforms: region-driven tributary stream density, arid dry washes / arroyos and flat
+    /// salt-pan playas, ice-fed parabolic U-shaped glacial valley troughs and cirques from above the snow line, and
+    /// width-scaled Kinoshita meandering restricted to low-gradient alluvial floodplains.
     /// </summary>
     public sealed partial class TerrainGenerator
     {
         /// <summary>
-        /// Phase 9a (climate-streams): multiplier on tributary stream density by region (1.0 when flag off or BaseMap).
+        /// Multiplier on tributary stream density by region (1.0 for BaseMap).
         /// Humid climates grow dense branching creek networks; arid climates stay sparse.
         /// </summary>
         private float ClimateStreamScale()
         {
-            if (m_Req.Flag(Flags.NoClimateStreams))
-            {
-                return 1f;
-            }
             switch (m_Out.m_Region)
             {
                 case RegionChoice.Tropical:      return 1.50f;
@@ -249,7 +243,7 @@ namespace RandomMap.Generation
                     continue;
                 }
                 int p = parent[u];
-                float floor = p >= 0 ? Math.Max(1.0f, h[p] - wash[p]) : 1.0f;
+                float floor = p >= 0 ? Math.Max(1.0f, h[p]) : 1.0f;
                 float target = Math.Max(floor, h[u] - wash[u]);
                 float actualCut = Math.Max(0f, h[u] - target);
                 wash[u] = actualCut;
