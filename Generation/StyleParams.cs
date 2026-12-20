@@ -229,16 +229,21 @@ namespace RandomMap.Generation
                 p.m_MtnCover = Math.Min(p.m_MtnCover, -0.14f);
             }
 
-            // The region's lakes: glacial land (boreal, subarctic, fjords) is full of them, deserts have few. Scales
-            // every lake setting but None; no random draw, so nothing else on the map moves.
+            // The region's lakes: glacial land (boreal, subarctic, fjords) is richer in lakes, deserts have few. Scales
+            // every lake setting but None, keeping Few genuinely sparse and clearly separated from Many; no random draw.
             float ls = biome?.m_LakeScale ?? 1f;
             if (ls != 1f && p.m_MaxLakes > 0)
             {
-                p.m_MaxLakes = Math.Clamp((int)Math.Round(p.m_MaxLakes * ls), 1, Math.Max(60, p.m_MaxLakes));
-                p.m_MinLakeArea /= ls;
+                bool isFew = p.m_MaxLakes <= 5;
+                int maxCap = isFew ? 5 : 45;
+                p.m_MaxLakes = Math.Clamp((int)Math.Round(p.m_MaxLakes * (isFew ? Math.Min(ls, 1.3f) : ls)), 1, Math.Max(maxCap, p.m_MaxLakes));
+                p.m_MinLakeArea /= Math.Min(ls, isFew ? 1.15f : 1.35f);
                 if (p.m_Bowls)
                 {
-                    p.m_BowlThreshold += TerrainGenerator.Clamp(0.08f * (1f - ls), -0.05f, 0.06f);
+                    float shift = isFew
+                        ? TerrainGenerator.Clamp(0.025f * (1f - ls), -0.015f, 0.04f)
+                        : TerrainGenerator.Clamp(0.05f * (1f - ls), -0.03f, 0.05f);
+                    p.m_BowlThreshold += shift;
                 }
             }
             return p;
@@ -480,11 +485,11 @@ namespace RandomMap.Generation
         private void SetManyLakeBowls(ref Rng rng, Context ctx)
         {
             m_Bowls = true;
-            m_BowlThreshold = 0.32f - (ctx.m_LakeWater - 1f) * 0.12f + rng.Range(-0.04f, 0.04f);
+            m_BowlThreshold = 0.34f - (ctx.m_LakeWater - 1f) * 0.10f + rng.Range(-0.03f, 0.03f);
             m_BowlDepth = rng.Range(90f, 140f);
-            m_MinLakeArea = 100000f;
+            m_MinLakeArea = 120000f;
             m_MinLakeDepth = 2.5f;
-            m_MaxLakes = 50;
+            m_MaxLakes = 35;
         }
 
         /// <summary>
@@ -594,24 +599,22 @@ namespace RandomMap.Generation
             }
 
             float lakeRoll = lakeRng.NextFloat();
-            // Left to chance: 35 % designed bowls (Few, a little drier than the Lakes style), 15 % Many, the rest
-            // keep the land style's own natural lakes (Random: no bowls, hollow lakes as normal). Many is rolled only
-            // on maps without a river: bowls touching a river become river-fed lakes at any size (by design), and
-            // with Many that crowds the channel (river-spills) and displaces an into-a-lake plan — the known
-            // flat-coast spill pattern. An explicit "many lakes" choice is still honoured with a river.
+            // Left to chance: 30 % no lakes, 25 % Few (2-6 scenic lakes), 10 % Many (lakeland, only without a river),
+            // and 35 % purely natural terrain hollows (m_Bowls = false, typically 0-4 organic lakes).
             LakeChoice lakes = lakeChoice != LakeChoice.Random ? lakeChoice
-                : lakeRoll < 0.35f ? LakeChoice.Few
-                : lakeRoll < 0.50f && !river ? LakeChoice.Many : LakeChoice.Random;
+                : lakeRoll < 0.30f ? LakeChoice.None
+                : lakeRoll < 0.55f ? LakeChoice.Few
+                : lakeRoll < 0.65f && !river ? LakeChoice.Many : LakeChoice.Random;
             if (lakes == LakeChoice.Few)
             {
                 m_Bowls = true;
-                // A little drier than the Lakes style, so lakes add to the map rather than make it.
-                m_BowlThreshold = 0.38f - (ctx.m_LakeWater - 1f) * 0.12f + lakeRng.Range(-0.04f, 0.04f);
-                m_BowlDepth = lakeRng.Range(80f, 130f);
-                m_MinLakeArea = 150000f;
-                m_MinLakeDepth = 3f;
-                m_MaxLakes = 35;
-                parts.Add("lakes");
+                // High threshold + tight cap: 1-4 compact discrete scenic lakes, clearly separated from Many.
+                m_BowlThreshold = 0.56f - (ctx.m_LakeWater - 1f) * 0.06f + lakeRng.Range(-0.02f, 0.02f);
+                m_BowlDepth = lakeRng.Range(85f, 120f);
+                m_MinLakeArea = 220000f;
+                m_MinLakeDepth = 3.5f;
+                m_MaxLakes = 4;
+                parts.Add("few lakes");
             }
             else if (lakes == LakeChoice.Many)
             {
@@ -622,6 +625,12 @@ namespace RandomMap.Generation
             {
                 m_MaxLakes = 0;
                 parts.Add("no lakes");
+            }
+            else
+            {
+                // Natural hollows only: no carved bowls, modest cap so incidental hollows stay scenic.
+                m_MinLakeArea = Math.Max(m_MinLakeArea, 350000f);
+                m_MaxLakes = Math.Min(m_MaxLakes, 6);
             }
             m_Recipe = string.Join(" + ", parts);
         }

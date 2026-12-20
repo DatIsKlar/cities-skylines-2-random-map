@@ -1134,7 +1134,7 @@ internal static class SelfTest
     /// (The old buggy prefix-only snapshot path behind no-retry-restore-all was retired in RIV25.) Returns the number of failures.
     private static int CheckRetryRestore()
     {
-        const string spec = "Custom:414143935:sea=Island,land=Mountainous,river=IntoALake,lakes=Few,region=Random";
+        const string spec = "Custom:5:sea=Island,land=Mountainous,river=IntoALake,lakes=None,region=BaseMap";
         GenRequest q = MapSpec.Parse(spec, false).BuildRequest(MapSpecOptions.Sweep());
         q.m_CheckRetryRestore = true;
         string[] diff = TerrainGenerator.Generate(q).m_RetryRestoreDiff;

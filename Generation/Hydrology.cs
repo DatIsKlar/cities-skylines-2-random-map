@@ -616,6 +616,7 @@ namespace RandomMap.Generation
             }
             m_Out.m_LandFraction = dry / (float)(n * n);
             m_Out.m_StartAreaLandFraction = 1f;
+            m_Out.m_LakeCount = lakes;
             Log($"hydrology: {lakes} lakes, {pits} pits filled, land {m_Out.m_LandFraction:P0}");
 
             m_Hydro = hy;

@@ -132,7 +132,7 @@ const styles = {
     panel: {
         display: "flex",
         flexDirection: "column",
-        padding: "8rem 20rem 6rem 20rem",
+        padding: "8rem 20rem 2rem 20rem",
         position: "relative",
         color: "rgba(255, 255, 255, 0.88)",
     },
@@ -721,21 +721,29 @@ const styles = {
         marginLeft: "126rem",
     },
 
-    // Non-layout-shifting hover tooltip bar (zero helper paragraphs on screen unless hovering)
+    // Dedicated non-overlapping hover tooltip slot below the controls (zero layout shift, blank when idle)
+    tooltipSlot: {
+        height: "24rem",
+        marginTop: "6rem",
+        display: "flex",
+        alignItems: "center",
+    },
     tooltipBar: {
-        position: "absolute",
-        left: "20rem",
-        right: "20rem",
-        bottom: "2rem",
-        padding: "5rem 10rem",
+        width: "100%",
+        height: "24rem",
+        padding: "0 10rem",
+        display: "flex",
+        alignItems: "center",
         borderRadius: "3rem",
-        backgroundColor: "rgba(10, 12, 14, 0.92)",
-        border: "1rem solid rgba(255, 255, 255, 0.24)",
+        backgroundColor: "rgba(10, 12, 14, 0.88)",
+        border: "1rem solid rgba(255, 255, 255, 0.22)",
         color: "rgba(255, 255, 255, 0.92)",
-        fontSize: "11.5rem",
-        lineHeight: 1.3,
+        fontSize: "11rem",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
         pointerEvents: "none",
-        zIndex: 20,
+        boxSizing: "border-box",
     },
 };
 
@@ -997,7 +1005,7 @@ function RegionGrid({ options, current, onPick, onHover }) {
         rows.push(options.slice(i, i + 5));
     }
     return h("div", { style: { ...styles.section, marginBottom: 0 }, id: id + "-row" },
-        h("div", { style: styles.sectionLabel }, "Region"),
+        h("div", { style: styles.sectionLabel }, "Region & Climate"),
         rows.map((row, ri) =>
             h("div", { key: ri, style: ri === rows.length - 1 ? { ...styles.gridRow, marginBottom: 0 } : styles.gridRow },
                 row.map((opt, ci) => {
@@ -1311,7 +1319,8 @@ function GeneratorPanel() {
                             }, "Repeat last map (#" + s.lastSeed + ")")))
                     : null),
 
-        hoverTip ? h("div", { style: styles.tooltipBar, id: "rm-hover-tip" }, hoverTip) : null);
+        h("div", { style: styles.tooltipSlot },
+            hoverTip ? h("div", { style: styles.tooltipBar, id: "rm-hover-tip" }, hoverTip) : null));
 }
 
 /** Keeps a failure in the panel from taking the new-game screen down with it. */

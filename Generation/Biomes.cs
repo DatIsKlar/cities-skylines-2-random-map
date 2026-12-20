@@ -213,7 +213,7 @@ namespace RandomMap.Generation
                     new Species(Flower2, 0f, 0f, wet: 0.4f),
                 },
                 m_Sea = Sea(0.5f, 0.4f, 0f, 0.1f), m_Land = Land(0.1f, 0.5f, 0.4f, 0f),
-                m_River = River(0.6f, 0f, 0f, 0f, 0.4f, 0f), m_Lakes = Lakes(0f, 0f, 0.35f, 0.65f),
+                m_River = River(0.6f, 0f, 0f, 0f, 0.4f, 0f), m_Lakes = Lakes(0.15f, 0f, 0.55f, 0.30f),
             });
             Add(new Biome
             {
@@ -230,7 +230,7 @@ namespace RandomMap.Generation
                     new Species(Flower1, 0f, 0.2f, open: 0.4f, wet: 0.5f),
                 },
                 m_Sea = Sea(0.5f, 0.35f, 0.15f, 0f), m_Land = Land(0f, 0.4f, 0.4f, 0.2f),
-                m_River = River(0.5f, 0f, 0f, 0.2f, 0.3f, 0f), m_Lakes = Lakes(0f, 0f, 0.4f, 0.6f),
+                m_River = River(0.5f, 0f, 0f, 0.2f, 0.3f, 0f), m_Lakes = Lakes(0.20f, 0f, 0.55f, 0.25f),
             });
             Add(new Biome
             {
@@ -247,7 +247,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0.2f, open: 0.3f, wet: 1f),
                 },
                 m_Sea = Sea(0f, 0.85f, 0f, 0.15f), m_Land = Land(0f, 0f, 0.15f, 0.85f),
-                m_River = River(0.4f, 0f, 0f, 0.4f, 0.2f, 0f), m_Lakes = Lakes(0f, 0.2f, 0.6f, 0.2f),
+                m_River = River(0.4f, 0f, 0f, 0.4f, 0.2f, 0f), m_Lakes = Lakes(0.30f, 0.20f, 0.40f, 0.10f),
             });
             Add(new Biome
             {
@@ -268,7 +268,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0.1f, wet: 1f),
                 },
                 m_Sea = Sea(0.9f, 0.1f, 0f, 0f), m_Land = Land(0f, 0f, 0.2f, 0.8f),
-                m_River = River(0.2f, 0f, 0.1f, 0.4f, 0.3f, 0f), m_Lakes = Lakes(0f, 0.2f, 0.6f, 0.2f),
+                m_River = River(0.2f, 0f, 0.1f, 0.4f, 0.3f, 0f), m_Lakes = Lakes(0.30f, 0.20f, 0.40f, 0.10f),
             });
             Add(new Biome
             {
@@ -287,7 +287,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0f, wet: 0.6f),
                 },
                 m_Sea = Sea(0.3f, 0.5f, 0.2f, 0f), m_Land = Land(0f, 0f, 0.5f, 0.5f),
-                m_River = River(0.5f, 0f, 0f, 0.3f, 0.2f, 0f), m_Lakes = Lakes(0f, 0.2f, 0.6f, 0.2f),
+                m_River = River(0.5f, 0f, 0f, 0.3f, 0.2f, 0f), m_Lakes = Lakes(0.30f, 0.20f, 0.40f, 0.10f),
             });
             Add(new Biome
             {
@@ -308,7 +308,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0f, wet: 1f),
                 },
                 m_Sea = Sea(0.6f, 0.4f, 0f, 0f), m_Land = Land(0.3f, 0.5f, 0.2f, 0f),
-                m_River = River(0.2f, 0f, 0.6f, 0f, 0f, 0.2f), m_Lakes = Lakes(0f, 0.5f, 0.5f, 0f),
+                m_River = River(0.2f, 0f, 0.6f, 0f, 0f, 0.2f), m_Lakes = Lakes(0.35f, 0.30f, 0.30f, 0.05f),
             });
             Add(new Biome
             {
@@ -329,7 +329,7 @@ namespace RandomMap.Generation
                     new Species(Flower1, 0.1f, 0.1f, open: 0.4f),
                 },
                 m_Sea = Sea(0f, 0.6f, 0.2f, 0.2f), m_Land = Land(0f, 0.1f, 0.7f, 0.2f),
-                m_River = River(0.4f, 0.4f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.6f, 0.4f, 0f),
+                m_River = River(0.4f, 0.4f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0.20f, 0.55f, 0.25f, 0f),
             });
             Add(new Biome
             {
@@ -349,7 +349,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0f, wet: 1f),
                 },
                 m_Sea = Sea(0.4f, 0.6f, 0f, 0f), m_Land = Land(0.5f, 0.3f, 0.2f, 0f),
-                m_River = River(0.2f, 0f, 0.7f, 0f, 0f, 0.1f), m_Lakes = Lakes(0f, 0.3f, 0.5f, 0.2f),
+                m_River = River(0.2f, 0f, 0.7f, 0f, 0f, 0.1f), m_Lakes = Lakes(0.30f, 0.30f, 0.35f, 0.05f),
             });
             Add(new Biome
             {
@@ -370,7 +370,7 @@ namespace RandomMap.Generation
                     new Species(Flower2, 0.3f, 0.1f, open: 0.2f),
                 },
                 m_Sea = Sea(0f, 0.3f, 0.4f, 0.3f), m_Land = Land(0f, 0.2f, 0.5f, 0.3f),
-                m_River = River(0.6f, 0.2f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.7f, 0.3f, 0f),
+                m_River = River(0.6f, 0.2f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0.20f, 0.55f, 0.25f, 0f),
             });
             Add(new Biome
             {
@@ -388,7 +388,7 @@ namespace RandomMap.Generation
                     new Species(Flower1, 0f, 0f, open: 0.3f),
                 },
                 m_Sea = Sea(0.3f, 0.7f, 0f, 0f), m_Land = Land(0.2f, 0.5f, 0.3f, 0f),
-                m_River = River(0.5f, 0.3f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.7f, 0.3f, 0f),
+                m_River = River(0.5f, 0.3f, 0.2f, 0f, 0f, 0f), m_Lakes = Lakes(0.15f, 0.65f, 0.20f, 0f),
             });
             Add(new Biome
             {
@@ -410,7 +410,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0f, 0f, open: 0.5f, wet: 0.6f),
                 },
                 m_Sea = Sea(0.7f, 0.3f, 0f, 0f), m_Land = Land(0.3f, 0f, 0.3f, 0.4f),
-                m_River = River(0f, 0.5f, 0.5f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.85f, 0.15f, 0f),
+                m_River = River(0f, 0.5f, 0.5f, 0f, 0f, 0f), m_Lakes = Lakes(0.05f, 0.85f, 0.10f, 0f),
             });
             Add(new Biome
             {
@@ -429,7 +429,7 @@ namespace RandomMap.Generation
                     new Species(Flower1, 0f, 0f, open: 0.3f),
                 },
                 m_Sea = Sea(0.85f, 0.15f, 0f, 0f), m_Land = Land(0.6f, 0.4f, 0f, 0f),
-                m_River = River(0.2f, 0.2f, 0.6f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.6f, 0.4f, 0f),
+                m_River = River(0.2f, 0.2f, 0.6f, 0f, 0f, 0f), m_Lakes = Lakes(0.20f, 0.55f, 0.25f, 0f),
             });
             Add(new Biome
             {
@@ -448,7 +448,7 @@ namespace RandomMap.Generation
                     new Species(Bush1, 0.3f, 0.3f, open: 0.6f, wet: 0.5f),
                 },
                 m_Sea = Sea(0.7f, 0.3f, 0f, 0f), m_Land = Land(0f, 0.3f, 0.5f, 0.2f),
-                m_River = River(0.4f, 0.3f, 0.3f, 0f, 0f, 0f), m_Lakes = Lakes(0f, 0.7f, 0.3f, 0f),
+                m_River = River(0.4f, 0.3f, 0.3f, 0f, 0f, 0f), m_Lakes = Lakes(0.15f, 0.65f, 0.20f, 0f),
             });
             return d;
         }

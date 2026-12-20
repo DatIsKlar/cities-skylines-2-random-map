@@ -411,6 +411,8 @@ namespace RandomMap.Generation
 
         public float m_LandFraction;
         public float m_StartAreaLandFraction;
+        /// <summary>Distinct lake count admitted by hydrology (for UI stats; m_Lakes holds CS2 water-source emitters).</summary>
+        public int m_LakeCount;
         /// <summary>With GenRequest.m_CheckRetryRestore: fields the terminal-lake retry left changed; null if it did not restore.</summary>
         public string[] m_RetryRestoreDiff;
         public readonly List<string> m_Log = new List<string>();

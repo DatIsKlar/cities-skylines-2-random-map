@@ -528,9 +528,9 @@ namespace RandomMap.Systems
                 {
                     string.Format(CultureInfo.InvariantCulture, "Land {0:P0}", res.m_LandFraction),
                 };
-                if (res.m_Lakes != null && res.m_Lakes.Count > 0)
+                if (res.m_LakeCount > 0)
                 {
-                    parts.Add(res.m_Lakes.Count == 1 ? "1 lake" : $"{res.m_Lakes.Count} lakes");
+                    parts.Add(res.m_LakeCount == 1 ? "1 lake" : $"{res.m_LakeCount} lakes");
                 }
                 if (res.m_RiverLineX != null && res.m_RiverLineX.Length > 1)
                 {
@@ -544,7 +544,7 @@ namespace RandomMap.Systems
                 string recipe = string.IsNullOrEmpty(res.m_Recipe) ? RandomMapMenu.StyleName(res.m_Style) : res.m_Recipe;
 
                 int landPct = (int)Math.Round(res.m_LandFraction * 100f);
-                int lakeCount = res.m_Lakes != null ? res.m_Lakes.Count : 0;
+                int lakeCount = res.m_LakeCount;
                 bool hasRiver = res.m_RiverLineX != null && res.m_RiverLineX.Length > 1;
                 string biomeName = res.m_Biome != null ? res.m_Biome.m_Name : string.Empty;
 
